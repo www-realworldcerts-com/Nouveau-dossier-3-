@@ -34,8 +34,15 @@ import { writeJsonPlainAtomic } from '../security/data-at-rest.mjs';
  * a row already exported still needs its own path back into the queue.
  * Anything else stays open rather than risk a second payout.
  *
- * The daemon is a single process per store; claims are claim-once and are not
- * written concurrently.
+ * Writers do not share a process: the daemon claims a batch, an operator runs
+ * the CLI against the same file, and both read-modify-write the whole store. So
+ * every write happens under an exclusive `<store>.lock`, held only for the
+ * read, the change and the flushed rename. A lock left behind by a killed
+ * process is taken over once it is older than `PAYOUT_CLAIM_LOCK_STALE_MS`,
+ * and a live writer is waited for up to `PAYOUT_CLAIM_LOCK_TIMEOUT_MS`; when
+ * that wait runs out the write is refused (`claim_store_locked`) rather than
+ * made blind, because the version it would overwrite may hold the only record
+ * that money is already in flight.
  */
 
 export const PAYOUT_CLAIM_STORE_ENV = 'PAYOUT_CLAIM_STORE';
@@ -53,10 +60,86 @@ export const PAYOUT_CLAIM_CLOSED = 'closed';
 
 const OPEN_STATUSES = new Set([PAYOUT_CLAIM_IN_FLIGHT, PAYOUT_CLAIM_EXECUTED]);
 
+export const PAYOUT_CLAIM_LOCK_TIMEOUT_ENV = 'PAYOUT_CLAIM_LOCK_TIMEOUT_MS';
+export const PAYOUT_CLAIM_LOCK_STALE_ENV = 'PAYOUT_CLAIM_LOCK_STALE_MS';
+
+const DEFAULT_LOCK_TIMEOUT_MS = 5_000;
+const DEFAULT_LOCK_STALE_MS = 60_000;
+const LOCK_RETRY_MS = 25;
+const MAX_STALE_TAKEOVERS = 3;
+
 export function payoutClaimStorePath(root = process.cwd(), env = process.env) {
     const configured = String(env?.[PAYOUT_CLAIM_STORE_ENV] ?? '').trim();
     if (configured) return path.resolve(configured);
     return path.resolve(root, DEFAULT_PAYOUT_CLAIM_FILE);
+}
+
+function lockNumber(env, key, fallback) {
+    const text = String(env?.[key] ?? '').trim();
+    if (!text) return fallback;
+    const raw = Number(text);
+    return Number.isFinite(raw) && raw >= 0 ? raw : fallback;
+}
+
+function sleepSync(ms) {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+function lockIsStale(lockPath, staleMs) {
+    try {
+        return Date.now() - fs.statSync(lockPath).mtimeMs > staleMs;
+    } catch (error) {
+        // Gone is not stale: the holder just released it and the create will win.
+        return false;
+    }
+}
+
+/**
+ * Take the store's write lock, or return null once the wait is up. The lock is
+ * created with `wx`, so exactly one writer can hold it; its mtime is the time
+ * it was taken, and a holder only ever keeps it for one small file write.
+ */
+function acquirePayoutClaimLock(file, { env = process.env } = {}) {
+    const lockPath = `${file}.lock`;
+    const timeoutMs = lockNumber(env, PAYOUT_CLAIM_LOCK_TIMEOUT_ENV, DEFAULT_LOCK_TIMEOUT_MS);
+    const staleMs = lockNumber(env, PAYOUT_CLAIM_LOCK_STALE_ENV, DEFAULT_LOCK_STALE_MS);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const deadline = Date.now() + timeoutMs;
+    let takeovers = 0;
+    for (;;) {
+        try {
+            const fd = fs.openSync(lockPath, 'wx', 0o600);
+            try {
+                fs.writeSync(fd, JSON.stringify({ pid: process.pid, at: new Date().toISOString() }));
+                fs.fsyncSync(fd);
+            } finally {
+                fs.closeSync(fd);
+            }
+            return {
+                path: lockPath,
+                release() {
+                    try {
+                        fs.unlinkSync(lockPath);
+                    } catch {
+                        // A taken-over lock is already gone; nothing to release.
+                    }
+                }
+            };
+        } catch (error) {
+            if (error?.code !== 'EEXIST') throw error;
+            if (takeovers < MAX_STALE_TAKEOVERS && lockIsStale(lockPath, staleMs)) {
+                takeovers += 1;
+                try {
+                    fs.unlinkSync(lockPath);
+                } catch {
+                    // Another waiter took it over first; the create below decides.
+                }
+                continue;
+            }
+            if (Date.now() >= deadline) return null;
+            sleepSync(Math.min(LOCK_RETRY_MS, Math.max(1, deadline - Date.now())));
+        }
+    }
 }
 
 /** Claims whose money may already have moved. */
@@ -128,35 +211,41 @@ export function claimPayoutBatch(root = process.cwd(), claim = {}, { env = proce
     const batchId = String(claim?.batch_id ?? '').trim();
     if (!batchId) return { claimed: false, reason: 'batch_id_missing' };
 
-    const store = readPayoutClaims(root, { env });
-    if (store.error) {
-        // An unreadable store cannot prove this batch is new, so it is not paid.
-        return { claimed: false, reason: 'claim_store_unreadable', error: store.error };
+    const lock = acquirePayoutClaimLock(payoutClaimStorePath(root, env), { env });
+    if (!lock) return { claimed: false, reason: 'claim_store_locked' };
+    try {
+        const store = readPayoutClaims(root, { env });
+        if (store.error) {
+            // An unreadable store cannot prove this batch is new, so it is not paid.
+            return { claimed: false, reason: 'claim_store_unreadable', error: store.error };
+        }
+
+        const ids = new Set((claim.revenue_event_ids ?? []).map(id => String(id)).filter(Boolean));
+        const conflict = openPayoutClaims(store.claims).find(existing =>
+            String(existing?.batch_id ?? '') === batchId ||
+            (existing?.revenue_event_ids ?? []).some(id => ids.has(String(id)))
+        );
+        if (conflict) return { claimed: false, reason: 'already_claimed', existing: conflict };
+
+        const record = {
+            ...claim,
+            batch_id: batchId,
+            revenue_event_ids: [...ids],
+            status: PAYOUT_CLAIM_IN_FLIGHT,
+            claimed_at: new Date().toISOString(),
+            closed_at: null,
+            execution: null,
+            error: null
+        };
+        const claims = [
+            ...store.claims.filter(existing => String(existing?.batch_id ?? '') !== batchId),
+            record
+        ];
+        savePayoutClaims(store.path, claims);
+        return { claimed: true, claim: record };
+    } finally {
+        lock.release();
     }
-
-    const ids = new Set((claim.revenue_event_ids ?? []).map(id => String(id)).filter(Boolean));
-    const conflict = openPayoutClaims(store.claims).find(existing =>
-        String(existing?.batch_id ?? '') === batchId ||
-        (existing?.revenue_event_ids ?? []).some(id => ids.has(String(id)))
-    );
-    if (conflict) return { claimed: false, reason: 'already_claimed', existing: conflict };
-
-    const record = {
-        ...claim,
-        batch_id: batchId,
-        revenue_event_ids: [...ids],
-        status: PAYOUT_CLAIM_IN_FLIGHT,
-        claimed_at: new Date().toISOString(),
-        closed_at: null,
-        execution: null,
-        error: null
-    };
-    const claims = [
-        ...store.claims.filter(existing => String(existing?.batch_id ?? '') !== batchId),
-        record
-    ];
-    savePayoutClaims(store.path, claims);
-    return { claimed: true, claim: record };
 }
 
 /**
@@ -165,23 +254,29 @@ export function claimPayoutBatch(root = process.cwd(), claim = {}, { env = proce
  * provider may have accepted the request before the failure reached us.
  */
 export function recordPayoutOutcome(root = process.cwd(), batchId = '', { status, execution, error } = {}, { env = process.env } = {}) {
-    const store = readPayoutClaims(root, { env });
-    if (store.error) return { recorded: false, reason: 'claim_store_unreadable', error: store.error };
+    const lock = acquirePayoutClaimLock(payoutClaimStorePath(root, env), { env });
+    if (!lock) return { recorded: false, reason: 'claim_store_locked' };
+    try {
+        const store = readPayoutClaims(root, { env });
+        if (store.error) return { recorded: false, reason: 'claim_store_unreadable', error: store.error };
 
-    const id = String(batchId ?? '').trim();
-    const existing = store.claims.find(claim => String(claim?.batch_id ?? '') === id);
-    if (!existing) return { recorded: false, reason: 'claim_missing' };
+        const id = String(batchId ?? '').trim();
+        const existing = store.claims.find(claim => String(claim?.batch_id ?? '') === id);
+        if (!existing) return { recorded: false, reason: 'claim_missing' };
 
-    const next = {
-        ...existing,
-        ...(status ? { status } : {}),
-        ...(execution !== undefined ? { execution } : {}),
-        ...(error !== undefined ? { error } : {})
-    };
-    if (!OPEN_STATUSES.has(next.status)) next.closed_at = new Date().toISOString();
-    const claims = store.claims.map(claim => (claim === existing ? next : claim));
-    savePayoutClaims(store.path, claims);
-    return { recorded: true, claim: next };
+        const next = {
+            ...existing,
+            ...(status ? { status } : {}),
+            ...(execution !== undefined ? { execution } : {}),
+            ...(error !== undefined ? { error } : {})
+        };
+        if (!OPEN_STATUSES.has(next.status)) next.closed_at = new Date().toISOString();
+        const claims = store.claims.map(claim => (claim === existing ? next : claim));
+        savePayoutClaims(store.path, claims);
+        return { recorded: true, claim: next };
+    } finally {
+        lock.release();
+    }
 }
 
 /**
@@ -195,25 +290,31 @@ export function recordPayoutOutcome(root = process.cwd(), batchId = '', { status
  * never sent has nothing to confirm.
  */
 export function confirmPayoutBatch(root = process.cwd(), batchId = '', { by = null, note = null } = {}, { env = process.env } = {}) {
-    const store = readPayoutClaims(root, { env });
-    if (store.error) return { confirmed: false, reason: 'claim_store_unreadable', error: store.error };
+    const lock = acquirePayoutClaimLock(payoutClaimStorePath(root, env), { env });
+    if (!lock) return { confirmed: false, reason: 'claim_store_locked' };
+    try {
+        const store = readPayoutClaims(root, { env });
+        if (store.error) return { confirmed: false, reason: 'claim_store_unreadable', error: store.error };
 
-    const id = String(batchId ?? '').trim();
-    const existing = store.claims.find(claim => String(claim?.batch_id ?? '') === id);
-    if (!existing) return { confirmed: false, reason: 'claim_missing' };
-    // An open claim is money that may still be on its way: confirming a payment
-    // for it would record a payout the batch never reported.
-    if (OPEN_STATUSES.has(existing.status)) return { confirmed: false, reason: 'claim_open', claim: existing };
-    if (existing.resolution?.outcome === 'not_sent') return { confirmed: false, reason: 'never_sent', claim: existing };
-    if (existing.resolution?.outcome === 'paid') return { confirmed: false, reason: 'already_confirmed', claim: existing };
+        const id = String(batchId ?? '').trim();
+        const existing = store.claims.find(claim => String(claim?.batch_id ?? '') === id);
+        if (!existing) return { confirmed: false, reason: 'claim_missing' };
+        // An open claim is money that may still be on its way: confirming a payment
+        // for it would record a payout the batch never reported.
+        if (OPEN_STATUSES.has(existing.status)) return { confirmed: false, reason: 'claim_open', claim: existing };
+        if (existing.resolution?.outcome === 'not_sent') return { confirmed: false, reason: 'never_sent', claim: existing };
+        if (existing.resolution?.outcome === 'paid') return { confirmed: false, reason: 'already_confirmed', claim: existing };
 
-    const next = {
-        ...existing,
-        resolution: { outcome: 'paid', note, resolved_by: by, at: new Date().toISOString() }
-    };
-    const claims = store.claims.map(claim => (claim === existing ? next : claim));
-    savePayoutClaims(store.path, claims);
-    return { confirmed: true, claim: next };
+        const next = {
+            ...existing,
+            resolution: { outcome: 'paid', note, resolved_by: by, at: new Date().toISOString() }
+        };
+        const claims = store.claims.map(claim => (claim === existing ? next : claim));
+        savePayoutClaims(store.path, claims);
+        return { confirmed: true, claim: next };
+    } finally {
+        lock.release();
+    }
 }
 
 /**
@@ -230,28 +331,34 @@ export function confirmPayoutBatch(root = process.cwd(), batchId = '', { by = nu
  * every other closed claim keeps its recorded fate.
  */
 export function resolvePayoutClaim(root = process.cwd(), batchId = '', { note = null, resolvedBy = null, fromAwaitingConfirmation = false } = {}, { env = process.env } = {}) {
-    const store = readPayoutClaims(root, { env });
-    if (store.error) return { resolved: false, reason: 'claim_store_unreadable', error: store.error };
+    const lock = acquirePayoutClaimLock(payoutClaimStorePath(root, env), { env });
+    if (!lock) return { resolved: false, reason: 'claim_store_locked' };
+    try {
+        const store = readPayoutClaims(root, { env });
+        if (store.error) return { resolved: false, reason: 'claim_store_unreadable', error: store.error };
 
-    const id = String(batchId ?? '').trim();
-    const existing = store.claims.find(claim => String(claim?.batch_id ?? '') === id);
-    if (!existing) return { resolved: false, reason: 'claim_missing' };
-    if (!OPEN_STATUSES.has(existing.status)) {
-        const awaitingConfirmation = existing.status === PAYOUT_CLAIM_CLOSED &&
-            !existing.resolution &&
-            existing.execution?.method === 'manual_csv';
-        if (!fromAwaitingConfirmation || !awaitingConfirmation) {
-            return { resolved: false, reason: 'claim_already_closed', claim: existing };
+        const id = String(batchId ?? '').trim();
+        const existing = store.claims.find(claim => String(claim?.batch_id ?? '') === id);
+        if (!existing) return { resolved: false, reason: 'claim_missing' };
+        if (!OPEN_STATUSES.has(existing.status)) {
+            const awaitingConfirmation = existing.status === PAYOUT_CLAIM_CLOSED &&
+                !existing.resolution &&
+                existing.execution?.method === 'manual_csv';
+            if (!fromAwaitingConfirmation || !awaitingConfirmation) {
+                return { resolved: false, reason: 'claim_already_closed', claim: existing };
+            }
         }
-    }
 
-    const next = {
-        ...existing,
-        status: PAYOUT_CLAIM_CLOSED,
-        resolution: { outcome: 'not_sent', note, resolved_by: resolvedBy, at: new Date().toISOString() },
-        closed_at: new Date().toISOString()
-    };
-    const claims = store.claims.map(claim => (claim === existing ? next : claim));
-    savePayoutClaims(store.path, claims);
-    return { resolved: true, claim: next };
+        const next = {
+            ...existing,
+            status: PAYOUT_CLAIM_CLOSED,
+            resolution: { outcome: 'not_sent', note, resolved_by: resolvedBy, at: new Date().toISOString() },
+            closed_at: new Date().toISOString()
+        };
+        const claims = store.claims.map(claim => (claim === existing ? next : claim));
+        savePayoutClaims(store.path, claims);
+        return { resolved: true, claim: next };
+    } finally {
+        lock.release();
+    }
 }

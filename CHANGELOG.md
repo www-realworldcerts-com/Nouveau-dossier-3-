@@ -1,6 +1,22 @@
 # Changelog
 
 ## 2026-11-25
+- The payout claim store is now written under an exclusive lock and flushed to
+  disk. Every writer (`claimPayoutBatch`, `recordPayoutOutcome`,
+  `confirmPayoutBatch`, `resolvePayoutClaim`) read-modify-wrote the whole JSON
+  with no coordination, so the daemon claiming a batch and an operator running
+  `--confirm-payout` at the same time could each save a version based on the
+  file before the other's change — losing the in-flight claim that is the only
+  record money may already have left, and opening the way to paying it again.
+  Writes now take `<store>.lock` with `wx`, hold it across the read, the change
+  and the rename, and release it after; a writer that cannot get it within
+  `PAYOUT_CLAIM_LOCK_TIMEOUT_MS` (5000) is refused as `claim_store_locked`
+  rather than writing blind, and a lock left by a killed process is taken over
+  once it is older than `PAYOUT_CLAIM_LOCK_STALE_MS` (60000). The atomic writer
+  now also `fsync`s the temp file before the rename and the directory after it,
+  so a power loss cannot keep the rename and lose the bytes. Tests cover a held
+  lock refusing all four writers without touching the store, the stale takeover,
+  and the fsyncs.
 - An exported batch that was never uploaded can now be released from its
   waiting claim. A CSV export closes its own claim as soon as the file is
   written, so the state an operator resolves is normally `closed` with no

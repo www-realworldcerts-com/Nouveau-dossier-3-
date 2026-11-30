@@ -281,11 +281,48 @@ export function decryptBuffer(buffer, { env = process.env } = {}) {
 
 let warnedAboutPlaintext = false;
 
+/**
+ * Flush a directory entry so the rename that put a file in place survives a
+ * power loss. Not every platform allows opening a directory (Windows does
+ * not), and there the rename is already durable enough for our purposes.
+ */
+function fsyncDirectory(dir) {
+  let fd;
+  try {
+    fd = fs.openSync(dir, 'r');
+    fs.fsyncSync(fd);
+  } catch {
+    // Best effort: an unsupported directory fsync must not fail the write.
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // The descriptor is already closed or the close raced a failure.
+      }
+    }
+  }
+}
+
+/**
+ * Write a file through a temp file and rename, flushing both the new contents
+ * and the directory entry. Without the fsyncs a power loss could keep the
+ * rename but lose the bytes it points at — or lose the file entirely — which
+ * for a record of money already sent is a double payment waiting to happen.
+ */
 function writeFileAtomic(resolved, data) {
-  fs.mkdirSync(path.dirname(resolved), { recursive: true });
+  const dir = path.dirname(resolved);
+  fs.mkdirSync(dir, { recursive: true });
   const tmp = `${resolved}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmp, data, { mode: 0o600 });
+  const fd = fs.openSync(tmp, 'w', 0o600);
+  try {
+    fs.writeFileSync(fd, data);
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
   fs.renameSync(tmp, resolved);
+  fsyncDirectory(dir);
 }
 
 /**

@@ -154,6 +154,71 @@ test('only a closed export can be confirmed as paid, and only once', t => {
     assert.equal(confirmPayoutBatch('/root', 'BATCH_UNKNOWN', {}, { env }).reason, 'claim_missing');
 });
 
+test('a held lock makes the other writers refuse instead of overwriting', t => {
+    const { file, env } = tempStore(t);
+    claimPayoutBatch('/root', claim(), { env });
+
+    // A writer that is mid-read-modify-write holds the store's lock.
+    const lockPath = `${file}.lock`;
+    fs.writeFileSync(lockPath, JSON.stringify({ pid: process.pid, at: new Date().toISOString() }));
+    const busy = { ...env, PAYOUT_CLAIM_LOCK_TIMEOUT_MS: '0' };
+
+    const refusedClaim = claimPayoutBatch('/root', claim({ batch_id: 'BATCH_PAYONEER_ffffffffffffffffffffffff', revenue_event_ids: ['rev-9'] }), { env: busy });
+    assert.equal(refusedClaim.claimed, false);
+    assert.equal(refusedClaim.reason, 'claim_store_locked');
+
+    assert.equal(recordPayoutOutcome('/root', claim().batch_id, { status: PAYOUT_CLAIM_CLOSED }, { env: busy }).reason, 'claim_store_locked');
+    assert.equal(confirmPayoutBatch('/root', claim().batch_id, {}, { env: busy }).reason, 'claim_store_locked');
+    assert.equal(resolvePayoutClaim('/root', claim().batch_id, {}, { env: busy }).reason, 'claim_store_locked');
+
+    // Nothing was written out from under the holder: its claim is still exactly
+    // the one in flight and no new rows were reserved.
+    const { claims } = readPayoutClaims('/root', { env });
+    assert.equal(claims.length, 1);
+    assert.equal(claims[0].status, 'in_flight');
+    assert.deepEqual([...claimedRevenueEventIds(claims)].sort(), ['rev-1', 'rev-2']);
+    assert.equal(fs.existsSync(lockPath), true, 'a refused writer does not release someone else\'s lock');
+
+    // The way out is the holder finishing, and then the next writer proceeds.
+    fs.unlinkSync(lockPath);
+    assert.equal(recordPayoutOutcome('/root', claim().batch_id, { status: PAYOUT_CLAIM_CLOSED }, { env }).recorded, true);
+    assert.equal(fs.existsSync(lockPath), false, 'the write releases its own lock');
+});
+
+test('a lock abandoned by a killed process is taken over', t => {
+    const { file, env } = tempStore(t);
+    claimPayoutBatch('/root', claim(), { env });
+
+    const lockPath = `${file}.lock`;
+    fs.writeFileSync(lockPath, JSON.stringify({ pid: 999999, at: '2020-01-01T00:00:00.000Z' }));
+    const longAgo = new Date(Date.now() - 10 * 60 * 1000);
+    fs.utimesSync(lockPath, longAgo, longAgo);
+
+    const claimed = claimPayoutBatch('/root', claim({ batch_id: 'BATCH_PAYONEER_ffffffffffffffffffffffff', revenue_event_ids: ['rev-7'] }), { env });
+    assert.equal(claimed.claimed, true, 'an abandoned lock does not wedge payments forever');
+    assert.equal(fs.existsSync(lockPath), false);
+    assert.equal(readPayoutClaims('/root', { env }).claims.length, 2);
+});
+
+test('a claim write is flushed to disk and to its directory', t => {
+    const { env } = tempStore(t);
+    const realFsync = fs.fsyncSync;
+    const synced = [];
+    fs.fsyncSync = fd => {
+        synced.push(fd);
+        return realFsync(fd);
+    };
+    try {
+        assert.equal(claimPayoutBatch('/root', claim(), { env }).claimed, true);
+    } finally {
+        fs.fsyncSync = realFsync;
+    }
+    // The lock, the claim bytes before the rename, and the directory entry the
+    // rename created: without the last two a power loss can keep the rename
+    // and lose the in-flight claim it was meant to preserve.
+    assert.ok(synced.length >= 3, `expected the lock, claim file and directory to be fsynced, saw ${synced.length}`);
+});
+
 test('a claim closed as never sent cannot be confirmed as paid', t => {
     const { env } = tempStore(t);
     claimPayoutBatch('/root', claim(), { env });

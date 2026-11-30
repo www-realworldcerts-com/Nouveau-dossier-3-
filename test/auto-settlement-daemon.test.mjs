@@ -1159,6 +1159,35 @@ test('an empty ledger is an empty queue, not a read failure', async () => {
     assert.deepEqual(await daemon.fetchReadyForSettlement({ entity: { list: async () => [] } }), []);
 });
 
+// Ingest writes the proof into `metadata`; the daemon's filter only looked at
+// the top-level field, so proof-in-metadata rows were never queued even though
+// the settlement gate (which reads metadata first) would have paid them.
+test('a row whose proof lives only in metadata is queued for settlement', async () => {
+    const metadataOnly = revenueEvent('evt-metadata-proof-1', 19, { verification_proof: null });
+    metadataOnly.metadata = {
+        verification_proof: {
+            type: 'paypal_capture',
+            psp_id: '5O190127TN364715T',
+            amount: 19,
+            currency: 'USD',
+            timestamp: metadataOnly.created_at
+        }
+    };
+    const noProof = revenueEvent('evt-no-proof-1', 19, { verification_proof: null });
+    const legacy = revenueEvent('evt-legacy-proof-1', 19);
+
+    const entity = {
+        list: async (sort, limit, offset) => (offset === 0 ? [metadataOnly, noProof, legacy] : [])
+    };
+    const ready = await daemon.fetchReadyForSettlement({ entity });
+
+    assert.deepEqual(
+        ready.map(event => event.id).sort(),
+        ['evt-legacy-proof-1', 'evt-metadata-proof-1'],
+        'a proof in either place makes a row settleable; no proof at all does not'
+    );
+});
+
 test('a read failure is reported as a cycle error and nothing is settled', async () => {
     resetClaims();
     fs.rmSync(exportsDir, { recursive: true, force: true });

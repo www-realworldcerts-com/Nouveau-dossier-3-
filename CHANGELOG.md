@@ -1,6 +1,17 @@
 # Changelog
 
 ## 2026-11-25
+- The settlement daemon now queues rows whose proof lives only in metadata.
+  `fetchReadyForSettlement` required a non-empty top-level `verification_proof`,
+  but ingest writes the proof into `metadata`, so a row carrying only
+  `metadata.verification_proof` was never selected — while the settlement gate,
+  which resolves the proof through the shared `revenueVerificationProof`, would
+  have approved and paid it. Those rows sat unsettled indefinitely with no
+  finding. The ready filter now uses the same resolver, so metadata and legacy
+  top-level proofs both make a row settleable and only a row with no proof at
+  all is skipped. A test feeds the fetch a metadata-only row, a proofless row
+  and a legacy top-level row, and asserts the first and third are queued while
+  the second is not.
 - The settlement daemon now pays exactly the amount and currency the gate
   approved, not the numbers in its earlier snapshot. `performSettlementCycle`
   lists the ready events once, then `processRailBatch` asks

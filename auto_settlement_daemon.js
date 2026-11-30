@@ -16,6 +16,7 @@ import {
   verificationProofCurrency
 } from './src/base44-revenue.mjs';
 import { normalizeCurrency } from './src/financial/currency.mjs';
+import { revenueVerificationProof } from './src/real/revenue-verification.mjs';
 import {
   recordSettlementCycleOk,
   recordSettlementDaemonError
@@ -585,6 +586,13 @@ async function reconcilePayoutClaims() {
  * nothing due, so settlement stalled for as long as the problem lasted while
  * every health signal stayed green. The cycle catches this and reports it as a
  * cycle error, and nothing is settled from a ledger that could not be read.
+ *
+ * "Verified" means the shared `revenueVerificationProof` resolver finds a proof
+ * on the row, not that the top-level `verification_proof` field is populated:
+ * ingest writes the proof into `metadata`, so a row with only
+ * `metadata.verification_proof` was never queued even though the settlement
+ * gate would have approved it. One resolver decides both, so a row cannot be
+ * settleable on one path and invisible on the other.
  */
 export async function fetchReadyForSettlement({ entity = null } = {}) {
   const revenueEntity = entity ??
@@ -615,14 +623,14 @@ export async function fetchReadyForSettlement({ entity = null } = {}) {
     );
   }
 
-  const events = allEvents.filter(e =>
-    e.status === 'VERIFIED' &&
-    !e.settled &&
-    !e.paid_out &&
-    isSettleableAmount(e) &&
-    e.verification_proof &&
-    Object.keys(e.verification_proof).length > 0
-  );
+  const events = allEvents.filter(e => {
+    if (!(e.status === 'VERIFIED' && !e.settled && !e.paid_out && isSettleableAmount(e))) return false;
+    const proof = revenueVerificationProof({
+      metadata: e.metadata,
+      verification_proof: e.verification_proof
+    });
+    return Boolean(proof) && Object.keys(proof).length > 0;
+  });
 
   // Hold an event for the batching window, then settle it. The window is a
   // lower bound on age: revenue that has already waited past it is due, and

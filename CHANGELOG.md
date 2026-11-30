@@ -1,6 +1,19 @@
 # Changelog
 
 ## 2026-11-25
+- The settlement daemon now pays exactly the amount and currency the gate
+  approved, not the numbers in its earlier snapshot. `performSettlementCycle`
+  lists the ready events once, then `processRailBatch` asks
+  `authorizeRevenueSettlement` about each row, which re-reads it; a row edited
+  in between — a corrected amount, a changed currency — had the gate approve
+  one transfer while the batch was built from the other, so the payout moved
+  money nobody authorised against evidence that never covered it. An approval
+  now returns the `amount` and `currency` it verified, and a batch item that
+  disagrees with either is refused (`STALE_SNAPSHOT`) and left unsettled
+  instead of entering the batch. Tests run a cycle whose listed snapshot says
+  19 against a row and bound evidence of 25, and assert nothing is exported or
+  marked while the refusal names both numbers, plus that an approval reports
+  what it verified.
 - Every path that reads a revenue row's verification proof now uses one
   precedence, defined in `revenueVerificationProof`: `metadata.verification_proof`
   wins and the top-level `verification_proof` is the fallback for older rows.

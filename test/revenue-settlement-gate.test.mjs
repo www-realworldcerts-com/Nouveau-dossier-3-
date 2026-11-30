@@ -172,6 +172,8 @@ test('a provider-backed row whose evidence was bound at ingest is approved', asy
     assert.equal(result.provider, 'paypal');
     assert.equal(result.psp_id, CAPTURE);
     assert.equal(result.evidence, 'paypal_capture_id');
+    assert.equal(result.amount, 19, 'an approval names the amount it verified');
+    assert.equal(result.currency, 'USD', 'an approval names the currency it verified');
     assert.equal(blocks.length, 1, 'settlement reads the ingest block; it does not chain another');
     assert.equal(blocks[0], BOUND_EVIDENCE);
 });

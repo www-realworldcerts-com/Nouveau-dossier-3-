@@ -537,6 +537,43 @@ test('a block that disagrees with the row is refused before the payout', async (
     );
 });
 
+test('a batch item that changed after the cycle read it is not paid', async () => {
+    resetClaims();
+    fs.rmSync(exportsDir, { recursive: true, force: true });
+    fs.mkdirSync(exportsDir, { recursive: true });
+
+    // The cycle lists its events first and the gate re-reads the row later. Here
+    // the row changed in between: the snapshot says 19, the row and its bound
+    // evidence say 25. The gate approves 25, so paying the snapshot's 19 would
+    // move money the gate never approved.
+    const snapshot = revenueEvent('evt-stale-1', 19);
+    writeEvents([revenueEvent('evt-stale-1', 25)]);
+
+    const loggedErrors = [];
+    const originalError = console.error;
+    console.error = (...args) => { loggedErrors.push(args.map(String).join(' ')); originalError(...args); };
+    const errorsBefore = daemon.getDaemonHealth().errorCount;
+    try {
+        await daemon.performSettlementCycle({ revenueEntity: { list: async () => [snapshot] } });
+    } finally {
+        console.error = originalError;
+    }
+
+    const [record] = readEvents();
+    assert.equal(record.status, 'VERIFIED', 'the row is not marked for a payout it was not part of');
+    assert.equal(record.settled, false);
+    assert.equal(record.payout_batch_id, undefined, 'it must not enter a payout batch');
+    assert.deepEqual(exportFiles(), [], 'no payout instruction is written');
+    assert.ok(
+        loggedErrors.some(line => line.includes('STALE_SNAPSHOT') && line.includes('25 USD') && line.includes('19 USD')),
+        'the refusal names the approved amount and the batch item it disagrees with'
+    );
+    assert.ok(
+        daemon.getDaemonHealth().errorCount > errorsBefore,
+        'the refusal is reported instead of silently skipping the row'
+    );
+});
+
 test('a payout whose rows were never marked is completed, not sent again', async () => {
     resetClaims();
     fs.rmSync(exportsDir, { recursive: true, force: true });

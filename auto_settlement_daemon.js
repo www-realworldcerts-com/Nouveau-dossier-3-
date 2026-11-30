@@ -144,6 +144,24 @@ function currencyMismatch(event, currency) {
   return null;
 }
 
+/**
+ * The difference between a batch item and the amount/currency the settlement
+ * gate approved for it, or null when they are the same money.
+ */
+function snapshotDisagreement(event, authorization) {
+  const approvedCurrency = normalizeCurrency(authorization.currency);
+  const snapshotCurrency = normalizeCurrency(event?.currency);
+  if (approvedCurrency !== snapshotCurrency) {
+    return `the gate verified ${approvedCurrency || 'no currency'}, this batch item records ${snapshotCurrency || 'no currency'}`;
+  }
+  const approvedAmount = Number(authorization.amount);
+  const snapshotAmount = Number(event?.amount);
+  if (!Number.isFinite(approvedAmount) || !Number.isFinite(snapshotAmount) || approvedAmount !== snapshotAmount) {
+    return `the gate verified ${authorization.amount} ${approvedCurrency || ''}, this batch item records ${event?.amount} ${snapshotCurrency || ''}`.trim();
+  }
+  return null;
+}
+
 function envFlag(value) {
   return ['1', 'true', 'yes', 'on'].includes(String(value ?? '').trim().toLowerCase());
 }
@@ -705,6 +723,14 @@ async function processRailBatch(rail, events, currency) {
       if (!authorization.ok) {
         const detail = authorization.error || authorization.detail;
         throw new Error(`MONEY_GATE_FAIL: ${authorization.reason}${detail ? ` (${detail})` : ''}`);
+      }
+      // The gate reads the row now; this event was read earlier in the cycle.
+      // A row edited in between would otherwise be paid the snapshot's numbers
+      // after the gate approved different ones, so the batch must carry exactly
+      // what was approved.
+      const approved = snapshotDisagreement(event, authorization);
+      if (approved) {
+        throw new Error(`STALE_SNAPSHOT: ${approved}; left unsettled`);
       }
       validEvents.push(event);
     } catch (e) {

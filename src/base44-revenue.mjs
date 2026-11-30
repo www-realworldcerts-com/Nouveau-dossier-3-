@@ -603,6 +603,11 @@ async function findRevenueRowById(entity, revenueEventId) {
  * has to be the one the row's own `verification_proof` names, so a row recorded
  * as dollars cannot settle a capture the provider verified in euros.
  *
+ * An approval returns the `amount` and `currency` that were actually verified,
+ * not the row's current numbers: the caller pays from a snapshot it read
+ * earlier, and those are the numbers this gate approved. A caller that pays
+ * anything else is refused by the daemon's batch check.
+ *
  * Never throws. The caller must write nothing when `ok` is false and report
  * `reason` instead of letting the settlement disappear.
  */
@@ -739,6 +744,10 @@ async function decideRevenueSettlement(base44, cfg, { revenueEventId } = {}) {
     reason: null,
     provider: verification.provider,
     psp_id: verification.psp_id,
-    evidence: verification.source
+    evidence: verification.source,
+    // What this approval covers. The row can change between the caller's read
+    // and this gate's, so the caller must pay these numbers, not its snapshot's.
+    amount: proof.amount,
+    currency: normalizeCurrency(proof.currency)
   };
 }

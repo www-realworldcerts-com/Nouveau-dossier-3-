@@ -161,6 +161,24 @@ export function exportedClaimsAwaitingConfirmation(claims = []) {
     );
 }
 
+/**
+ * How many attempts of these rows were released as never sent. A released
+ * attempt is money that did not move, so the rows may travel again — but under
+ * a new batch id, because the old one still names an export file an operator may
+ * have uploaded by hand. Records written before `batch_key` existed fall back to
+ * their own id, which for an attempt-0 batch is the same key.
+ */
+export function releasedPayoutAttempts(root = process.cwd(), baseBatchId = '', { env = process.env } = {}) {
+    const id = String(baseBatchId ?? '').trim();
+    if (!id) return 0;
+    const store = readPayoutClaims(root, { env });
+    if (store.error) return 0;
+    return store.claims.filter(claim =>
+        String(claim?.batch_key ?? claim?.batch_id ?? '') === id &&
+        claim?.resolution?.outcome === 'not_sent'
+    ).length;
+}
+
 /** The revenue rows every open claim reserves. */
 export function claimedRevenueEventIds(claims = []) {
     const ids = new Set();
@@ -221,8 +239,18 @@ export function claimPayoutBatch(root = process.cwd(), claim = {}, { env = proce
         }
 
         const ids = new Set((claim.revenue_event_ids ?? []).map(id => String(id)).filter(Boolean));
+        // A recorded batch id is never reused, open or closed. Replacing a closed
+        // record would drop the resolution of the transfer that id paid, and the
+        // next transfer would inherit the same id — one id covering two payments.
+        const sameBatch = store.claims.find(existing => String(existing?.batch_id ?? '') === batchId);
+        if (sameBatch) {
+            return {
+                claimed: false,
+                reason: OPEN_STATUSES.has(sameBatch.status) ? 'already_claimed' : 'batch_already_closed',
+                existing: sameBatch
+            };
+        }
         const conflict = openPayoutClaims(store.claims).find(existing =>
-            String(existing?.batch_id ?? '') === batchId ||
             (existing?.revenue_event_ids ?? []).some(id => ids.has(String(id)))
         );
         if (conflict) return { claimed: false, reason: 'already_claimed', existing: conflict };
@@ -237,11 +265,7 @@ export function claimPayoutBatch(root = process.cwd(), claim = {}, { env = proce
             execution: null,
             error: null
         };
-        const claims = [
-            ...store.claims.filter(existing => String(existing?.batch_id ?? '') !== batchId),
-            record
-        ];
-        savePayoutClaims(store.path, claims);
+        savePayoutClaims(store.path, [...store.claims, record]);
         return { claimed: true, claim: record };
     } finally {
         lock.release();
@@ -304,6 +328,12 @@ export function confirmPayoutBatch(root = process.cwd(), batchId = '', { by = nu
         if (OPEN_STATUSES.has(existing.status)) return { confirmed: false, reason: 'claim_open', claim: existing };
         if (existing.resolution?.outcome === 'not_sent') return { confirmed: false, reason: 'never_sent', claim: existing };
         if (existing.resolution?.outcome === 'paid') return { confirmed: false, reason: 'already_confirmed', claim: existing };
+        // One id pays one transfer: a paid confirmation already recorded under it
+        // refuses a second one, whichever record holds it, so a duplicated record
+        // cannot record the same payout twice.
+        const paid = store.claims.find(claim =>
+            String(claim?.batch_id ?? '') === id && claim?.resolution?.outcome === 'paid');
+        if (paid) return { confirmed: false, reason: 'already_confirmed', claim: paid };
 
         const next = {
             ...existing,

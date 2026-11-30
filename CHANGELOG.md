@@ -1,6 +1,26 @@
 # Changelog
 
 ## 2026-11-25
+- A batch id now names the transfer, not just its rows, and is never reused.
+  `computeBatchId` hashed only the rail and the sorted row ids, so a batch that
+  was released as never sent recomputed the same id on the next cycle — and
+  `claimPayoutBatch` replaced the closed record it found there, dropping the
+  released attempt's resolution. The old export file and the new transfer then
+  shared one id, and a confirmation could not say which of them it paid. The id
+  now digests each row's amount and currency as well as its id, plus an attempt
+  number, so the same rows with a changed total or a new attempt are a different
+  batch; `releasedPayoutAttempts` counts the attempts already released for the
+  rows and the daemon builds the next one under that number. A recorded batch id
+  is never claimed again: an open one still refuses `already_claimed`, and a
+  closed one refuses `batch_already_closed` with the old record — and its
+  resolution — left intact, so a retried cycle with a lost row mark re-exports
+  nothing and waits for the operator's confirmation instead. A paid
+  confirmation already recorded under an id also refuses a second one
+  (`already_confirmed`) no matter which record holds it. Tests cover the
+  amount/currency/attempt id, a closed id refusing a re-claim without replacing
+  the record, the second paid confirmation, the released-attempt counter, a
+  released batch re-exporting under a new id, and a retried cycle no longer
+  exporting a second file.
 - The payout claim store is now written under an exclusive lock and flushed to
   disk. Every writer (`claimPayoutBatch`, `recordPayoutOutcome`,
   `confirmPayoutBatch`, `resolvePayoutClaim`) read-modify-wrote the whole JSON

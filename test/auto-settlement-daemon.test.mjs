@@ -273,17 +273,29 @@ test('a negative reversal row is never settled or exported', async () => {
 });
 
 test('the batch id is derived from the batch, so a retry reproduces it', async () => {
-    const events = [{ id: 'a' }, { id: 'b' }];
+    const events = [{ id: 'a', amount: 19, currency: 'USD' }, { id: 'b', amount: 5, currency: 'USD' }];
     const first = daemon.computeBatchId('PAYPAL', events);
     await new Promise(resolve => setTimeout(resolve, 5));
     assert.equal(daemon.computeBatchId('PAYPAL', [...events].reverse()), first, 'order must not matter');
     assert.equal(daemon.computeBatchId('PAYPAL', [{ id: 'a' }]), daemon.computeBatchId('PAYPAL', [{ id: 'a' }]));
     assert.notEqual(daemon.computeBatchId('PAYPAL', [{ id: 'a' }]), first);
     assert.notEqual(daemon.computeBatchId('BANK_WIRE', events), first, 'rails are distinct batches');
+    assert.notEqual(
+        daemon.computeBatchId('PAYPAL', [events[0], { ...events[1], amount: 6 }]),
+        first,
+        'a changed amount is a different transfer under the same rows'
+    );
+    assert.notEqual(
+        daemon.computeBatchId('PAYPAL', [events[0], { ...events[1], currency: 'EUR' }]),
+        first,
+        'a changed currency is a different transfer under the same rows'
+    );
+    assert.notEqual(daemon.computeBatchId('PAYPAL', events, { attempt: 1 }), first, 'a released attempt gets a new id');
     assert.match(first, /^BATCH_PAYPAL_[0-9a-f]{24}$/);
 });
 
-test('a retried cycle reuses the batch id instead of creating a second payout', async () => {
+test('a retried cycle cannot export again under a closed batch id', async () => {
+    resetClaims();
     fs.rmSync(exportsDir, { recursive: true, force: true });
     fs.mkdirSync(exportsDir, { recursive: true });
     writeEvents([revenueEvent('evt-retry-1', 19)]);
@@ -291,14 +303,22 @@ test('a retried cycle reuses the batch id instead of creating a second payout', 
     await daemon.performSettlementCycle();
     const firstId = readEvents()[0].payout_batch_id;
     const firstFiles = exportFiles();
+    const [firstClaim] = claims();
+    assert.equal(firstClaim.batch_id, firstId);
+    assert.equal(firstClaim.status, 'closed', 'the CSV export closed the claim');
 
     // The mark is lost (crash between export and update) and the event is
-    // picked up again: the same batch id must come back.
+    // picked up again. The batch id is reproduced — which is the guard: its
+    // claim is closed, so the same transfer is not written a second time.
     writeEvents([revenueEvent('evt-retry-1', 19)]);
     await daemon.performSettlementCycle();
 
-    assert.equal(readEvents()[0].payout_batch_id, firstId);
-    assert.deepEqual(exportFiles(), firstFiles, 'no second export under a new batch id');
+    assert.deepEqual(exportFiles(), firstFiles, 'no second export under the closed id');
+    const records = claims();
+    assert.equal(records.length, 1, 'the closed claim is not replaced');
+    assert.equal(records[0].status, 'closed');
+    assert.equal(records[0].execution.export_filename, firstClaim.execution.export_filename);
+    assert.equal(readEvents()[0].status, 'VERIFIED', 'the row waits for the export confirmation');
 });
 
 test('the batching window settles aged revenue and leaves fresh events alone', async () => {
@@ -870,6 +890,27 @@ test('a batch awaiting confirmation is not released from a missing export file',
     assert.equal(row.status, 'export_ready', 'nothing is released from an unproven export');
     const [after] = claims();
     assert.equal(after.resolution, undefined, 'the claim still waits for the operator');
+});
+
+test('a released batch is exported again under a new batch id', async () => {
+    const firstId = await exportBatch('evt-reattempt-1');
+
+    await daemon.resolveExportedBatch(firstId, { note: 'the file was never uploaded' });
+    assert.equal(readEvents()[0].status, 'VERIFIED');
+
+    await daemon.performSettlementCycle();
+
+    const [row] = readEvents();
+    assert.equal(row.status, 'export_ready');
+    assert.ok(row.payout_batch_id && row.payout_batch_id !== firstId, 'the released id is not reused');
+    assert.equal(exportFiles().length, 2, 'the new attempt has its own instruction file');
+
+    const records = claims();
+    assert.equal(records.length, 2);
+    assert.equal(records[0].batch_id, firstId);
+    assert.equal(records[0].resolution.outcome, 'not_sent', 'the released attempt keeps its resolution');
+    assert.equal(records[1].batch_id, row.payout_batch_id);
+    assert.equal(records[1].attempt, 1);
 });
 
 test('a claim is not closed when any of its rows cannot be released', async () => {

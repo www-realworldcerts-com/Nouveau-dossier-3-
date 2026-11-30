@@ -13,6 +13,7 @@ import {
     openPayoutClaims,
     readPayoutClaims,
     recordPayoutOutcome,
+    releasedPayoutAttempts,
     resolvePayoutClaim
 } from '../src/financial/payout-claims.mjs';
 
@@ -118,8 +119,80 @@ test('only a confirmed non-send closes a claim and frees its rows', t => {
     assert.deepEqual([...claimedRevenueEventIds(claims)], []);
     assert.equal(resolvePayoutClaim('/root', claim().batch_id, {}, { env }).reason, 'claim_already_closed');
 
-    // The rows can be claimed again, under the same deterministic batch id.
-    assert.equal(claimPayoutBatch('/root', claim(), { env }).claimed, true);
+    // The released id itself is spent — it still names the export file — so the
+    // rows travel again under a new attempt id, never the old one.
+    const reuse = claimPayoutBatch('/root', claim(), { env });
+    assert.equal(reuse.claimed, false);
+    assert.equal(reuse.reason, 'batch_already_closed');
+    assert.equal(
+        claimPayoutBatch('/root', claim({ batch_id: 'BATCH_PAYONEER_bbbbbbbbbbbbbbbbbbbbbbbb', batch_key: claim().batch_id, attempt: 1 }), { env }).claimed,
+        true
+    );
+});
+
+test('a closed batch id is never claimed again, so its resolution survives', t => {
+    const { env } = tempStore(t);
+    claimPayoutBatch('/root', claim(), { env });
+    recordPayoutOutcome('/root', claim().batch_id, {
+        status: PAYOUT_CLAIM_EXECUTED,
+        execution: { method: 'manual_csv', export_filename: 'payoneer_x.csv' }
+    }, { env });
+    recordPayoutOutcome('/root', claim().batch_id, { status: PAYOUT_CLAIM_CLOSED, error: null }, { env });
+
+    const again = claimPayoutBatch('/root', claim(), { env });
+    assert.equal(again.claimed, false);
+    assert.equal(again.reason, 'batch_already_closed');
+
+    const { claims } = readPayoutClaims('/root', { env });
+    assert.equal(claims.length, 1, 'the closed record is not replaced');
+    assert.equal(claims[0].status, 'closed');
+    assert.equal(claims[0].execution.export_filename, 'payoneer_x.csv', 'the transfer it paid is still recorded');
+});
+
+test('a second paid confirmation for the same id is refused', t => {
+    const { file, env } = tempStore(t);
+    claimPayoutBatch('/root', claim(), { env });
+    recordPayoutOutcome('/root', claim().batch_id, {
+        status: PAYOUT_CLAIM_EXECUTED,
+        execution: { method: 'manual_csv', export_filename: 'payoneer_x.csv' }
+    }, { env });
+    recordPayoutOutcome('/root', claim().batch_id, { status: PAYOUT_CLAIM_CLOSED, error: null }, { env });
+    assert.equal(confirmPayoutBatch('/root', claim().batch_id, { by: 'owner' }, { env }).confirmed, true);
+
+    // Even if an older store holds a second record for the id, the paid one wins.
+    const { claims } = readPayoutClaims('/root', { env });
+    fs.writeFileSync(file, JSON.stringify({
+        version: 1,
+        claims: [
+            { ...claims[0], resolution: null },
+            claims[0]
+        ]
+    }, null, 2));
+
+    const second = confirmPayoutBatch('/root', claim().batch_id, {}, { env });
+    assert.equal(second.confirmed, false);
+    assert.equal(second.reason, 'already_confirmed');
+});
+
+test('only a released attempt moves the next attempt number', t => {
+    const { env } = tempStore(t);
+    const base = claim().batch_id;
+
+    assert.equal(releasedPayoutAttempts('/root', base, { env }), 0);
+
+    claimPayoutBatch('/root', claim({ batch_key: base, attempt: 0 }), { env });
+    recordPayoutOutcome('/root', base, {
+        status: PAYOUT_CLAIM_EXECUTED,
+        execution: { method: 'manual_csv', export_filename: 'payoneer_x.csv' }
+    }, { env });
+    recordPayoutOutcome('/root', base, { status: PAYOUT_CLAIM_CLOSED, error: null }, { env });
+    assert.equal(releasedPayoutAttempts('/root', base, { env }), 0, 'an export awaiting confirmation is not released');
+
+    resolvePayoutClaim('/root', base, { note: 'never uploaded', fromAwaitingConfirmation: true }, { env });
+    assert.equal(releasedPayoutAttempts('/root', base, { env }), 1);
+
+    claimPayoutBatch('/root', claim({ batch_id: 'BATCH_PAYONEER_cccccccccccccccccccccccc', batch_key: base, attempt: 1 }), { env });
+    assert.equal(releasedPayoutAttempts('/root', base, { env }), 1, 'a live attempt is not released');
 });
 
 test('only a closed export can be confirmed as paid, and only once', t => {

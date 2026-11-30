@@ -31,6 +31,7 @@ import {
   openPayoutClaims,
   readPayoutClaims,
   recordPayoutOutcome,
+  releasedPayoutAttempts,
   resolvePayoutClaim,
   PAYOUT_CLAIM_CLOSED,
   PAYOUT_CLAIM_EXECUTED
@@ -86,18 +87,37 @@ function isSettleableAmount(event) {
   return Number.isFinite(amount) && amount > 0;
 }
 
+function normalizeBatchAmount(value) {
+  const amount = Number(value);
+  if (!Number.isFinite(amount)) return String(value ?? '');
+  return String(Number(amount.toFixed(6)));
+}
+
 /**
  * PayPal rejects a reused `sender_batch_id` for 30 days, so the id must be a
  * function of the batch contents, not of when the batch was built. A retry of
- * the same events then reproduces the id and is refused by the provider
+ * the same attempt then reproduces the id and is refused by the provider
  * instead of paying twice.
+ *
+ * The id names each row's amount and currency as well as its id: the same
+ * revenue rows with a changed total are a different transfer, and an id that
+ * only hashed the row ids could cover both. `attempt` separates a batch that
+ * was released as never sent from the one that carried the same rows before —
+ * its export file and closed claim keep the old id, so the next transfer must
+ * not be paid under it.
  */
-export function computeBatchId(rail, events) {
-  const content = (events ?? [])
-    .map(event => String(event?.id ?? ''))
-    .filter(Boolean)
+export function computeBatchId(rail, events, { attempt = 0 } = {}) {
+  const tries = Number.isInteger(Number(attempt)) && Number(attempt) > 0 ? Number(attempt) : 0;
+  const rows = (events ?? [])
+    .map(event => [
+      String(event?.id ?? ''),
+      normalizeBatchAmount(event?.amount),
+      String(event?.currency ?? '')
+    ].join('\t'))
+    .filter(row => row.split('\t')[0])
     .sort()
     .join('\n');
+  const content = `rail=${rail}\nattempt=${tries}\n${rows}`;
   const digest = crypto.createHash('sha256').update(content).digest('hex').slice(0, 24);
   return `BATCH_${rail}_${digest}`;
 }
@@ -562,9 +582,12 @@ async function processRailBatch(rail, events) {
     return;
   }
 
-  // Step 2: Create payout batch
-  const batch = await createPayoutBatch(rail, validEvents);
-  console.log(`📦 Created batch: ${batch.batch_id}`);
+  // Step 2: Create payout batch. An attempt that was released as never sent
+  // must not reuse its id: the export file written under that id may already
+  // have been uploaded, and the closed claim keeps it.
+  const attempt = releasedPayoutAttempts(process.cwd(), computeBatchId(rail, validEvents));
+  const batch = await createPayoutBatch(rail, validEvents, attempt);
+  console.log(`📦 Created batch: ${batch.batch_id} (attempt ${attempt})`);
 
   // Step 3: Auto-approve (if under threshold)
   const totalAmount = validEvents.reduce((sum, e) => sum + Number(e.amount), 0);
@@ -594,6 +617,8 @@ async function processRailBatch(rail, events) {
   // it is flushed before the rail is called.
   const claim = claimPayoutBatch(process.cwd(), {
     batch_id: batch.batch_id,
+    batch_key: batch.batch_key,
+    attempt: batch.batch_attempt,
     rail,
     revenue_event_ids: batch.revenue_event_ids,
     amount: totalAmount,
@@ -644,12 +669,16 @@ async function processRailBatch(rail, events) {
 /**
  * Creates a payout batch in the ledger
  */
-async function createPayoutBatch(rail, events) {
+async function createPayoutBatch(rail, events, attempt = 0) {
   const totalAmount = events.reduce((sum, e) => sum + Number(e.amount), 0);
   const currency = events[0]?.currency || 'USD';
 
   const batch = {
-    batch_id: computeBatchId(rail, events),
+    batch_id: computeBatchId(rail, events, { attempt }),
+    // The attempt-0 id: the key every attempt of these rows shares, so a
+    // released attempt can be counted and the next one numbered.
+    batch_key: computeBatchId(rail, events),
+    batch_attempt: attempt,
     rail,
     total_amount: totalAmount,
     currency,

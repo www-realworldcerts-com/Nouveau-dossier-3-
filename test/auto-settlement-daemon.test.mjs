@@ -113,6 +113,20 @@ function revenueEvent(id, amount, overrides = {}) {
     };
 }
 
+function eurRevenueEvent(id, amount, overrides = {}) {
+    return revenueEvent(id, amount, {
+        currency: 'EUR',
+        verification_proof: {
+            type: 'paypal_capture',
+            psp_id: '5O190127TN364715T',
+            amount,
+            currency: 'EUR',
+            timestamp: hoursAgo(48)
+        },
+        ...overrides
+    });
+}
+
 function writeEvents(events) {
     fs.writeFileSync(storePath, JSON.stringify({ entities: { RevenueEvent: { records: events } } }));
 }
@@ -345,6 +359,71 @@ test('the batching window settles aged revenue and leaves fresh events alone', a
     assert.equal(freshRecord.settled, false);
     assert.equal(freshRecord.payout_batch_id, undefined, 'a fresh event must not enter a batch');
     assert.doesNotMatch(csvText(), /evt-fresh-1/);
+});
+
+test('a row in a currency no owner account receives is left for a human', async () => {
+    resetClaims();
+    fs.rmSync(exportsDir, { recursive: true, force: true });
+    fs.mkdirSync(exportsDir, { recursive: true });
+    writeEvents([revenueEvent('evt-usd-mixed-1', 19), eurRevenueEvent('evt-eur-mixed-1', 19)]);
+
+    await daemon.performSettlementCycle();
+
+    const rows = readEvents();
+    assert.equal(rows.find(row => row.id === 'evt-usd-mixed-1').status, 'export_ready');
+    const eur = rows.find(row => row.id === 'evt-eur-mixed-1');
+    assert.equal(eur.status, 'VERIFIED', 'a euro row is not paid as dollars');
+    assert.equal(eur.payout_batch_id, undefined);
+    assert.equal(exportFiles().length, 1, 'the euro row is not exported');
+    assert.doesNotMatch(csvText(), /evt-eur-mixed-1/);
+});
+
+test('a declared currency is batched separately under its own ceiling', async () => {
+    resetClaims();
+    fs.rmSync(exportsDir, { recursive: true, force: true });
+    fs.mkdirSync(exportsDir, { recursive: true });
+    const savedCurrencies = process.env.OWNER_PAYABLE_CURRENCIES;
+    const savedCeiling = process.env.AUTO_APPROVE_THRESHOLD_EUR;
+    delete process.env.AUTO_APPROVE_THRESHOLD_EUR;
+    process.env.OWNER_PAYABLE_CURRENCIES = 'USD,EUR';
+    try {
+        writeEvents([revenueEvent('evt-usd-split-1', 19), eurRevenueEvent('evt-eur-split-1', 19)]);
+        await daemon.performSettlementCycle();
+
+        // The dollar ceiling is not a euro ceiling: the euro batch waits.
+        let rows = readEvents();
+        assert.equal(rows.find(row => row.id === 'evt-usd-split-1').status, 'export_ready');
+        assert.equal(rows.find(row => row.id === 'evt-eur-split-1').status, 'VERIFIED');
+        assert.equal(exportFiles().length, 1, 'only the dollar batch is exported');
+
+        // With a euro ceiling of its own it pays, as its own batch.
+        process.env.AUTO_APPROVE_THRESHOLD_EUR = '50';
+        await daemon.performSettlementCycle();
+
+        rows = readEvents();
+        assert.equal(rows.find(row => row.id === 'evt-eur-split-1').status, 'export_ready');
+        assert.equal(exportFiles().length, 2, 'two currencies, two batches');
+        assert.equal(
+            new Set(rows.map(row => row.payout_batch_id)).size,
+            2,
+            'the rows did not share one batch id'
+        );
+    } finally {
+        if (savedCurrencies === undefined) delete process.env.OWNER_PAYABLE_CURRENCIES;
+        else process.env.OWNER_PAYABLE_CURRENCIES = savedCurrencies;
+        if (savedCeiling === undefined) delete process.env.AUTO_APPROVE_THRESHOLD_EUR;
+        else process.env.AUTO_APPROVE_THRESHOLD_EUR = savedCeiling;
+    }
+});
+
+test('a mixed-currency batch is refused before anything is written', async () => {
+    await assert.rejects(
+        daemon.createPayoutBatch('PAYONEER', [
+            { id: 'evt-mix-usd', amount: 19, currency: 'USD' },
+            { id: 'evt-mix-eur', amount: 19, currency: 'EUR' }
+        ]),
+        /MIXED_CURRENCY_BATCH/
+    );
 });
 
 test('a block that disagrees with the row is refused before the payout', async () => {

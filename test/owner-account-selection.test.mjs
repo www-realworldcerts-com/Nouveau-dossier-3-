@@ -65,6 +65,22 @@ test('an account its rail cannot pay is never selected', () => {
     });
 });
 
+test('a currency no owner account receives is not routed to a dollar account', () => {
+    const saved = process.env.OWNER_PAYABLE_CURRENCIES;
+    try {
+        delete process.env.OWNER_PAYABLE_CURRENCIES;
+        assert.equal(selectOptimalOwnerAccount(19, 'EUR'), null, 'nothing is assumed about a euro payout');
+        assert.throws(() => generateOwnerPayoutConfig(19, 'EUR'), /NO_PAYABLE_OWNER_ACCOUNT/);
+
+        process.env.OWNER_PAYABLE_CURRENCIES = 'usd, eur';
+        assert.equal(selectOptimalOwnerAccount(19, 'EUR').type, 'PAYONEER', 'a declared currency is payable');
+        assert.equal(selectOptimalOwnerAccount(19, 'GBP'), null, 'an undeclared currency is still refused');
+    } finally {
+        if (saved === undefined) delete process.env.OWNER_PAYABLE_CURRENCIES;
+        else process.env.OWNER_PAYABLE_CURRENCIES = saved;
+    }
+});
+
 test('a disabled account is not selected', () => {
     withAccounts({ bank: { enabled: false } }, () => {
         assert.equal(selectOptimalOwnerAccount(5000, 'USD'), OWNER_ACCOUNTS.payoneer);

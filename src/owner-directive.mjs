@@ -47,7 +47,28 @@ export function ownerAccountDestination(account) {
   return null;
 }
 
+const DEFAULT_PAYABLE_OWNER_CURRENCIES = ['USD'];
+
+/**
+ * The currencies the owner accounts may be paid in. Every destination in the
+ * registry is configured as a dollar-receiving account, and nothing here
+ * converts: a EUR row routed to one would be rejected by the rail or land as a
+ * different amount than the ledger says. Declare another currency with
+ * `OWNER_PAYABLE_CURRENCIES=EUR,USD` only once the account is known to receive
+ * it; until then such a row is left for a human.
+ */
+export function payableOwnerCurrencies(env = process.env) {
+  const configured = String(env?.OWNER_PAYABLE_CURRENCIES ?? '').trim();
+  const codes = configured ? configured.split(',') : DEFAULT_PAYABLE_OWNER_CURRENCIES;
+  return new Set(codes.map(code => code.trim().toUpperCase()).filter(Boolean));
+}
+
 export function selectOptimalOwnerAccount(amount, currency) {
+  // A currency this daemon has no account for selects nothing, rather than the
+  // dollar account it happened to rank first.
+  const code = String(currency ?? '').trim().toUpperCase();
+  if (!payableOwnerCurrencies().has(code)) return null;
+
   // Amount bands keep the fees down; each falls back to the other account when
   // the preferred one cannot be paid, and nothing is selected rather than a
   // destination no rail can pay.

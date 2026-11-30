@@ -1,6 +1,26 @@
 # Changelog
 
 ## 2026-11-25
+- Settlement batches are now one rail and one currency. `groupEventsByRail`
+  keyed batches on the rail alone, `createPayoutBatch` summed every event's
+  amount and then labelled the total with the first row's currency, and the
+  auto-approve ceiling — a dollar figure — was compared with that mixed total,
+  so a EUR row could be paid as part of a USD batch at an amount nobody chose.
+  Grouping now keys on rail and currency, a row with no three-letter currency
+  is left for a human (`CURRENCY_MISSING`), and `createPayoutBatch` refuses any
+  batch that still reaches it with more than one currency
+  (`MIXED_CURRENCY_BATCH`); its items are priced in the batch currency rather
+  than each row's own string. The ceiling is per currency: the tier figures stay
+  the dollar ceilings, another currency is auto-approved only up to its own
+  `AUTO_APPROVE_THRESHOLD_<CCY>` (or per-tier `..._WEEK1`/`_WEEK2`/`_WEEK3`/
+  `_DEFAULT`) and otherwise waits for manual approval. `selectOptimalOwnerAccount`
+  now uses the currency it was given: it selects nothing for a currency the
+  owner accounts are not declared to receive, instead of routing it to the
+  dollar account, and `OWNER_PAYABLE_CURRENCIES` (default `USD`) declares the
+  ones they do. Tests cover a euro row left unpaid beside a dollar row, the two
+  currencies exporting as two batches once both a payable currency and its own
+  ceiling are declared, the mixed-currency refusal, and the currency-aware
+  account selection.
 - A batch id now names the transfer, not just its rows, and is never reused.
   `computeBatchId` hashed only the rail and the sorted row ids, so a batch that
   was released as never sent recomputed the same id on the next cycle — and

@@ -122,17 +122,40 @@ export function computeBatchId(rail, events, { attempt = 0 } = {}) {
   return `BATCH_${rail}_${digest}`;
 }
 
-// Helper function to get current auto-approve threshold based on deployment age
-function getCurrentAutoApproveThreshold() {
+function normalizeCurrency(value) {
+  const code = String(value ?? '').trim().toUpperCase();
+  return /^[A-Z]{3}$/.test(code) ? code : '';
+}
+
+/**
+ * The auto-approve ceiling for a currency, or null when that currency has no
+ * ceiling configured.
+ *
+ * The tier figures are dollars. Another currency gets its own figure from
+ * `AUTO_APPROVE_THRESHOLD_<CCY>` (or a per-tier `..._WEEK1`/`_WEEK2`/
+ * `_WEEK3`/`_DEFAULT`), and until one is set the batch waits for manual
+ * approval: a dollar ceiling is never compared with a total in another
+ * currency, because the comparison would approve an amount nobody chose.
+ */
+function getCurrentAutoApproveThreshold(currency = 'USD') {
   const now = new Date();
   const daysSinceDeployment = Math.floor(
     (now - CONFIG.DEPLOYMENT_START_DATE) / (1000 * 60 * 60 * 24)
   );
+  const tier = daysSinceDeployment < 7
+    ? 'week1'
+    : daysSinceDeployment < 14
+      ? 'week2'
+      : daysSinceDeployment < 21 ? 'week3' : 'default';
 
-  if (daysSinceDeployment < 7) return CONFIG.AUTO_APPROVE_THRESHOLD.week1;
-  if (daysSinceDeployment < 14) return CONFIG.AUTO_APPROVE_THRESHOLD.week2;
-  if (daysSinceDeployment < 21) return CONFIG.AUTO_APPROVE_THRESHOLD.week3;
-  return CONFIG.AUTO_APPROVE_THRESHOLD.default;
+  const code = normalizeCurrency(currency);
+  if (!code) return null;
+  if (code === 'USD') return CONFIG.AUTO_APPROVE_THRESHOLD[tier];
+
+  const prefix = `AUTO_APPROVE_THRESHOLD_${code}`;
+  const configured = process.env[`${prefix}_${tier.toUpperCase()}`] ?? process.env[prefix];
+  const value = Number(configured);
+  return Number.isFinite(value) && value > 0 ? value : null;
 }
 
 
@@ -298,12 +321,12 @@ export async function performSettlementCycle() {
 
     console.log(`📦 Found ${readyEvents.length} events ready for settlement`);
 
-    // Step 2: Group events by optimal rail
-    const batchesByRail = groupEventsByRail(readyEvents);
+    // Step 2: Group events by optimal rail and currency
+    const batches = groupEventsByRail(readyEvents);
 
     // Step 3: Process each rail batch
-    for (const [rail, events] of Object.entries(batchesByRail)) {
-      console.log(`\n💰 Processing ${rail} batch: ${events.length} events`);
+    for (const { rail, currency, events } of batches) {
+      console.log(`\n💰 Processing ${rail} batch: ${events.length} events (${currency})`);
 
       try {
         await processRailBatch(rail, events);
@@ -517,30 +540,42 @@ async function fetchReadyForSettlement() {
 /**
  * Groups events by optimal payment rail
  */
+/**
+ * Group events by rail and currency. A batch is one transfer in one currency,
+ * so the key is the pair: grouping on the rail alone merged EUR rows into the
+ * USD batch, summed their amounts as if the numbers were comparable and paid
+ * the total as USD.
+ */
 function groupEventsByRail(events) {
-  const batches = {};
+  const batches = new Map();
 
   for (const event of events) {
-    const account = selectOptimalOwnerAccount(event.amount, event.currency);
-    const rail = account?.type;
-
-    // Never guess: an event with no payable owner account is left for a human
-    // instead of being routed to a rail that cannot pay it.
-    if (!rail) {
-      const message = `NO_PAYABLE_OWNER_ACCOUNT: ${event.id} (${event.amount} ${event.currency}) has no owner account this daemon can pay; left unsettled`;
+    const currency = normalizeCurrency(event.currency);
+    if (!currency) {
+      const message = `CURRENCY_MISSING: ${event.id} (${event.amount}) has no usable currency code; left unsettled`;
       console.error(`❌ ${message}`);
       state.addError(new Error(message));
       continue;
     }
 
-    if (!batches[rail]) {
-      batches[rail] = [];
+    const account = selectOptimalOwnerAccount(event.amount, currency);
+    const rail = account?.type;
+
+    // Never guess: an event with no payable owner account is left for a human
+    // instead of being routed to a rail that cannot pay its currency.
+    if (!rail) {
+      const message = `NO_PAYABLE_OWNER_ACCOUNT: ${event.id} (${event.amount} ${currency}) has no owner account this daemon can pay; left unsettled`;
+      console.error(`❌ ${message}`);
+      state.addError(new Error(message));
+      continue;
     }
 
-    batches[rail].push(event);
+    const key = `${rail}:${currency}`;
+    if (!batches.has(key)) batches.set(key, { rail, currency, events: [] });
+    batches.get(key).events.push(event);
   }
 
-  return batches;
+  return [...batches.values()];
 }
 
 /**
@@ -589,17 +624,22 @@ async function processRailBatch(rail, events) {
   const batch = await createPayoutBatch(rail, validEvents, attempt);
   console.log(`📦 Created batch: ${batch.batch_id} (attempt ${attempt})`);
 
-  // Step 3: Auto-approve (if under threshold)
+  // Step 3: Auto-approve (if under this currency's ceiling)
   const totalAmount = validEvents.reduce((sum, e) => sum + Number(e.amount), 0);
-  const currentThreshold = getCurrentAutoApproveThreshold();
+  const currentThreshold = getCurrentAutoApproveThreshold(batch.currency);
 
-  console.log(`💰 Batch amount: $${totalAmount.toFixed(2)}, Current threshold: $${currentThreshold}`);
+  console.log(`💰 Batch amount: ${totalAmount.toFixed(2)} ${batch.currency}, current threshold: ${currentThreshold ?? 'none'}`);
+
+  if (currentThreshold === null) {
+    console.log(`⏳ Batch requires manual approval (${totalAmount.toFixed(2)} ${batch.currency}): no auto-approve ceiling is configured for ${batch.currency}`);
+    return; // Wait for manual approval
+  }
 
   if (totalAmount <= currentThreshold || CONFIG.ENABLE_EMERGENCY_MODE) {
-    console.log(`✅ Auto-approving batch ($${totalAmount.toFixed(2)} ${validEvents[0]?.currency || 'USD'})`);
+    console.log(`✅ Auto-approving batch (${totalAmount.toFixed(2)} ${batch.currency})`);
     await approveBatch(batch.batch_id);
   } else {
-    console.log(`⏳ Batch requires manual approval ($${totalAmount.toFixed(2)} ${validEvents[0]?.currency || 'USD'})`);
+    console.log(`⏳ Batch requires manual approval (${totalAmount.toFixed(2)} ${batch.currency})`);
     return; // Wait for manual approval
   }
 
@@ -670,8 +710,17 @@ async function processRailBatch(rail, events) {
  * Creates a payout batch in the ledger
  */
 async function createPayoutBatch(rail, events, attempt = 0) {
+  // One transfer pays one currency. Summing across currencies would add
+  // amounts that are not comparable and then send the total under whichever
+  // currency happened to be first in the batch.
+  const currencies = [...new Set(events.map(event => normalizeCurrency(event.currency)).filter(Boolean))];
+  if (currencies.length !== 1) {
+    throw new Error(
+      `MIXED_CURRENCY_BATCH: ${rail} batch carries ${currencies.join(', ') || 'no'} currency; a transfer pays exactly one`
+    );
+  }
+  const currency = currencies[0];
   const totalAmount = events.reduce((sum, e) => sum + Number(e.amount), 0);
-  const currency = events[0]?.currency || 'USD';
 
   const batch = {
     batch_id: computeBatchId(rail, events, { attempt }),
@@ -685,7 +734,7 @@ async function createPayoutBatch(rail, events, attempt = 0) {
     status: 'pending_approval',
     revenue_event_ids: events.map(e => e.id),
     items: events.map(e => ({
-      ...generateOwnerPayoutConfig(Number(e.amount), e.currency),
+      ...generateOwnerPayoutConfig(Number(e.amount), currency),
       sender_item_id: e.id
     })),
     created_at: new Date().toISOString(),
@@ -1315,7 +1364,7 @@ export function emergencyStop({ reason = 'emergencyStop() called', by = 'daemon'
  * Confirms that an exported (manual CSV) batch was paid, marking its rows
  * `paid_out`. The only way an exported row stops being `export_ready`.
  */
-export { confirmExportedBatch, resolveExportedBatch };
+export { confirmExportedBatch, createPayoutBatch, resolveExportedBatch };
 
 export async function triggerManualSettlement() {
   const latch = emergencyStopState();

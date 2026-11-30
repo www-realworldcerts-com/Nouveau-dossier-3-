@@ -65,20 +65,37 @@ test('an account its rail cannot pay is never selected', () => {
     });
 });
 
-test('a currency no owner account receives is not routed to a dollar account', () => {
-    const saved = process.env.OWNER_PAYABLE_CURRENCIES;
-    try {
-        delete process.env.OWNER_PAYABLE_CURRENCIES;
-        assert.equal(selectOptimalOwnerAccount(19, 'EUR'), null, 'nothing is assumed about a euro payout');
-        assert.throws(() => generateOwnerPayoutConfig(19, 'EUR'), /NO_PAYABLE_OWNER_ACCOUNT/);
+test('a currency no owner account declares is not routed to a dollar account', () => {
+    assert.equal(selectOptimalOwnerAccount(19, 'EUR'), null, 'nothing is assumed about a euro payout');
+    assert.throws(() => generateOwnerPayoutConfig(19, 'EUR'), /NO_PAYABLE_OWNER_ACCOUNT/);
 
-        process.env.OWNER_PAYABLE_CURRENCIES = 'usd, eur';
+    withAccounts({ payoneer: { currencies: ['usd', 'eur'] } }, () => {
         assert.equal(selectOptimalOwnerAccount(19, 'EUR').type, 'PAYONEER', 'a declared currency is payable');
         assert.equal(selectOptimalOwnerAccount(19, 'GBP'), null, 'an undeclared currency is still refused');
-    } finally {
-        if (saved === undefined) delete process.env.OWNER_PAYABLE_CURRENCIES;
-        else process.env.OWNER_PAYABLE_CURRENCIES = saved;
-    }
+    });
+});
+
+test('the currency is checked on the account that would be paid', () => {
+    withAccounts({
+        bank: { currencies: ['USD'] },
+        payoneer: { currencies: ['USD', 'EUR'] }
+    }, () => {
+        // Above the band threshold the bank is preferred. It does not receive
+        // euros, so selection falls through to the account that does instead of
+        // returning the first account in the band.
+        assert.equal(selectOptimalOwnerAccount(5000, 'USD').type, 'BANK_WIRE');
+        assert.equal(selectOptimalOwnerAccount(5000, 'EUR').type, 'PAYONEER');
+        assert.equal(generateOwnerPayoutConfig(5000, 'EUR').recipient, OWNER_ACCOUNTS.payoneer.accountId);
+    });
+
+    withAccounts({
+        bank: { currencies: ['USD', 'EUR'] },
+        payoneer: { currencies: ['USD'] }
+    }, () => {
+        // The small band prefers Payoneer; a euro row it cannot receive falls
+        // through to the euro-capable bank instead.
+        assert.equal(selectOptimalOwnerAccount(19, 'EUR').type, 'BANK_WIRE');
+    });
 });
 
 test('a disabled account is not selected', () => {

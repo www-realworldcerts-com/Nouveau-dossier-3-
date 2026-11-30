@@ -25,6 +25,10 @@ export const OWNER_ACCOUNTS = {
         type: 'BANK_WIRE',
         rib: '007810000448500030594182',
         label: 'Attijari',
+        // The currencies this account is declared to receive. A settlement is
+        // only routed here for one of them; declare more only once the account
+        // is known to receive them.
+        currencies: ['USD'],
         enabled: true,
         priority: 1
     },
@@ -33,6 +37,7 @@ export const OWNER_ACCOUNTS = {
         email: 'younestsouli2019@gmail.com',
         accountId: '85538995', // Default ID
         label: 'Primary',
+        currencies: ['USD'],
         enabled: true,
         priority: 2
     },
@@ -41,6 +46,7 @@ export const OWNER_ACCOUNTS = {
         email: 'younesdgc@gmail.com',
         accountId: '101137054',
         label: 'Secondary',
+        currencies: ['USD'],
         enabled: true,
         priority: 4
     },
@@ -48,6 +54,7 @@ export const OWNER_ACCOUNTS = {
         type: 'BANK_WIRE',
         identifier: 'Barclays:231486:15924956',
         label: 'Payoneer UK (Barclays)',
+        currencies: ['USD'],
         enabled: true,
         priority: 2
     },
@@ -55,6 +62,7 @@ export const OWNER_ACCOUNTS = {
         type: 'BANK_WIRE',
         identifier: 'MUFG:0005:869:4671926',
         label: 'Payoneer JP (MUFG)',
+        currencies: ['USD'],
         enabled: true,
         priority: 2
     },
@@ -62,6 +70,7 @@ export const OWNER_ACCOUNTS = {
         type: 'BANK_WIRE',
         identifier: 'LU774080000041265646',
         label: 'Payoneer EU (Banking Circle)',
+        currencies: ['USD'],
         enabled: true,
         priority: 2
     },
@@ -98,6 +107,7 @@ export const OWNER_ACCOUNTS = {
         rib: '007810000448500030594182',
         email: 'younestsouli2019@gmail.com', // Kept for reference
         label: 'PayPal (Redirected to Bank)',
+        currencies: ['USD'],
         enabled: true,
         priority: 5,
         note: 'Mapped to Bank (Attijari) due to country restrictions'
@@ -106,6 +116,7 @@ export const OWNER_ACCOUNTS = {
         type: 'BANK_WIRE', // Redirected to Bank
         rib: '007810000448500030594182',
         label: 'Stripe (Redirected to Bank)',
+        currencies: ['USD'],
         enabled: true,
         priority: 4
     }

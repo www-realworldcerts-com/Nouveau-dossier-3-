@@ -47,34 +47,48 @@ export function ownerAccountDestination(account) {
   return null;
 }
 
-const DEFAULT_PAYABLE_OWNER_CURRENCIES = ['USD'];
+const DEFAULT_ACCOUNT_CURRENCIES = ['USD'];
+
+function normalizeCurrencyCode(value) {
+  const code = String(value ?? '').trim().toUpperCase();
+  return /^[A-Z]{3}$/.test(code) ? code : '';
+}
 
 /**
- * The currencies the owner accounts may be paid in. Every destination in the
- * registry is configured as a dollar-receiving account, and nothing here
- * converts: a EUR row routed to one would be rejected by the rail or land as a
- * different amount than the ledger says. Declare another currency with
- * `OWNER_PAYABLE_CURRENCIES=EUR,USD` only once the account is known to receive
- * it; until then such a row is left for a human.
+ * The currencies an owner account is declared to receive, from its own
+ * `currencies` field. Every destination in the registry is a dollar-receiving
+ * account unless it says otherwise, and nothing here converts: a EUR row routed
+ * to one would be rejected by the rail or land as a different amount than the
+ * ledger says. Declare another currency on the account only once that account
+ * is known to receive it; until then such a row is left for a human.
  */
-export function payableOwnerCurrencies(env = process.env) {
-  const configured = String(env?.OWNER_PAYABLE_CURRENCIES ?? '').trim();
-  const codes = configured ? configured.split(',') : DEFAULT_PAYABLE_OWNER_CURRENCIES;
-  return new Set(codes.map(code => code.trim().toUpperCase()).filter(Boolean));
+export function accountCurrencies(account) {
+  const declared = account?.currencies;
+  const codes = declared === undefined || declared === null
+    ? DEFAULT_ACCOUNT_CURRENCIES
+    : Array.isArray(declared) ? declared : [declared];
+  return new Set(codes.map(normalizeCurrencyCode).filter(Boolean));
+}
+
+export function accountAcceptsCurrency(account, currency) {
+  const code = normalizeCurrencyCode(currency);
+  if (!code) return false;
+  return accountCurrencies(account).has(code);
 }
 
 export function selectOptimalOwnerAccount(amount, currency) {
-  // A currency this daemon has no account for selects nothing, rather than the
-  // dollar account it happened to rank first.
-  const code = String(currency ?? '').trim().toUpperCase();
-  if (!payableOwnerCurrencies().has(code)) return null;
+  // The currency is checked on the account about to be paid, not on one list
+  // shared by every account: a euro row can select a euro-capable account while
+  // a dollar-only one is skipped, and a currency no account receives selects
+  // nothing rather than the account it happened to rank first.
 
   // Amount bands keep the fees down; each falls back to the other account when
   // the preferred one cannot be paid, and nothing is selected rather than a
   // destination no rail can pay.
   const order = Number(amount) > 2000 ? ['bank', 'payoneer'] : ['payoneer', 'bank'];
   for (const key of order) {
-    if (ownerAccountDestination(OWNER_ACCOUNTS[key])) return OWNER_ACCOUNTS[key];
+    const account = OWNER_ACCOUNTS[key];
+    if (ownerAccountDestination(account) && accountAcceptsCurrency(account, currency)) return account;
   }
   return null;
 }

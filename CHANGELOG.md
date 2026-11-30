@@ -1,6 +1,20 @@
 # Changelog
 
 ## 2026-11-25
+- Which currencies an owner account can be paid in is now declared on the
+  account itself, not as one `OWNER_PAYABLE_CURRENCIES` list shared by every
+  account. The list could only say that a euro payout was allowed, not which
+  account could receive it: once `EUR` was declared, selection could hand a euro
+  transfer to a dollar-only account, and enabling it for the Payoneer account
+  enabled the bank with it. Each payable `OWNER_ACCOUNTS` entry now carries
+  `currencies` (default `['USD']` when absent), and `selectOptimalOwnerAccount`
+  checks the currency on the account it is about to pay. When the account
+  preferred by the amount band does not receive the currency, selection falls
+  through to the other account instead of returning it, and when neither does,
+  nothing is selected — as before. The crypto entries declare no fiat currency
+  and stay unpayable by this daemon. Tests cover a euro row refused by the
+  dollar defaults, a currency declared per account, and the large-amount band
+  falling through from a dollar-only bank to a euro-capable Payoneer account.
 - Settlement batches are now one rail and one currency. `groupEventsByRail`
   keyed batches on the rail alone, `createPayoutBatch` summed every event's
   amount and then labelled the total with the first row's currency, and the
@@ -16,8 +30,8 @@
   `_DEFAULT`) and otherwise waits for manual approval. `selectOptimalOwnerAccount`
   now uses the currency it was given: it selects nothing for a currency the
   owner accounts are not declared to receive, instead of routing it to the
-  dollar account, and `OWNER_PAYABLE_CURRENCIES` (default `USD`) declares the
-  ones they do. Tests cover a euro row left unpaid beside a dollar row, the two
+  dollar account (the declaration is per account; see the entry above). Tests
+  cover a euro row left unpaid beside a dollar row, the two
   currencies exporting as two batches once both a payable currency and its own
   ceiling are declared, the mixed-currency refusal, and the currency-aware
   account selection.

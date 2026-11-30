@@ -382,10 +382,12 @@ test('a declared currency is batched separately under its own ceiling', async ()
     resetClaims();
     fs.rmSync(exportsDir, { recursive: true, force: true });
     fs.mkdirSync(exportsDir, { recursive: true });
-    const savedCurrencies = process.env.OWNER_PAYABLE_CURRENCIES;
+    const savedBankCurrencies = OWNER_ACCOUNTS.bank.currencies;
+    const savedPayoneerCurrencies = OWNER_ACCOUNTS.payoneer.currencies;
     const savedCeiling = process.env.AUTO_APPROVE_THRESHOLD_EUR;
     delete process.env.AUTO_APPROVE_THRESHOLD_EUR;
-    process.env.OWNER_PAYABLE_CURRENCIES = 'USD,EUR';
+    OWNER_ACCOUNTS.bank.currencies = ['USD', 'EUR'];
+    OWNER_ACCOUNTS.payoneer.currencies = ['USD', 'EUR'];
     try {
         writeEvents([revenueEvent('evt-usd-split-1', 19), eurRevenueEvent('evt-eur-split-1', 19)]);
         await daemon.performSettlementCycle();
@@ -409,8 +411,10 @@ test('a declared currency is batched separately under its own ceiling', async ()
             'the rows did not share one batch id'
         );
     } finally {
-        if (savedCurrencies === undefined) delete process.env.OWNER_PAYABLE_CURRENCIES;
-        else process.env.OWNER_PAYABLE_CURRENCIES = savedCurrencies;
+        if (savedBankCurrencies === undefined) delete OWNER_ACCOUNTS.bank.currencies;
+        else OWNER_ACCOUNTS.bank.currencies = savedBankCurrencies;
+        if (savedPayoneerCurrencies === undefined) delete OWNER_ACCOUNTS.payoneer.currencies;
+        else OWNER_ACCOUNTS.payoneer.currencies = savedPayoneerCurrencies;
         if (savedCeiling === undefined) delete process.env.AUTO_APPROVE_THRESHOLD_EUR;
         else process.env.AUTO_APPROVE_THRESHOLD_EUR = savedCeiling;
     }

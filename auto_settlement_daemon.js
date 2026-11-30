@@ -325,7 +325,7 @@ export async function startAutoSettlementDaemon() {
 /**
  * Main settlement cycle - runs periodically
  */
-export async function performSettlementCycle() {
+export async function performSettlementCycle({ revenueEntity = null } = {}) {
   const latch = emergencyStopState();
   if (state.emergencyStopped || latch.stopped) {
     console.log(`⛔ Emergency stop is latched: no settlement will be attempted. ${emergencyStopMessage(latch)}`);
@@ -344,7 +344,7 @@ export async function performSettlementCycle() {
 
     // Step 1: Fetch verified revenue events ready for settlement. Rows an open
     // claim reserves are withheld: the money may already be on its way.
-    const readyEvents = (await fetchReadyForSettlement())
+    const readyEvents = (await fetchReadyForSettlement({ entity: revenueEntity }))
       .filter(event => !claims.claimedEventIds.has(String(event.id)));
 
     if (readyEvents.length === 0) {
@@ -512,20 +512,25 @@ async function reconcilePayoutClaims() {
 // ============================================================================
 
 /**
- * Fetches revenue events that are verified and ready for settlement
+ * Fetches revenue events that are verified and ready for settlement.
+ *
+ * A read failure throws instead of returning an empty list: an outage, expired
+ * credentials or a broken response used to look exactly like a queue with
+ * nothing due, so settlement stalled for as long as the problem lasted while
+ * every health signal stayed green. The cycle catches this and reports it as a
+ * cycle error, and nothing is settled from a ledger that could not be read.
  */
-async function fetchReadyForSettlement() {
-  const base44 = await buildBase44Client();
-  const revenueConfig = getRevenueConfigFromEnv();
-  const revenueEntity = base44.asServiceRole.entities[revenueConfig.entityName];
+export async function fetchReadyForSettlement({ entity = null } = {}) {
+  const revenueEntity = entity ??
+    (await buildBase44Client()).asServiceRole.entities[getRevenueConfigFromEnv().entityName];
+
+  // We need to fetch all and filter because listing with complex filters might be limited
+  // depending on the SDK/API capabilities.
+  let allEvents = [];
+  let offset = 0;
+  const limit = 100;
 
   try {
-    // We need to fetch all and filter because listing with complex filters might be limited
-    // depending on the SDK/API capabilities.
-    let allEvents = [];
-    let offset = 0;
-    const limit = 100;
-
     while (true) {
       // list(sort, limit, offset)
       const items = await revenueEntity.list("-created_date", limit, offset);
@@ -536,36 +541,39 @@ async function fetchReadyForSettlement() {
       if (items.length < limit) break;
       offset += limit;
     }
-
-    const events = allEvents.filter(e =>
-      e.status === 'VERIFIED' &&
-      !e.settled &&
-      !e.paid_out &&
-      isSettleableAmount(e) &&
-      e.verification_proof &&
-      Object.keys(e.verification_proof).length > 0
-    );
-
-    // Hold an event for the batching window, then settle it. The window is a
-    // lower bound on age: revenue that has already waited past it is due, and
-    // a fresher event waits for a later cycle. Reading this comparison the
-    // other way round held back every event that outlived the window, so old
-    // revenue was never settled while fresh events were paid immediately.
-    const dueEvents = events.filter(event => {
-      // If immediate settlement is enabled, we take everything verified
-      if (CONFIG.ENABLE_IMMEDIATE_SETTLEMENT) return true;
-
-      const createdAt = new Date(event.created_at || event.timestamp).getTime();
-      if (!Number.isFinite(createdAt)) return false; // an undateable event is never assumed due
-      const ageHours = (Date.now() - createdAt) / (1000 * 60 * 60);
-      return ageHours >= CONFIG.MAX_SETTLEMENT_DELAY_HOURS;
-    });
-
-    return dueEvents;
   } catch (error) {
-    console.error('❌ Failed to fetch ready events:', error);
-    return [];
+    throw new Error(
+      `REVENUE_EVENTS_UNREADABLE: the revenue ledger could not be read (${error?.message ?? error}); ` +
+      'this cycle cannot tell whether revenue is waiting for settlement, so it settles nothing',
+      { cause: error }
+    );
   }
+
+  const events = allEvents.filter(e =>
+    e.status === 'VERIFIED' &&
+    !e.settled &&
+    !e.paid_out &&
+    isSettleableAmount(e) &&
+    e.verification_proof &&
+    Object.keys(e.verification_proof).length > 0
+  );
+
+  // Hold an event for the batching window, then settle it. The window is a
+  // lower bound on age: revenue that has already waited past it is due, and
+  // a fresher event waits for a later cycle. Reading this comparison the
+  // other way round held back every event that outlived the window, so old
+  // revenue was never settled while fresh events were paid immediately.
+  const dueEvents = events.filter(event => {
+    // If immediate settlement is enabled, we take everything verified
+    if (CONFIG.ENABLE_IMMEDIATE_SETTLEMENT) return true;
+
+    const createdAt = new Date(event.created_at || event.timestamp).getTime();
+    if (!Number.isFinite(createdAt)) return false; // an undateable event is never assumed due
+    const ageHours = (Date.now() - createdAt) / (1000 * 60 * 60);
+    return ageHours >= CONFIG.MAX_SETTLEMENT_DELAY_HOURS;
+  });
+
+  return dueEvents;
 }
 
 // ============================================================================

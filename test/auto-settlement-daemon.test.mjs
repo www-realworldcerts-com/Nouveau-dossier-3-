@@ -1097,6 +1097,67 @@ test('a claim is not closed when any of its rows cannot be released', async () =
     assert.equal(claims()[0].resolution, undefined);
 });
 
+// ============================================================================
+// LEDGER READ FAILURES
+// ============================================================================
+
+/** A ledger whose `list` fails the way an outage or a bad token does. */
+function unreadableLedger(message = 'Base44 503 Service Unavailable') {
+    return { list: async () => { throw new Error(message); } };
+}
+
+test('a ledger read failure is an error, not an empty settlement queue', async () => {
+    await assert.rejects(
+        daemon.fetchReadyForSettlement({ entity: unreadableLedger() }),
+        error => {
+            assert.match(error.message, /REVENUE_EVENTS_UNREADABLE/);
+            assert.match(error.message, /Base44 503/);
+            return true;
+        }
+    );
+});
+
+test('an empty ledger is an empty queue, not a read failure', async () => {
+    assert.deepEqual(await daemon.fetchReadyForSettlement({ entity: { list: async () => [] } }), []);
+});
+
+test('a read failure is reported as a cycle error and nothing is settled', async () => {
+    resetClaims();
+    fs.rmSync(exportsDir, { recursive: true, force: true });
+    fs.mkdirSync(exportsDir, { recursive: true });
+    writeEvents([revenueEvent('evt-unreadable-1', 19)]);
+
+    const logged = [];
+    const loggedErrors = [];
+    const originalLog = console.log;
+    const originalError = console.error;
+    console.log = (...args) => { logged.push(args.map(String).join(' ')); originalLog(...args); };
+    console.error = (...args) => { loggedErrors.push(args.map(String).join(' ')); originalError(...args); };
+    const errorsBefore = daemon.getDaemonHealth().errorCount;
+    try {
+        await daemon.performSettlementCycle({ revenueEntity: unreadableLedger() });
+    } finally {
+        console.log = originalLog;
+        console.error = originalError;
+    }
+
+    assert.ok(daemon.getDaemonHealth().errorCount > errorsBefore, 'the read failure reaches health');
+    assert.ok(
+        loggedErrors.some(line => line.includes('REVENUE_EVENTS_UNREADABLE')),
+        'the cycle reports which read failed, not an empty queue'
+    );
+    assert.ok(
+        loggedErrors.some(line => line.includes('Settlement cycle error')),
+        'the failure is a reported cycle error'
+    );
+    assert.ok(
+        !logged.some(line => line.includes('No events ready for settlement')),
+        'an unreadable ledger is never reported as an empty one'
+    );
+    assert.deepEqual(exportFiles(), [], 'nothing is paid from a ledger that could not be read');
+    assert.equal(readEvents()[0].status, 'VERIFIED');
+});
+
 test('a persisted stop survives a restart and refuses --once until it is cleared', async () => {
     resetClaims();
     fs.rmSync(exportsDir, { recursive: true, force: true });

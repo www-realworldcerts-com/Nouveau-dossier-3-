@@ -1,6 +1,17 @@
 # Changelog
 
 ## 2026-11-25
+- A ledger read failure is now a reported cycle error instead of an empty
+  settlement queue. `fetchReadyForSettlement` caught every error from the
+  paged `list` calls and returned `[]`, so a Base44 outage, an expired service
+  token or a malformed response printed "✅ No events ready for settlement" and
+  left health green while no revenue was settled for as long as the problem
+  lasted. The failure now throws `REVENUE_EVENTS_UNREADABLE`, naming the
+  underlying error, and `performSettlementCycle` records it as a cycle error so
+  health shows it and nothing is settled from a ledger that could not be read;
+  an empty list still means an empty queue. `fetchReadyForSettlement` takes an
+  injectable entity so the distinction is tested offline, including that an
+  unreadable ledger is never logged as empty.
 - The shared settlement gate now refuses a row whose own `verification_proof`
   names a different currency from the row. `authorizeRevenueSettlement` built
   its proof currency from the row's `currency` and never read the proof's, so

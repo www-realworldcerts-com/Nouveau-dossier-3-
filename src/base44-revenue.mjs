@@ -4,6 +4,7 @@ import { EvidenceIntegrityChain } from "./real/evidence-integrity.mjs";
 import { MoneyMovedGate } from "./real/money-moved-gate.mjs";
 import { reversalWithoutCaptureFinding } from "./real/ledger/reversals.mjs";
 import { findVerifiedWebhook } from "./real/psp/webhook-registry.mjs";
+import { normalizeCurrency } from "./financial/currency.mjs";
 import { agreesWithVerifiedAmount } from "./real/psp/psp-webhooks.mjs";
 import {
   recordSettlementEvidenceAmountMismatch,
@@ -180,6 +181,17 @@ function buildRevenueData(cfg, event, { dryRun = false } = {}) {
 
 /** The proof shape a settlement is authorised by. */
 const SETTLEMENT_PROOF_TYPE = "psp_transaction_id";
+
+/**
+ * The currency a row's own verification proof names, or '' when it names none.
+ * The row's `currency` is what settlement groups by; the proof is what the
+ * provider verified, and the two must agree before money moves.
+ */
+export function verificationProofCurrency(event = {}) {
+  const metadata = event?.metadata && typeof event.metadata === "object" ? event.metadata : {};
+  const proof = event?.verification_proof ?? metadata?.verification_proof ?? null;
+  return normalizeCurrency(proof?.currency);
+}
 
 /**
  * Bind the settlement-evidence block for one revenue row.

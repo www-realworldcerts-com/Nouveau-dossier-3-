@@ -10,7 +10,12 @@ import {
   preExecutionOwnerCheck
 } from './src/owner-directive.mjs';
 import { buildBase44Client } from './src/base44-client.mjs';
-import { authorizeRevenueSettlement, getRevenueConfigFromEnv } from './src/base44-revenue.mjs';
+import {
+  authorizeRevenueSettlement,
+  getRevenueConfigFromEnv,
+  verificationProofCurrency
+} from './src/base44-revenue.mjs';
+import { normalizeCurrency } from './src/financial/currency.mjs';
 import { createPayPalPayoutBatch } from './src/paypal-api.mjs';
 import {
   PAYOUT_EVIDENCE_FAILED,
@@ -122,21 +127,17 @@ export function computeBatchId(rail, events, { attempt = 0 } = {}) {
   return `BATCH_${rail}_${digest}`;
 }
 
-function normalizeCurrency(value) {
-  const code = String(value ?? '').trim().toUpperCase();
-  return /^[A-Z]{3}$/.test(code) ? code : '';
-}
-
 /**
- * The currency the row's own provider evidence names, or '' when it names
- * none. The row's `currency` is what the batch is built from; the proof is
- * what the provider verified, and the two must agree before money moves.
+ * The reason a row cannot be paid as `currency`, or null when both records
+ * that name one agree with it: the ledger row's own currency and the proof the
+ * provider verified.
  */
-function proofCurrencyOf(event) {
-  const proof = event?.verification_proof
-    ?? event?.metadata?.verification_proof
-    ?? null;
-  return normalizeCurrency(proof?.currency);
+function currencyMismatch(event, currency) {
+  const ledger = normalizeCurrency(event?.currency);
+  if (ledger !== currency) return `its ledger records ${ledger || 'no currency'}`;
+  const proof = verificationProofCurrency(event);
+  if (proof && proof !== currency) return `its verification proof records ${proof}`;
+  return null;
 }
 
 function envFlag(value) {
@@ -356,12 +357,14 @@ export async function performSettlementCycle() {
     // Step 2: Group events by optimal rail and currency
     const batches = groupEventsByRail(readyEvents);
 
-    // Step 3: Process each rail batch
+    // Step 3: Process each rail batch. The grouped currency is passed on
+    // rather than recomputed from the rows, so the batch is the currency the
+    // grouping checked.
     for (const { rail, currency, events } of batches) {
       console.log(`\n💰 Processing ${rail} batch: ${events.length} events (${currency})`);
 
       try {
-        await processRailBatch(rail, events);
+        await processRailBatch(rail, events, currency);
       } catch (error) {
         console.error(`❌ Failed to process ${rail} batch:`, error.message);
         state.addError(error);
@@ -590,13 +593,11 @@ function groupEventsByRail(events) {
       continue;
     }
 
-    // The batch pays the row's ledger currency. A proof that verified another
-    // currency is evidence for a different transfer, so the row is refused
-    // rather than paid in the currency the ledger happens to name.
-    const proofCurrency = proofCurrencyOf(event);
-    if (proofCurrency && proofCurrency !== currency) {
-      const message =
-        `CURRENCY_MISMATCH: ${event.id} is recorded as ${currency} but its verification proof is ${proofCurrency}; left unsettled`;
+    // A proof that verified another currency is evidence for a different
+    // transfer, so the row is refused rather than paid in the ledger's.
+    const mismatch = currencyMismatch(event, currency);
+    if (mismatch) {
+      const message = `CURRENCY_MISMATCH: ${event.id} cannot be paid as ${currency}: ${mismatch}; left unsettled`;
       console.error(`❌ ${message}`);
       state.addError(new Error(message));
       continue;
@@ -625,7 +626,7 @@ function groupEventsByRail(events) {
 /**
  * Processes a batch of events for a specific rail
  */
-async function processRailBatch(rail, events) {
+async function processRailBatch(rail, events, currency) {
   console.log(`⚡ Processing ${rail} batch: ${events.length} events`);
 
   // Step 1: Gate Check (Hard-Binding)
@@ -665,7 +666,7 @@ async function processRailBatch(rail, events) {
   // must not reuse its id: the export file written under that id may already
   // have been uploaded, and the closed claim keeps it.
   const attempt = releasedPayoutAttempts(process.cwd(), computeBatchId(rail, validEvents));
-  const batch = await createPayoutBatch(rail, validEvents, attempt);
+  const batch = await createPayoutBatch(rail, validEvents, { attempt, currency });
   console.log(`📦 Created batch: ${batch.batch_id} (attempt ${attempt})`);
 
   // Step 3: Auto-approve (if under this currency's ceiling)
@@ -751,37 +752,33 @@ async function processRailBatch(rail, events) {
 // ============================================================================
 
 /**
- * Creates a payout batch in the ledger
+ * Creates a payout batch in the ledger.
+ *
+ * `currency` is the currency the caller grouped for. When it is given it is
+ * the batch currency and every row is checked against it, so a row that
+ * changed or was misread between grouping and here cannot be re-labelled; a
+ * caller that omits it gets the rows' single currency, checked the same way.
  */
-async function createPayoutBatch(rail, events, attempt = 0) {
+async function createPayoutBatch(rail, events, { attempt = 0, currency = null } = {}) {
   // One transfer pays one currency. Summing across currencies would add
   // amounts that are not comparable and then send the total under whichever
   // currency happened to be first in the batch.
+  const declared = normalizeCurrency(currency);
   const currencies = [...new Set(events.map(event => normalizeCurrency(event.currency)).filter(Boolean))];
-  if (currencies.length !== 1) {
+  if (!declared && currencies.length !== 1) {
     throw new Error(
       `MIXED_CURRENCY_BATCH: ${rail} batch carries ${currencies.join(', ') || 'no'} currency; a transfer pays exactly one`
     );
   }
-  const currency = currencies[0];
+  const batchCurrency = declared || currencies[0];
 
-  // Every row must be the batch currency in both records that can name one:
-  // the ledger row and the provider proof. A caller that reaches here with a
-  // disagreement is refused before a claim or an export exists. (Checking
-  // `event.currency` as well keeps the invariant explicit for callers that do
-  // not come through groupEventsByRail.)
+  // Both records that can name a currency must be the batch currency. Checked
+  // here as well as at grouping so a caller that does not come through
+  // groupEventsByRail cannot bypass it.
   for (const event of events) {
-    const ledgerCurrency = normalizeCurrency(event.currency);
-    if (ledgerCurrency !== currency) {
-      throw new Error(
-        `CURRENCY_MISMATCH: ${event.id} is recorded as ${ledgerCurrency || '(none)'} in a ${currency} batch`
-      );
-    }
-    const proofCurrency = proofCurrencyOf(event);
-    if (proofCurrency && proofCurrency !== currency) {
-      throw new Error(
-        `CURRENCY_MISMATCH: ${event.id} is recorded as ${currency} but its verification proof is ${proofCurrency}`
-      );
+    const mismatch = currencyMismatch(event, batchCurrency);
+    if (mismatch) {
+      throw new Error(`CURRENCY_MISMATCH: ${event.id} cannot be paid as ${batchCurrency}: ${mismatch}`);
     }
   }
 
@@ -795,11 +792,11 @@ async function createPayoutBatch(rail, events, attempt = 0) {
     batch_attempt: attempt,
     rail,
     total_amount: totalAmount,
-    currency,
+    currency: batchCurrency,
     status: 'pending_approval',
     revenue_event_ids: events.map(e => e.id),
     items: events.map(e => ({
-      ...generateOwnerPayoutConfig(Number(e.amount), currency),
+      ...generateOwnerPayoutConfig(Number(e.amount), batchCurrency),
       sender_item_id: e.id
     })),
     created_at: new Date().toISOString(),
@@ -815,7 +812,7 @@ async function createPayoutBatch(rail, events, attempt = 0) {
     id: batch.batch_id,
     events: batch.revenue_event_ids.length,
     amount: totalAmount,
-    currency
+    currency: batchCurrency
   });
 
   // NOTE: We don't have a specific PayoutBatch entity in Base44 setup yet based on previous files.

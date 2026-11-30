@@ -1,5 +1,6 @@
 
 import { getEnvBool } from "./autonomous-config.mjs";
+import { normalizeCurrency } from "./financial/currency.mjs";
 import { OWNER_ACCOUNTS as REGISTRY_ACCOUNTS, ALLOWED_BENEFICIARIES as REGISTRY_BENEFICIARIES } from "./policy/RecipientRegistry.mjs";
 
 /**
@@ -49,11 +50,6 @@ export function ownerAccountDestination(account) {
 
 const DEFAULT_ACCOUNT_CURRENCIES = ['USD'];
 
-function normalizeCurrencyCode(value) {
-  const code = String(value ?? '').trim().toUpperCase();
-  return /^[A-Z]{3}$/.test(code) ? code : '';
-}
-
 /**
  * The currencies an owner account is declared to receive, from its own
  * `currencies` field. Every destination in the registry is a dollar-receiving
@@ -67,11 +63,11 @@ export function accountCurrencies(account) {
   const codes = declared === undefined || declared === null
     ? DEFAULT_ACCOUNT_CURRENCIES
     : Array.isArray(declared) ? declared : [declared];
-  return new Set(codes.map(normalizeCurrencyCode).filter(Boolean));
+  return new Set(codes.map(normalizeCurrency).filter(Boolean));
 }
 
 export function accountAcceptsCurrency(account, currency) {
-  const code = normalizeCurrencyCode(currency);
+  const code = normalizeCurrency(currency);
   if (!code) return false;
   return accountCurrencies(account).has(code);
 }

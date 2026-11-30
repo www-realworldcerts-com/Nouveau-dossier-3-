@@ -1,6 +1,15 @@
 # Changelog
 
 ## 2026-11-25
+- Offset paging in `fetchReadyForSettlement` no longer lets one revenue row
+  enter a batch twice. The daemon pages the ledger 100 rows at a time, and a
+  ledger that changes between page reads can shift the window so the last row
+  of one page is the first row of the next; that row was then counted twice
+  against the settlement ceiling and could be paid twice. Page reads are now
+  de-duplicated by row id, so a row appears at most once no matter how the
+  pages overlap. A test pages a 100-row first page whose final row is repeated
+  as the only row of the second page and asserts 100 unique rows are queued,
+  with the repeated one present exactly once.
 - The settlement daemon now queues rows whose proof lives only in metadata.
   `fetchReadyForSettlement` required a non-empty top-level `verification_proof`,
   but ingest writes the proof into `metadata`, so a row carrying only

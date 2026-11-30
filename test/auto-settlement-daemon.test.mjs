@@ -1188,6 +1188,30 @@ test('a row whose proof lives only in metadata is queued for settlement', async 
     );
 });
 
+// Offset paging over a ledger that changes between reads can serve the same
+// row on two pages. Without de-duplication that row was queued twice and could
+// be counted against the ceiling and paid twice.
+test('offset pagination that repeats a row is de-duplicated by id', async () => {
+    const pageOne = [];
+    for (let i = 0; i < 99; i++) pageOne.push(revenueEvent(`evt-page-${i}`, 19));
+    const duplicate = revenueEvent('evt-page-dup', 19);
+    pageOne.push(duplicate); // exactly 100 rows -> triggers a second page
+
+    const entity = {
+        list: async (sort, limit, offset) => {
+            if (offset === 0) return pageOne;
+            if (offset === 100) return [duplicate]; // the same row again
+            return [];
+        }
+    };
+    const ready = await daemon.fetchReadyForSettlement({ entity });
+    const ids = ready.map(event => event.id);
+
+    assert.equal(ids.length, new Set(ids).size, 'no row appears twice');
+    assert.equal(ids.length, 100, 'all 100 unique rows are queued');
+    assert.equal(ids.filter(id => id === 'evt-page-dup').length, 1, 'the repeated row is queued once');
+});
+
 test('a read failure is reported as a cycle error and nothing is settled', async () => {
     resetClaims();
     fs.rmSync(exportsDir, { recursive: true, force: true });

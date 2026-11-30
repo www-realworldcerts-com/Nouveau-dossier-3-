@@ -593,6 +593,9 @@ async function reconcilePayoutClaims() {
  * `metadata.verification_proof` was never queued even though the settlement
  * gate would have approved it. One resolver decides both, so a row cannot be
  * settleable on one path and invisible on the other.
+ *
+ * Each row is returned once: pages are de-duplicated by row id, so a ledger
+ * that shifts between two page reads cannot put one row in the batch twice.
  */
 export async function fetchReadyForSettlement({ entity = null } = {}) {
   const revenueEntity = entity ??
@@ -600,7 +603,8 @@ export async function fetchReadyForSettlement({ entity = null } = {}) {
 
   // We need to fetch all and filter because listing with complex filters might be limited
   // depending on the SDK/API capabilities.
-  let allEvents = [];
+  const allEvents = [];
+  const seenIds = new Set();
   let offset = 0;
   const limit = 100;
 
@@ -610,7 +614,19 @@ export async function fetchReadyForSettlement({ entity = null } = {}) {
       const items = await revenueEntity.list("-created_date", limit, offset);
       if (!items || !Array.isArray(items) || items.length === 0) break;
 
-      allEvents = allEvents.concat(items);
+      // Offset paging over a ledger that changes while it is being read can
+      // serve the same row on two pages: a row written ahead of the window
+      // shifts everything back, so the last row of one page is the first row
+      // of the next. Without de-duplication that row entered the batch twice,
+      // so it was counted twice against the ceiling and could be paid twice.
+      for (const item of items) {
+        const id = item?.id;
+        if (id != null && id !== '') {
+          if (seenIds.has(id)) continue;
+          seenIds.add(id);
+        }
+        allEvents.push(item);
+      }
 
       if (items.length < limit) break;
       offset += limit;

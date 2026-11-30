@@ -22,6 +22,7 @@ import {
     readPayoutClaims
 } from '../financial/payout-claims.mjs';
 import {
+    SETTLEMENT_DAEMON_ERROR,
     SETTLEMENT_EVIDENCE_AMOUNT_MISMATCH,
     SETTLEMENT_EVIDENCE_UNBOUND,
     openSettlementBlocks,
@@ -203,6 +204,19 @@ export const FINDING_CATALOG = {
         mitigation: 'The webhook appends every refused settlement to data/resilience/settlement-blocks.ndjson and every audit reads it back; a later successful settlement of the same row appends a closing line.',
         verification: 'The listed revenue rows are paid_out with a provider-confirmed proof and the next audit reports no REVENUE_SETTLEMENT_BLOCKED finding.',
         owner_action: 'Reconcile each listed revenue row against the PayPal payout and settle or correct it.',
+        sla_hours: 4
+    },
+    SETTLEMENT_DAEMON_ERROR: {
+        domain: 'revenue',
+        severity: 'high',
+        title: 'The settlement daemon is failing its cycles',
+        impact: 'The daemon writes the payout claim, builds the batch and marks revenue settled. A cycle that fails before it can read the ledger settles nothing, and a rail batch that throws leaves its revenue unpaid. Until this line the failure reached console.error and an in-memory array only, so a daemon failing every cycle looked exactly like a queue with nothing due: health stayed green, no incident was raised, and settlements stalled for as long as the fault lasted.',
+        containment: 'Do not re-pay or hand-edit the affected rows. A failure after a payout claim was written may have left a batch in flight, so treat its open claims as possibly paid until the provider is checked.',
+        obligation: 'Restore the daemon until a full cycle completes, and reconcile any batch that failed around its claim.',
+        remedy: 'Read the recorded phase, rail and error. A cycle failure usually means the revenue ledger could not be read (expired credentials, a Base44 outage, a malformed response); a batch failure means the claim store, the money-moved gate or a rail refused the batch. Fix the cause and confirm the next cycle completes. If a claim was left open, settle it with the provider before anything is retried.',
+        mitigation: 'Every cycle and rail-batch failure appends a daemon_error line to data/resilience/settlement-blocks.ndjson, keyed on the daemon rather than a revenue row; a later cycle that completes without one appends the closing line, so the finding clears by itself.',
+        verification: 'The daemon completes a full cycle, the settlement block log has no open daemon_error line, and the next audit reports no SETTLEMENT_DAEMON_ERROR finding.',
+        owner_action: 'Read the recorded phase and error, fix the cause (ledger access, claim store, gate or rail), then confirm a full settlement cycle completes.',
         sla_hours: 4
     },
     SETTLEMENT_EVIDENCE_UNBOUND: {
@@ -1036,6 +1050,9 @@ export function detectSilentFailures({
             revenue_event_id: record.revenue_event_id || null,
             psp_transaction_id: record.psp_transaction_id || null,
             reason: record.reason || null,
+            phase: record.phase || null,
+            rail: record.rail || null,
+            batch_id: record.batch_id || null,
             error: record.error || null,
             webhook_event_id: record.webhook_event_id || null,
             source: record.source || null,
@@ -1094,6 +1111,36 @@ export function detectSilentFailures({
                 count: mismatchedEvidence.length,
                 log: settlementBlockLog.path || null,
                 rows: mismatchedEvidence
+            }
+        );
+    }
+
+    // The daemon's own failures used to live only in its process. A cycle that
+    // cannot read the ledger, or a rail batch that throws, means settlement is
+    // not running at all; the daemon appends that to the same log, keyed on
+    // itself, and a later clean cycle closes the line.
+    const daemonErrors = openSettlements
+        .filter(row => row.outcome === SETTLEMENT_DAEMON_ERROR)
+        .map(row => ({
+            phase: row.phase,
+            rail: row.rail,
+            batch_id: row.batch_id,
+            error: row.error,
+            source: row.source,
+            at: row.blocked_at,
+            age_hours: row.age_hours
+        }));
+    if (daemonErrors.length) {
+        const latest = daemonErrors[0];
+        add(
+            'SETTLEMENT_DAEMON_ERROR',
+            `The settlement daemon's last cycle or rail batch failed and no later cycle completed without one: ` +
+                `${latest.phase || 'unknown phase'}${latest.rail ? ` (${latest.rail})` : ''} — ${latest.error || 'no error recorded'}` +
+                `${latest.age_hours === null ? '' : ` (${latest.age_hours}h ago)`}. No settlement has run cleanly since.`,
+            {
+                count: daemonErrors.length,
+                log: settlementBlockLog.path || null,
+                rows: daemonErrors
             }
         );
     }
@@ -1180,7 +1227,9 @@ export function detectSilentFailures({
     }
 
     const blockedSettlements = openSettlements.filter(
-        row => row.outcome !== SETTLEMENT_EVIDENCE_UNBOUND && row.outcome !== SETTLEMENT_EVIDENCE_AMOUNT_MISMATCH
+        row => row.outcome !== SETTLEMENT_EVIDENCE_UNBOUND
+            && row.outcome !== SETTLEMENT_EVIDENCE_AMOUNT_MISMATCH
+            && row.outcome !== SETTLEMENT_DAEMON_ERROR
     );
     if (blockedSettlements.length) {
         add(
@@ -1393,6 +1442,7 @@ export function detectSilentFailures({
                 open: openSettlements.length,
                 unbound_evidence: unboundEvidence.length,
                 amount_mismatch: mismatchedEvidence.length,
+                daemon_errors: daemonErrors.length,
                 path: settlementBlockLog.path || null
             },
             payout_claims: {

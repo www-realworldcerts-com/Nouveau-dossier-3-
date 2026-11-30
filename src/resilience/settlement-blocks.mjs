@@ -35,6 +35,17 @@ export const SETTLEMENT_EVIDENCE_UNBOUND = 'evidence_unbound';
  * volume), so the audit reports it as its own incident.
  */
 export const SETTLEMENT_EVIDENCE_AMOUNT_MISMATCH = 'evidence_amount_mismatch';
+/**
+ * A settlement cycle or rail batch failed. No revenue row is involved: the
+ * daemon could not do its job at all, which used to reach only console.error
+ * and an in-memory array, so a daemon failing every cycle looked idle.
+ */
+export const SETTLEMENT_DAEMON_ERROR = 'daemon_error';
+/**
+ * Daemon-health lines are keyed on the daemon, not a revenue row: repeated
+ * failures collapse into one open line and a clean cycle can close it.
+ */
+export const SETTLEMENT_DAEMON_KEY = 'daemon:cycle';
 
 export function settlementBlockLogPath(root = process.cwd(), env = process.env) {
     return env[SETTLEMENT_BLOCK_LOG_ENV]
@@ -52,7 +63,10 @@ export function settlementBlockLogPath(root = process.cwd(), env = process.env) 
  */
 export function settlementBlockKey(record) {
     const revenueId = String(record?.revenue_event_id ?? '').trim();
-    return revenueId || null;
+    if (revenueId) return revenueId;
+    // A daemon-health line names no revenue row; its explicit key is what lets
+    // repeated failures collapse and a clean cycle meet the line it closes.
+    return String(record?.key ?? '').trim() || null;
 }
 
 function append(root, record, env) {
@@ -112,6 +126,38 @@ export function recordSettlementSettled(root = process.cwd(), record = {}, env =
         return { recorded: false, reason: 'no_log' };
     }
     return append(root, { ...record, outcome: SETTLEMENT_SETTLED }, env);
+}
+
+/**
+ * A settlement cycle or rail batch failed, recorded where the audit reads it.
+ *
+ * The line is keyed on the daemon rather than a revenue row: a failure here is
+ * not one unsettleable capture, it is settlement not running. The latest line
+ * for the key wins, so a failing loop produces one open line, not one per tick.
+ * Never throws; a disk that refuses the append is reported to the caller.
+ */
+export function recordSettlementDaemonError(root = process.cwd(), record = {}, env = process.env) {
+    return append(root, {
+        ...record,
+        key: SETTLEMENT_DAEMON_KEY,
+        outcome: SETTLEMENT_DAEMON_ERROR
+    }, env);
+}
+
+/**
+ * Close the daemon line after a cycle that completed without a cycle or batch
+ * failure. Written only when such a line is still open: a healthy daemon keeps
+ * no file and does not append a line per tick.
+ */
+export function recordSettlementCycleOk(root = process.cwd(), record = {}, env = process.env) {
+    const open = openSettlementBlocks(readSettlementBlocks(root, { env }).records)
+        .some(line => line.outcome === SETTLEMENT_DAEMON_ERROR);
+    if (!open) return { recorded: false, reason: 'no_open_error' };
+    return append(root, {
+        ...record,
+        key: SETTLEMENT_DAEMON_KEY,
+        outcome: SETTLEMENT_SETTLED
+    }, env);
 }
 
 export function readSettlementBlocks(root = process.cwd(), { env = process.env } = {}) {

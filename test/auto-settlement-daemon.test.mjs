@@ -10,6 +10,7 @@ import { latchEmergencyStop } from '../src/financial/settlement-emergency-stop.m
 
 import { startStub } from '../scripts/lib/http-stub.mjs';
 import { resolvePayoutClaim } from '../src/financial/payout-claims.mjs';
+import { openSettlementBlocks, readSettlementBlocks } from '../src/resilience/settlement-blocks.mjs';
 import { FINDING_CATALOG } from '../src/resilience/silent-failure.mjs';
 import { OWNER_ACCOUNTS } from '../src/owner-directive.mjs';
 import { EvidenceIntegrityChain } from '../src/real/evidence-integrity.mjs';
@@ -1156,6 +1157,52 @@ test('a read failure is reported as a cycle error and nothing is settled', async
     );
     assert.deepEqual(exportFiles(), [], 'nothing is paid from a ledger that could not be read');
     assert.equal(readEvents()[0].status, 'VERIFIED');
+});
+
+/** Daemon-health lines, newest last, as the payout sentinel would read them. */
+function daemonHealthLines() {
+    return readSettlementBlocks(tmp, { env: process.env }).records
+        .filter(line => line.key === 'daemon:cycle');
+}
+
+test('a cycle failure is written to the settlement log the sentinel reads', async () => {
+    resetClaims();
+    fs.rmSync(exportsDir, { recursive: true, force: true });
+    fs.mkdirSync(exportsDir, { recursive: true });
+    writeEvents([revenueEvent('evt-cycle-log-1', 19)]);
+
+    await daemon.performSettlementCycle({ revenueEntity: unreadableLedger() });
+
+    const [failure] = daemonHealthLines().slice(-1);
+    assert.equal(failure.outcome, 'daemon_error', 'the cycle failure is in the log, not only in memory');
+    assert.equal(failure.phase, 'cycle');
+    assert.match(failure.error, /REVENUE_EVENTS_UNREADABLE/);
+
+    // A clean cycle closes the line, so the sentinel's finding follows the daemon.
+    await daemon.performSettlementCycle();
+    assert.equal(daemonHealthLines().at(-1).outcome, 'settled');
+    assert.deepEqual(openSettlementBlocks(daemonHealthLines()), []);
+});
+
+test('a failed rail batch is written with its rail, not only to health', async () => {
+    resetClaims();
+    // Writing the export fails, after the claim was recorded: the rail throws.
+    fs.rmSync(exportsDir, { recursive: true, force: true });
+    fs.writeFileSync(exportsDir, 'not a directory');
+    writeEvents([revenueEvent('evt-batch-log-1', 19)]);
+
+    try {
+        await daemon.performSettlementCycle();
+    } finally {
+        resetClaims();
+        fs.rmSync(exportsDir, { force: true });
+        fs.mkdirSync(exportsDir, { recursive: true });
+    }
+
+    const [failure] = daemonHealthLines().slice(-1);
+    assert.equal(failure.outcome, 'daemon_error');
+    assert.equal(failure.phase, 'batch');
+    assert.equal(failure.rail, 'PAYONEER');
 });
 
 test('a persisted stop survives a restart and refuses --once until it is cleared', async () => {

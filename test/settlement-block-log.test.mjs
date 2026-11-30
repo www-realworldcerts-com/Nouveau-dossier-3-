@@ -9,6 +9,8 @@ import {
     openSettlementBlocks,
     readSettlementBlocks,
     recordSettlementBlock,
+    recordSettlementCycleOk,
+    recordSettlementDaemonError,
     recordSettlementEvidenceAmountMismatch,
     recordSettlementEvidenceUnbound,
     recordSettlementSettled,
@@ -260,4 +262,50 @@ test('an absent log raises nothing', () => {
     const { findings } = detectSilentFailures(cleanOptions(tempRoot()));
 
     assert.equal(findings.some(item => item.code === 'REVENUE_SETTLEMENT_BLOCKED'), false);
+});
+
+test('a daemon cycle failure is a finding until a clean cycle closes it', () => {
+    const root = tempRoot();
+    const at = new Date(NOW.getTime() - 3600000).toISOString();
+
+    const written = recordSettlementDaemonError(root, {
+        phase: 'cycle',
+        error: 'REVENUE_EVENTS_UNREADABLE: Base44 503',
+        at
+    }, {});
+    assert.equal(written.recorded, true);
+
+    let { findings } = detectSilentFailures(cleanOptions(root));
+    const finding = findings.find(item => item.code === 'SETTLEMENT_DAEMON_ERROR');
+    assert.ok(finding, 'the daemon failure reaches the audit');
+    assert.equal(finding.severity, 'high');
+    assert.match(finding.detail, /cycle/);
+    assert.match(finding.detail, /Base44 503/);
+    assert.equal(finding.evidence.rows[0].phase, 'cycle');
+    assert.equal(finding.evidence.rows[0].age_hours, 1);
+    assert.equal(
+        findings.some(item => item.code === 'REVENUE_SETTLEMENT_BLOCKED'),
+        false,
+        'a daemon failure is not a payout that succeeded while its row stayed unpaid'
+    );
+
+    assert.equal(recordSettlementCycleOk(root, {}, {}).recorded, true);
+    ({ findings } = detectSilentFailures(cleanOptions(root)));
+    assert.equal(findings.some(item => item.code === 'SETTLEMENT_DAEMON_ERROR'), false, 'a clean cycle clears it');
+});
+
+test('repeated daemon failures are one open line, and a healthy host keeps no log', () => {
+    const root = tempRoot();
+    recordSettlementDaemonError(root, { phase: 'cycle', error: 'first' }, {});
+    recordSettlementDaemonError(root, { phase: 'batch', rail: 'PAYONEER', error: 'second' }, {});
+
+    const open = openSettlementBlocks(readSettlementBlocks(root, { env: {} }).records);
+    assert.equal(open.length, 1, 'the latest line per daemon wins');
+    assert.equal(open[0].phase, 'batch');
+    assert.equal(open[0].rail, 'PAYONEER');
+    assert.equal(open[0].key, 'daemon:cycle');
+
+    const empty = tempRoot();
+    assert.equal(recordSettlementCycleOk(empty, {}, {}).reason, 'no_open_error');
+    assert.equal(fs.existsSync(settlementBlockLogPath(empty, {})), false, 'a healthy host keeps no log');
 });

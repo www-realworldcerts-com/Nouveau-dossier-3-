@@ -16,6 +16,10 @@ import {
   verificationProofCurrency
 } from './src/base44-revenue.mjs';
 import { normalizeCurrency } from './src/financial/currency.mjs';
+import {
+  recordSettlementCycleOk,
+  recordSettlementDaemonError
+} from './src/resilience/settlement-blocks.mjs';
 import { createPayPalPayoutBatch } from './src/paypal-api.mjs';
 import {
   PAYOUT_EVIDENCE_FAILED,
@@ -266,6 +270,34 @@ function emergencyStopMessage(latch) {
   return `EMERGENCY_STOP: settlement is halted — ${detail}; clear it with --clear-emergency-stop`;
 }
 
+/**
+ * Write a cycle or rail-batch failure to the settlement finding log.
+ *
+ * console.error and `state.errors` exist only in this process, and the payout
+ * sentinel never reads them: a daemon failing every cycle looked exactly like
+ * an idle one. The same append-only log the blocked-settlement findings use
+ * now carries a `daemon_error` line, keyed on the daemon rather than a revenue
+ * row, so the audit raises SETTLEMENT_DAEMON_ERROR until a cycle completes
+ * without one.
+ */
+function recordSettlementFailure({ phase, rail = null, error }) {
+  const message = String(error ?? 'unknown settlement failure');
+  const written = recordSettlementDaemonError(process.cwd(), { phase, rail, error: message });
+  if (!written.recorded) {
+    process.stderr.write(
+      `FINDING SETTLEMENT_DAEMON_ERROR [critical] the ${phase} failure could not be written to the ` +
+      `settlement log (${written.error ?? written.reason}); console: ${message}\n`
+    );
+  }
+  return message;
+}
+
+/** Report a cycle or batch failure to health and to the finding log. */
+function reportSettlementFailure(error, meta) {
+  state.addError(error);
+  return recordSettlementFailure({ ...meta, error: error?.message ?? error });
+}
+
 // ============================================================================
 // MAIN SETTLEMENT LOOP
 // ============================================================================
@@ -305,7 +337,7 @@ export async function startAutoSettlementDaemon() {
       await performSettlementCycle();
     } catch (error) {
       console.error('❌ Settlement cycle error:', error);
-      state.addError(error);
+      reportSettlementFailure(error, { phase: 'interval' });
     }
   }, CONFIG.CHECK_INTERVAL_MS);
   activeIntervalId = intervalId;
@@ -335,12 +367,21 @@ export async function performSettlementCycle({ revenueEntity = null } = {}) {
   state.markCheck();
   console.log(`\n🔄 [${new Date().toISOString()}] Starting settlement cycle...`);
 
+  let failed = false;
+
   try {
     // Step 0: Reconcile whatever a previous process left in flight. This runs
     // before any payout is chosen, because a batch claimed by a crashed cycle
     // may already have been sent.
     const claims = await reconcilePayoutClaims();
-    if (claims.blocked) return;
+    if (claims.blocked) {
+      // The claim store could not be read, so nothing may be paid. Its critical
+      // FINDING was already written; this records the refusal where the
+      // sentinel reads it too, so the daemon does not look idle while stuck.
+      failed = true;
+      recordSettlementFailure({ phase: 'claims', error: claims.reason ?? 'payout claims could not be reconciled' });
+      return;
+    }
 
     // Step 1: Fetch verified revenue events ready for settlement. Rows an open
     // claim reserves are withheld: the money may already be on its way.
@@ -366,14 +407,21 @@ export async function performSettlementCycle({ revenueEntity = null } = {}) {
       try {
         await processRailBatch(rail, events, currency);
       } catch (error) {
+        failed = true;
         console.error(`❌ Failed to process ${rail} batch:`, error.message);
-        state.addError(error);
+        reportSettlementFailure(error, { phase: 'batch', rail });
       }
     }
 
   } catch (error) {
+    failed = true;
     console.error('❌ Settlement cycle error:', error);
-    state.addError(error);
+    reportSettlementFailure(error, { phase: 'cycle' });
+  } finally {
+    // A cycle that ran without a cycle or batch failure closes the daemon line,
+    // so the sentinel's finding follows the daemon instead of staying red once
+    // it recovers. A halted (emergency-stop) cycle returns before this.
+    if (!failed) recordSettlementCycleOk(process.cwd());
   }
 }
 
@@ -407,7 +455,7 @@ async function reconcilePayoutClaims() {
     console.error(`❌ ${message}`);
     process.stderr.write(`FINDING PAYOUT_CLAIM_STORE_UNREADABLE [critical] ${message}\n`);
     state.addError(new Error(message));
-    return { blocked: true, claimedEventIds: new Set() };
+    return { blocked: true, reason: message, claimedEventIds: new Set() };
   }
 
   const open = openPayoutClaims(store.claims);

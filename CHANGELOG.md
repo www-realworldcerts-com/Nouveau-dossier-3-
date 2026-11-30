@@ -1,6 +1,25 @@
 # Changelog
 
 ## 2026-11-25
+- Cycle and rail-batch failures in the settlement daemon are now incidents, not
+  only log lines. `performSettlementCycle` and its interval recorded errors in
+  `console.error` and the in-memory `state.errors` array, which the payout
+  sentinel never reads, so a daemon failing every cycle was indistinguishable
+  from one with nothing due: health stayed green and no audit finding was
+  raised. Every cycle failure, rail-batch failure and blocked claim-store read
+  now appends a `daemon_error` line to the same append-only
+  `data/resilience/settlement-blocks.ndjson` the blocked-settlement findings
+  use, keyed on `daemon:cycle` rather than a revenue row so repeated failures
+  collapse into one open line. The silent-failure audit raises
+  `SETTLEMENT_DAEMON_ERROR` (high) with the phase, rail, error and age, and
+  deliberately does not report it as `REVENUE_SETTLEMENT_BLOCKED`, since no
+  payout is implied. A later cycle that completes without a cycle or batch
+  failure appends the closing line, so the finding clears on recovery instead
+  of staying red; the close is written only when a line is still open, so a
+  healthy host keeps no log. If the append itself fails, the daemon writes a
+  critical `SETTLEMENT_DAEMON_ERROR_UNLOGGED` line to stderr rather than losing
+  the failure. Tests cover the written line, the audit finding, its clearing,
+  the one-line-per-daemon collapse, and a failing rail batch naming its rail.
 - A ledger read failure is now a reported cycle error instead of an empty
   settlement queue. `fetchReadyForSettlement` caught every error from the
   paged `list` calls and returned `[]`, so a Base44 outage, an expired service

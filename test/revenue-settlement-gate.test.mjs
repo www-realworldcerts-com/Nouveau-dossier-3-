@@ -214,6 +214,63 @@ test('a row claiming more than the verified webhook recorded is refused', async 
     assert.deepEqual(updates, []);
 });
 
+test('a row whose proof verified another currency is refused', async t => {
+    // Every other gate agrees: the block was bound at ingest and the registry
+    // knows the capture. The row still says USD while its proof verified EUR,
+    // so writing paid_out would record euros as dollars.
+    const blocks = stubChain(t, BOUND_EVIDENCE);
+    useRegistry(t, [CAPTURE]);
+    const { base44, updates } = fakeBase44(revenueRow({
+        metadata: {
+            paypal_capture_id: CAPTURE,
+            verification_proof: { type: 'psp_transaction_id', psp_id: CAPTURE, amount: 19, currency: 'EUR' }
+        }
+    }));
+
+    const result = await authorizeRevenueSettlement(base44, CFG, { revenueEventId: 'rev-1' });
+
+    assert.equal(result.ok, false);
+    assert.equal(result.reason, 'provider_currency_mismatch');
+    assert.equal(result.psp_id, CAPTURE);
+    assert.match(result.detail, /proof records EUR, the row records USD/);
+    assert.deepEqual(updates, [], 'nothing may be written when the proof disagrees');
+    assert.equal(blocks.length, 1, 'no settlement block is written by the gate');
+});
+
+test('a row whose proof verified the same currency is approved', async t => {
+    stubChain(t, BOUND_EVIDENCE);
+    useRegistry(t, [CAPTURE]);
+    const { base44 } = fakeBase44(revenueRow({
+        metadata: {
+            paypal_capture_id: CAPTURE,
+            verification_proof: { type: 'psp_transaction_id', psp_id: CAPTURE, amount: 19, currency: 'USD' }
+        }
+    }));
+
+    const result = await authorizeRevenueSettlement(base44, CFG, { revenueEventId: 'rev-1' });
+
+    assert.equal(result.ok, true);
+    assert.equal(result.psp_id, CAPTURE);
+});
+
+test('a proof that names no currency does not block settlement', async t => {
+    // Older captures were bound without a currency on the proof; that is a
+    // missing field, not a disagreement with the row.
+    stubChain(t, BOUND_EVIDENCE);
+    useRegistry(t, [CAPTURE]);
+    const { base44 } = fakeBase44(revenueRow({
+        metadata: {
+            paypal_capture_id: CAPTURE,
+            verification_proof: { type: 'psp_transaction_id', psp_id: CAPTURE, amount: 19 }
+        }
+    }));
+
+    const result = await authorizeRevenueSettlement(base44, CFG, { revenueEventId: 'rev-1' });
+
+    assert.equal(result.ok, true);
+    assert.equal(result.psp_id, CAPTURE);
+});
+
 test('a provider-backed row whose verified amount matches is approved', async t => {
     stubChain(t, BOUND_EVIDENCE);
     useRegistry(t, [CAPTURE], { amount: 19, currency: 'USD' });

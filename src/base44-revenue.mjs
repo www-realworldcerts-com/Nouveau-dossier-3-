@@ -593,7 +593,9 @@ async function findRevenueRowById(entity, revenueEventId) {
  * whose money was invented. A row with no provider transaction id is refused,
  * as is a provider id no verified webhook named. The amount and currency must
  * be the ones that webhook recorded, so a row claiming more than the provider
- * confirmed is refused before its bound block is even read.
+ * confirmed is refused before its bound block is even read. The currency also
+ * has to be the one the row's own `verification_proof` names, so a row recorded
+ * as dollars cannot settle a capture the provider verified in euros.
  *
  * Never throws. The caller must write nothing when `ok` is false and report
  * `reason` instead of letting the settlement disappear.
@@ -641,6 +643,23 @@ async function decideRevenueSettlement(base44, cfg, { revenueEventId } = {}) {
     currency: String(row[cfg.fieldMap.currency] ?? cfg.defaultCurrency ?? "").toUpperCase(),
     timestamp: row[cfg.fieldMap.occurredAt] ?? new Date().toISOString()
   };
+
+  // The row's currency is what this write records; the proof is the currency the
+  // provider verified. A row recorded as USD whose proof verified a EUR capture
+  // would settle euros under a dollar amount, in a currency nobody received, so
+  // the two must agree exactly as they do in the daemon's batch checks. A proof
+  // that names no currency is an older record, not a disagreement.
+  const rowProof = metadata?.verification_proof ?? row.verification_proof;
+  const proofCurrency = verificationProofCurrency({ verification_proof: rowProof });
+  if (proofCurrency && proofCurrency !== normalizeCurrency(proof.currency)) {
+    const rowCurrency = normalizeCurrency(proof.currency);
+    return {
+      ok: false,
+      reason: "provider_currency_mismatch",
+      psp_id: verification.psp_id,
+      detail: `the verification proof records ${proofCurrency}, the row records ${rowCurrency || "no currency"}`
+    };
+  }
 
   // The amount must be the one the provider verified: the row's number is what
   // we recorded, the receipt is what PayPal said arrived. A row claiming more

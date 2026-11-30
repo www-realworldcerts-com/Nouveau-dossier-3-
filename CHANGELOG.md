@@ -1,6 +1,18 @@
 # Changelog
 
 ## 2026-11-25
+- The shared settlement gate now refuses a row whose own `verification_proof`
+  names a different currency from the row. `authorizeRevenueSettlement` built
+  its proof currency from the row's `currency` and never read the proof's, so
+  the webhook/marking path could write `paid_out` for a row recorded as USD
+  whose provider evidence verified a EUR capture — the daemon's batch checks
+  caught that disagreement, the gate every other settlement path runs did not.
+  A row whose proof names another currency is now refused
+  (`provider_currency_mismatch`) before its bound evidence is read, and nothing
+  is written for it. A proof with no currency is treated as an older record, not
+  a disagreement, so rows bound before this field existed still settle. Tests
+  cover the refusal, the matching-currency approval and the missing-currency
+  case.
 - A payout now refuses a row whose two records disagree about its currency, and
   a per-currency auto-approve ceiling above the dollar tier is ignored unless it
   is acknowledged. The batch currency comes from the row's `currency`, while

@@ -4,7 +4,12 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
-import { authorizeRevenueSettlement } from '../src/base44-revenue.mjs';
+import {
+    authorizeRevenueSettlement,
+    settlementEvidenceProof,
+    verificationProofCurrency
+} from '../src/base44-revenue.mjs';
+import { revenueVerificationProof } from '../src/real/revenue-verification.mjs';
 import { EvidenceIntegrityChain } from '../src/real/evidence-integrity.mjs';
 import { RedressEngine } from '../src/resilience/redress.mjs';
 
@@ -321,4 +326,68 @@ test('a missing revenue row is refused instead of authorised', async t => {
     assert.equal(result.ok, false);
     assert.equal(result.reason, 'revenue_event_not_found');
     assert.deepEqual(updates, []);
+});
+
+// ============================================================================
+// ONE PROOF PRECEDENCE
+// ============================================================================
+
+test('the two places a row can carry its proof resolve in one order', () => {
+    // Ingest writes the proof into metadata; older rows carry it at the top
+    // level. Metadata is what every path reads first.
+    const metadataProof = { type: 'psp_transaction_id', psp_id: CAPTURE, amount: 19, currency: 'USD' };
+    const topLevelProof = { type: 'psp_transaction_id', psp_id: OTHER_CAPTURE, amount: 25, currency: 'EUR' };
+    const both = { metadata: { verification_proof: metadataProof }, verification_proof: topLevelProof };
+
+    assert.deepEqual(revenueVerificationProof(both), metadataProof);
+    assert.equal(verificationProofCurrency(both), 'USD', 'the daemon judges the same proof the gate does');
+    assert.equal(settlementEvidenceProof({ amount: 19, currency: 'USD', ...both }).proof.psp_id, CAPTURE);
+
+    const legacy = { verification_proof: topLevelProof };
+    assert.deepEqual(revenueVerificationProof(legacy), topLevelProof, 'the top-level field is the fallback');
+    assert.equal(verificationProofCurrency(legacy), 'EUR');
+
+    assert.equal(revenueVerificationProof({}), null);
+});
+
+test('the gate approves on the metadata proof when a stale top-level proof disagrees', async t => {
+    // The row currency is USD and the metadata proof (what ingest wrote) says
+    // USD. The top-level proof is a stale EUR record that must not be read.
+    stubChain(t, BOUND_EVIDENCE);
+    useRegistry(t, [CAPTURE]);
+    const row = revenueRow({
+        metadata: {
+            paypal_capture_id: CAPTURE,
+            verification_proof: { type: 'psp_transaction_id', psp_id: CAPTURE, amount: 19, currency: 'USD' }
+        }
+    });
+    row.verification_proof = { type: 'psp_transaction_id', psp_id: CAPTURE, amount: 19, currency: 'EUR' };
+    const { base44 } = fakeBase44(row);
+
+    const result = await authorizeRevenueSettlement(base44, CFG, { revenueEventId: 'rev-1' });
+
+    assert.equal(result.ok, true, result.detail);
+    assert.equal(result.psp_id, CAPTURE);
+});
+
+test('the gate refuses on the metadata proof even when the top-level proof agrees', async t => {
+    // The reverse pair: the node that used to win the file says USD. The proof
+    // ingest wrote says EUR, so paying it as dollars would be wrong.
+    stubChain(t, BOUND_EVIDENCE);
+    useRegistry(t, [CAPTURE]);
+    const row = revenueRow({
+        metadata: {
+            paypal_capture_id: CAPTURE,
+            verification_proof: { type: 'psp_transaction_id', psp_id: CAPTURE, amount: 19, currency: 'EUR' }
+        }
+    });
+    row.verification_proof = { type: 'psp_transaction_id', psp_id: CAPTURE, amount: 19, currency: 'USD' };
+    const { base44, updates } = fakeBase44(row);
+
+    const result = await authorizeRevenueSettlement(base44, CFG, { revenueEventId: 'rev-1' });
+
+    assert.equal(result.ok, false);
+    assert.equal(result.reason, 'provider_currency_mismatch');
+    assert.match(result.detail, /proof records EUR, the row records USD/);
+    assert.deepEqual(updates, [], 'nothing may be written from the ignored proof');
 });

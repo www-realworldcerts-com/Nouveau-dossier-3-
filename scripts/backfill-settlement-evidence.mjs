@@ -111,7 +111,9 @@ export async function backfillSettlementEvidence({
             currency: row?.[cfg.fieldMap.currency],
             occurredAt: row?.[cfg.fieldMap.occurredAt],
             metadata,
-            verification_proof: metadata?.verification_proof ?? row?.verification_proof
+            // The top-level field is the legacy location; settlementEvidenceProof
+            // applies the one precedence (metadata wins) defined with the verifier.
+            verification_proof: row?.verification_proof
         });
         if (!evidence.verified) {
             results.push({ id, outcome: 'refused', reason: evidence.reason, psp_id: evidence.psp_id });

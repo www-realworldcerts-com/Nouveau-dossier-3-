@@ -1,6 +1,7 @@
 import { buildBase44Client } from "../src/base44-client.mjs";
 import { getRevenueConfigFromEnv } from "../src/base44-revenue.mjs";
 import { OwnerSettlementEnforcer } from '../src/policy/owner-settlement.mjs';
+import { revenueVerificationProof } from '../src/real/revenue-verification.mjs';
 import "../src/load-env.mjs";
 import fs from 'fs';
 
@@ -37,10 +38,18 @@ async function reconcileAmountMismatches() {
       offset += limit;
   }
 
+  // One precedence for a row's two proof locations: metadata wins. Reading the
+  // top-level field first could rewrite a row's amount from a stale proof.
+  const proofOf = e => revenueVerificationProof({
+      metadata: e.metadata,
+      verification_proof: e.verification_proof
+  });
+
   const mismatches = allEvents.filter(e => {
-      if (!e.verification_proof || !e.verification_proof.amount) return false;
+      const proof = proofOf(e);
+      if (!proof || !proof.amount) return false;
       const ledgerAmount = Number(e.amount);
-      const proofAmount = Number(e.verification_proof.amount);
+      const proofAmount = Number(proof.amount);
       return Math.abs(ledgerAmount - proofAmount) > 0.01; // Tolerance for float math
   });
 
@@ -50,7 +59,7 @@ async function reconcileAmountMismatches() {
 
   for (const event of mismatches) {
       const ledgerAmount = Number(event.amount);
-      const proofAmount = Number(event.verification_proof.amount);
+      const proofAmount = Number(proofOf(event).amount);
       const diff = Math.abs(ledgerAmount - proofAmount);
 
       console.log(`\n⚠️ Mismatch for ${event.id}: Ledger=$${ledgerAmount}, Proof=$${proofAmount} (Diff: $${diff.toFixed(2)})`);

@@ -30,6 +30,22 @@ const PROVIDER_PATTERNS = [
 
 const VERIFIED_STATUSES = new Set(['verified', 'confirmed', 'settled', 'paid_out', 'paid', 'completed']);
 
+/**
+ * The verification proof a revenue event carries, from the one place that
+ * decides where it lives.
+ *
+ * Ingest writes the proof into `metadata`; older rows carry it at the top
+ * level, and a row can have both with different content (a replayed capture, a
+ * repaired row). Metadata wins everywhere — ingest, the settlement gate, the
+ * settlement-evidence block, the money-moved gate, the daemon's currency check
+ * and the repair scripts — so a row cannot be judged by one proof on one path
+ * and another proof on the next.
+ */
+export function revenueVerificationProof({ metadata = null, verification_proof = null } = {}) {
+    const meta = metadata && typeof metadata === 'object' ? metadata : {};
+    return meta.verification_proof ?? verification_proof ?? null;
+}
+
 /** Statuses that claim the money is real and so require provider evidence. */
 export function detailProvider(value) {
     const id = String(value ?? '').trim();
@@ -144,7 +160,10 @@ export function requireProviderBackedRevenue(event = {}, { label = 'revenue even
 export function classifyRevenueEvent(event = {}) {
     return verifyRevenueEvent({
         metadata: event?.metadata,
-        verification_proof: event?.verification_proof ?? event?.metadata?.verification_proof
+        verification_proof: revenueVerificationProof({
+            metadata: event?.metadata,
+            verification_proof: event?.verification_proof
+        })
     });
 }
 

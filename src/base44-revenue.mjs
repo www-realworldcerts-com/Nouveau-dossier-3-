@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import { demoteUnverifiedStatus, verifyRevenueEvent, RevenueNotProviderVerifiedError } from "./real/revenue-verification.mjs";
+import { demoteUnverifiedStatus, revenueVerificationProof, verifyRevenueEvent, RevenueNotProviderVerifiedError } from "./real/revenue-verification.mjs";
 import { EvidenceIntegrityChain } from "./real/evidence-integrity.mjs";
 import { MoneyMovedGate } from "./real/money-moved-gate.mjs";
 import { reversalWithoutCaptureFinding } from "./real/ledger/reversals.mjs";
@@ -114,7 +114,10 @@ function buildRevenueData(cfg, event, { dryRun = false } = {}) {
   // caller claimed — the ledger would otherwise inflate its own audit numbers.
   const verification = verifyRevenueEvent({
     metadata: event.metadata,
-    verification_proof: event.verification_proof ?? event.metadata?.verification_proof
+    verification_proof: revenueVerificationProof({
+      metadata: event.metadata,
+      verification_proof: event.verification_proof
+    })
   });
 
   // Refuse the record outright. Demoting the status still leaves a row that a
@@ -189,7 +192,7 @@ const SETTLEMENT_PROOF_TYPE = "psp_transaction_id";
  */
 export function verificationProofCurrency(event = {}) {
   const metadata = event?.metadata && typeof event.metadata === "object" ? event.metadata : {};
-  const proof = event?.verification_proof ?? metadata?.verification_proof ?? null;
+  const proof = revenueVerificationProof({ metadata, verification_proof: event?.verification_proof });
   return normalizeCurrency(proof?.currency);
 }
 
@@ -215,7 +218,10 @@ export function settlementEvidenceProof(event = {}) {
   const metadata = event?.metadata && typeof event.metadata === "object" ? event.metadata : {};
   const verification = verifyRevenueEvent({
     metadata,
-    verification_proof: event?.verification_proof ?? metadata?.verification_proof
+    verification_proof: revenueVerificationProof({
+      metadata,
+      verification_proof: event?.verification_proof
+    })
   });
   if (!verification.verified) {
     return { verified: false, reason: verification.reason, psp_id: verification.psp_id ?? null };
@@ -622,9 +628,12 @@ async function decideRevenueSettlement(base44, cfg, { revenueEventId } = {}) {
 
   const metadataField = cfg.fieldMap.metadata;
   const metadata = (metadataField ? row[metadataField] : null) ?? {};
+  // One precedence for the two places a row can carry its proof: metadata wins,
+  // the top-level field is the fallback for older rows.
+  const rowProof = revenueVerificationProof({ metadata, verification_proof: row.verification_proof });
   const verification = verifyRevenueEvent({
     metadata,
-    verification_proof: metadata?.verification_proof ?? row.verification_proof
+    verification_proof: rowProof
   });
   if (!verification.verified) {
     return {
@@ -649,8 +658,7 @@ async function decideRevenueSettlement(base44, cfg, { revenueEventId } = {}) {
   // would settle euros under a dollar amount, in a currency nobody received, so
   // the two must agree exactly as they do in the daemon's batch checks. A proof
   // that names no currency is an older record, not a disagreement.
-  const rowProof = metadata?.verification_proof ?? row.verification_proof;
-  const proofCurrency = verificationProofCurrency({ verification_proof: rowProof });
+  const proofCurrency = normalizeCurrency(rowProof?.currency);
   if (proofCurrency && proofCurrency !== normalizeCurrency(proof.currency)) {
     const rowCurrency = normalizeCurrency(proof.currency);
     return {

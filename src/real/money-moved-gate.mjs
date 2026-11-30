@@ -1,7 +1,7 @@
 // src/real/money-moved-gate.mjs
 import { ProofValidator } from './proof-validator.mjs';
 import { EvidenceIntegrityChain } from './evidence-integrity.mjs';
-import { classifyRevenueProof } from './revenue-verification.mjs';
+import { classifyRevenueProof, revenueVerificationProof } from './revenue-verification.mjs';
 import { RedressEngine } from '../resilience/redress.mjs';
 
 /** The only statuses that can mean money moved. */
@@ -36,7 +36,10 @@ export class MoneyMovedGate {
     //    `PROOF_*` id) is a claim, not evidence that money moved, so the gate
     //    refuses it here instead of trusting a downstream validator to keep
     //    noticing.
-    const proof = event.verification_proof || event.metadata?.verification_proof || null;
+    const proof = revenueVerificationProof({
+      metadata: event.metadata,
+      verification_proof: event.verification_proof
+    });
     if (proof) {
       const verdict = classifyRevenueProof(proof);
       if (!verdict.verified) {

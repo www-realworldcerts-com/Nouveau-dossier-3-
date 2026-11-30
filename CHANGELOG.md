@@ -1,6 +1,21 @@
 # Changelog
 
 ## 2026-11-25
+- Every path that reads a revenue row's verification proof now uses one
+  precedence, defined in `revenueVerificationProof`: `metadata.verification_proof`
+  wins and the top-level `verification_proof` is the fallback for older rows.
+  Ingest writes the proof into metadata, but a row can carry both — a replay, a
+  repaired row — with different psps, amounts or currencies. `verificationProofCurrency`
+  (the daemon's batch check) and `settlementEvidenceProof` read the top-level
+  field first while the settlement gate read metadata first, so the same row
+  could be refused by one and paid by the other. The gate, the currency check,
+  the settlement-evidence block, the money-moved gate, `classifyRevenueEvent`,
+  the evidence backfill and the amount-reconciliation script now resolve the
+  proof through the shared helper, so a disagreement can no longer be judged
+  two ways. Tests cover a row carrying both with opposite currencies: the gate
+  approves on the metadata proof and refuses on it, the daemon's currency check
+  reports the metadata currency, and a row with only the legacy top-level proof
+  still resolves.
 - Cycle and rail-batch failures in the settlement daemon are now incidents, not
   only log lines. `performSettlementCycle` and its interval recorded errors in
   `console.error` and the in-memory `state.errors` array, which the payout

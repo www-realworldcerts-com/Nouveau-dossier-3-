@@ -1,6 +1,23 @@
 # Changelog
 
 ## 2026-11-25
+- A payout now refuses a row whose two records disagree about its currency, and
+  a per-currency auto-approve ceiling above the dollar tier is ignored unless it
+  is acknowledged. The batch currency comes from the row's `currency`, while
+  `verification_proof` names what the provider actually verified: a row recorded
+  as USD whose proof verified a EUR capture was grouped, counted and paid as
+  dollars, and nothing compared the two. `groupEventsByRail` now leaves such a
+  row unsettled (`CURRENCY_MISMATCH`), and `createPayoutBatch` refuses any batch
+  containing one, along with a row whose ledger currency is not the batch
+  currency. Separately, `getCurrentAutoApproveThreshold` no longer trusts an
+  `AUTO_APPROVE_THRESHOLD_<CCY>` value above the USD tier for the current
+  deployment week: an extra zero in that variable would have raised the auto-
+  approval limit silently, so a figure above the dollar ceiling waits for
+  manual approval unless `<CCY>` is deliberately allowed with
+  `AUTO_APPROVE_THRESHOLD_<CCY>_ABOVE_USD=1`. The comparison is nominal because
+  no conversion happens here, which is why the acknowledgement is required.
+  Tests cover the proof/ledger disagreement at grouping and at batch creation,
+  and a euro ceiling under, above, and above-but-acknowledged.
 - Which currencies an owner account can be paid in is now declared on the
   account itself, not as one `OWNER_PAYABLE_CURRENCIES` list shared by every
   account. The list could only say that a euro payout was allowed, not which

@@ -128,6 +128,22 @@ function normalizeCurrency(value) {
 }
 
 /**
+ * The currency the row's own provider evidence names, or '' when it names
+ * none. The row's `currency` is what the batch is built from; the proof is
+ * what the provider verified, and the two must agree before money moves.
+ */
+function proofCurrencyOf(event) {
+  const proof = event?.verification_proof
+    ?? event?.metadata?.verification_proof
+    ?? null;
+  return normalizeCurrency(proof?.currency);
+}
+
+function envFlag(value) {
+  return ['1', 'true', 'yes', 'on'].includes(String(value ?? '').trim().toLowerCase());
+}
+
+/**
  * The auto-approve ceiling for a currency, or null when that currency has no
  * ceiling configured.
  *
@@ -137,7 +153,7 @@ function normalizeCurrency(value) {
  * approval: a dollar ceiling is never compared with a total in another
  * currency, because the comparison would approve an amount nobody chose.
  */
-function getCurrentAutoApproveThreshold(currency = 'USD') {
+export function getCurrentAutoApproveThreshold(currency = 'USD') {
   const now = new Date();
   const daysSinceDeployment = Math.floor(
     (now - CONFIG.DEPLOYMENT_START_DATE) / (1000 * 60 * 60 * 24)
@@ -147,15 +163,31 @@ function getCurrentAutoApproveThreshold(currency = 'USD') {
     : daysSinceDeployment < 14
       ? 'week2'
       : daysSinceDeployment < 21 ? 'week3' : 'default';
+  const usdCeiling = CONFIG.AUTO_APPROVE_THRESHOLD[tier];
 
   const code = normalizeCurrency(currency);
   if (!code) return null;
-  if (code === 'USD') return CONFIG.AUTO_APPROVE_THRESHOLD[tier];
+  if (code === 'USD') return usdCeiling;
 
   const prefix = `AUTO_APPROVE_THRESHOLD_${code}`;
   const configured = process.env[`${prefix}_${tier.toUpperCase()}`] ?? process.env[prefix];
   const value = Number(configured);
-  return Number.isFinite(value) && value > 0 ? value : null;
+  if (!Number.isFinite(value) || value <= 0) return null;
+
+  // A per-currency figure above the dollar tier raises the effective limit, so
+  // an extra zero in the env var would auto-approve a transfer nobody chose.
+  // It is honoured only when the operator acknowledges it for that currency:
+  // the tier comparison is nominal (this file does not convert), so the
+  // acknowledgement is what makes the exception deliberate rather than a typo.
+  if (value > usdCeiling && !envFlag(process.env[`${prefix}_ABOVE_USD`])) {
+    console.warn(
+      `⚠️ Ignoring ${prefix}=${value}: it is above the USD tier ceiling ${usdCeiling}. ` +
+      `Set ${prefix}_ABOVE_USD=1 to use it deliberately; ${code} batches wait for manual approval until then.`
+    );
+    return null;
+  }
+
+  return value;
 }
 
 
@@ -558,6 +590,18 @@ function groupEventsByRail(events) {
       continue;
     }
 
+    // The batch pays the row's ledger currency. A proof that verified another
+    // currency is evidence for a different transfer, so the row is refused
+    // rather than paid in the currency the ledger happens to name.
+    const proofCurrency = proofCurrencyOf(event);
+    if (proofCurrency && proofCurrency !== currency) {
+      const message =
+        `CURRENCY_MISMATCH: ${event.id} is recorded as ${currency} but its verification proof is ${proofCurrency}; left unsettled`;
+      console.error(`❌ ${message}`);
+      state.addError(new Error(message));
+      continue;
+    }
+
     const account = selectOptimalOwnerAccount(event.amount, currency);
     const rail = account?.type;
 
@@ -720,6 +764,27 @@ async function createPayoutBatch(rail, events, attempt = 0) {
     );
   }
   const currency = currencies[0];
+
+  // Every row must be the batch currency in both records that can name one:
+  // the ledger row and the provider proof. A caller that reaches here with a
+  // disagreement is refused before a claim or an export exists. (Checking
+  // `event.currency` as well keeps the invariant explicit for callers that do
+  // not come through groupEventsByRail.)
+  for (const event of events) {
+    const ledgerCurrency = normalizeCurrency(event.currency);
+    if (ledgerCurrency !== currency) {
+      throw new Error(
+        `CURRENCY_MISMATCH: ${event.id} is recorded as ${ledgerCurrency || '(none)'} in a ${currency} batch`
+      );
+    }
+    const proofCurrency = proofCurrencyOf(event);
+    if (proofCurrency && proofCurrency !== currency) {
+      throw new Error(
+        `CURRENCY_MISMATCH: ${event.id} is recorded as ${currency} but its verification proof is ${proofCurrency}`
+      );
+    }
+  }
+
   const totalAmount = events.reduce((sum, e) => sum + Number(e.amount), 0);
 
   const batch = {

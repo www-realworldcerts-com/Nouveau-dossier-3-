@@ -430,6 +430,80 @@ test('a mixed-currency batch is refused before anything is written', async () =>
     );
 });
 
+test('a row whose verification proof names another currency is left unsettled', async () => {
+    resetClaims();
+    fs.rmSync(exportsDir, { recursive: true, force: true });
+    fs.mkdirSync(exportsDir, { recursive: true });
+    // The ledger says USD; the provider evidence verified a euro capture.
+    writeEvents([revenueEvent('evt-proof-eur-1', 19, {
+        verification_proof: {
+            type: 'paypal_capture',
+            psp_id: '5O190127TN364715T',
+            amount: 19,
+            currency: 'EUR',
+            timestamp: hoursAgo(48)
+        }
+    })]);
+
+    const errorsBefore = daemon.getDaemonHealth().errorCount;
+    await daemon.performSettlementCycle();
+
+    const [record] = readEvents();
+    assert.equal(record.status, 'VERIFIED', 'a disagreement is not paid');
+    assert.equal(record.settled, false);
+    assert.equal(record.payout_batch_id, undefined, 'it must not enter a payout batch');
+    assert.deepEqual(exportFiles(), [], 'no payout instruction is written');
+    assert.equal(stub.hits.length, 0);
+    assert.ok(
+        daemon.getDaemonHealth().errorCount > errorsBefore,
+        'the refusal is reported instead of silently skipping the row'
+    );
+});
+
+test('a batch refuses a row whose proof names another currency', async () => {
+    await assert.rejects(
+        daemon.createPayoutBatch('PAYONEER', [revenueEvent('evt-batch-proof-eur', 19, {
+            verification_proof: {
+                type: 'paypal_capture',
+                psp_id: '5O190127TN364715T',
+                amount: 19,
+                currency: 'EUR',
+                timestamp: hoursAgo(48)
+            }
+        })]),
+        /CURRENCY_MISMATCH/
+    );
+});
+
+test('a per-currency ceiling above the dollar tier is ignored unless acknowledged', () => {
+    const saved = {
+        threshold: process.env.AUTO_APPROVE_THRESHOLD_EUR,
+        acknowledge: process.env.AUTO_APPROVE_THRESHOLD_EUR_ABOVE_USD
+    };
+    delete process.env.AUTO_APPROVE_THRESHOLD_EUR_ABOVE_USD;
+    try {
+        process.env.AUTO_APPROVE_THRESHOLD_EUR = '50';
+        assert.equal(daemon.getCurrentAutoApproveThreshold('EUR'), 50, 'a ceiling under the dollar tier is used');
+
+        // The default deployment tier is $5,000; a mistyped figure above it must
+        // not raise the effective limit by itself.
+        process.env.AUTO_APPROVE_THRESHOLD_EUR = '900000';
+        assert.equal(daemon.getCurrentAutoApproveThreshold('EUR'), null, 'an outsized figure waits for a human');
+
+        process.env.AUTO_APPROVE_THRESHOLD_EUR_ABOVE_USD = '1';
+        assert.equal(
+            daemon.getCurrentAutoApproveThreshold('EUR'),
+            900000,
+            'an acknowledged figure is used deliberately'
+        );
+    } finally {
+        if (saved.threshold === undefined) delete process.env.AUTO_APPROVE_THRESHOLD_EUR;
+        else process.env.AUTO_APPROVE_THRESHOLD_EUR = saved.threshold;
+        if (saved.acknowledge === undefined) delete process.env.AUTO_APPROVE_THRESHOLD_EUR_ABOVE_USD;
+        else process.env.AUTO_APPROVE_THRESHOLD_EUR_ABOVE_USD = saved.acknowledge;
+    }
+});
+
 test('a block that disagrees with the row is refused before the payout', async () => {
     fs.rmSync(exportsDir, { recursive: true, force: true });
     fs.mkdirSync(exportsDir, { recursive: true });

@@ -111,7 +111,6 @@ test('a report run names what it would bind and writes nothing', async t => {
     assert.deepEqual(chain.blocks(), [], 'a report run writes no evidence');
     assert.equal(report.applied, false);
     assert.equal(report.scanned, 5);
-    assert.equal(report.truncated, false);
     assert.equal(report.summary.would_bind, 1);
     assert.equal(report.summary.bound, 0);
     assert.equal(report.summary.refused, 2);
@@ -161,17 +160,45 @@ test('a second run finds its own work and changes nothing', async t => {
     assert.equal(chain.blocks().length, 1, 're-running must not chain a second block');
 });
 
-test('a scan that hits its row cap says so instead of looking complete', async t => {
+test('a row past the old 5,000-row cap is examined, not left unbound', async t => {
     useChain(t);
     useRegistry(t, [CAPTURE]);
-    const base44 = fakeBase44([revenueRow({ id: 'rev-new' }), revenueRow({ id: 'rev-old' })]);
+    // Reversal rows are skipped without touching the registry, so the filler
+    // costs one pass per page and the only eligible row is the oldest one.
+    const fillers = Array.from({ length: 5200 }, (_, i) =>
+        revenueRow({ id: `rev-filler-${i}`, amount: -19 }));
+    const base44 = fakeBase44([...fillers, revenueRow({ id: 'rev-old-target' })]);
+    const list = base44.asServiceRole.entities.RevenueEvent.list;
+    const calls = [];
+    base44.asServiceRole.entities.RevenueEvent.list = async (...args) => {
+        calls.push(args);
+        return list(...args);
+    };
 
-    const report = await backfillSettlementEvidence({ base44, maxRows: 1 });
+    const report = await backfillSettlementEvidence({ base44 });
 
-    assert.equal(report.scanned, 1);
-    assert.equal(report.truncated, true, 'the rows past the cap were never looked at');
+    assert.equal(report.scanned, 5201);
+    assert.ok(calls.length > 1, 'the scan paged instead of reading one capped page');
     assert.equal(report.summary.would_bind, 1);
-    assert.equal(byId(report)['rev-new'].outcome, 'would_bind');
+    assert.equal(byId(report)['rev-old-target'].outcome, 'would_bind');
+});
+
+test('a row served twice by the ledger is examined once', async t => {
+    useChain(t);
+    useRegistry(t, [CAPTURE]);
+    // A row written during the scan shifts the window, so the ledger can serve
+    // the same row again on a later page.
+    const overlapping = fakeBase44([
+        revenueRow({ id: 'rev-a', amount: -19 }),
+        revenueRow({ id: 'rev-b', amount: -19 }),
+        revenueRow({ id: 'rev-b', amount: -19 }),
+        revenueRow({ id: 'rev-c', amount: -19 })
+    ]);
+
+    const report = await backfillSettlementEvidence({ base44: overlapping });
+
+    assert.equal(report.scanned, 3, 'the repeated row is counted once');
+    assert.deepEqual(report.results.map(result => result.id), ['rev-a', 'rev-b', 'rev-c']);
 });
 
 test('a row whose amount the verified webhook contradicts is refused and raised', async t => {

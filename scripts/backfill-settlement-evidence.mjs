@@ -25,9 +25,10 @@
 // and EVIDENCE_CHAIN_PATH — the last must point at the chain the settlement path
 // reads, or the blocks land where nothing looks for them.
 //
-// The scan is newest first and bounded (`--limit`, default 5000). A run that
-// hits the cap reports `truncated`, because the rows it did not look at are the
-// oldest ones and they stay unbound.
+// The scan is newest first and paged to its end, like the settlement scan. A
+// fixed row cap used to leave the oldest rows — the ones most likely to predate
+// ingest-time binding — unexamined on every run, which is the opposite of what
+// this script exists for.
 
 import { pathToFileURL } from 'node:url';
 
@@ -43,23 +44,45 @@ import { findVerifiedWebhook } from '../src/real/psp/webhook-registry.mjs';
 import { agreesWithVerifiedAmount } from '../src/real/psp/psp-webhooks.mjs';
 
 /**
- * Rows as the ledger returns them, newest first, bounded by `maxRows`.
+ * Rows as the ledger returns them, newest first, paged to the end.
+ *
+ * Rows are de-duplicated by id because rows arriving during the scan shift
+ * later pages down, the same way the settlement scan handles it; a full page of
+ * rows already read means the entity is replaying instead of advancing, so the
+ * scan stops rather than reading forever.
  *
  * The whole row is fetched rather than a field projection: a row written by an
  * older writer may carry its proof at the top level (`verification_proof`)
  * instead of in metadata, and that fallback is what lets such a row be bound.
  */
-async function listRows(entity, { pageSize = 250, maxRows = 5000 } = {}) {
+async function listRows(entity, { pageSize = 500 } = {}) {
     const rows = [];
+    const seen = new Set();
     let offset = 0;
-    while (rows.length < maxRows) {
+
+    while (true) {
         const page = await entity.list('-created_date', pageSize, offset);
         if (!Array.isArray(page) || page.length === 0) break;
-        rows.push(...page);
+
+        let fresh = 0;
+        for (const row of page) {
+            if (row?.id != null) {
+                const key = String(row.id);
+                if (seen.has(key)) continue;
+                seen.add(key);
+                fresh += 1;
+            } else {
+                fresh += 1;
+            }
+            rows.push(row);
+        }
+
         offset += page.length;
         if (page.length < pageSize) break;
+        if (fresh === 0) break;
     }
-    return { rows: rows.slice(0, maxRows), truncated: rows.length >= maxRows };
+
+    return { rows };
 }
 
 /**
@@ -72,14 +95,13 @@ async function listRows(entity, { pageSize = 250, maxRows = 5000 } = {}) {
 export async function backfillSettlementEvidence({
     base44,
     cfg = getRevenueConfigFromEnv(),
-    apply = false,
-    maxRows = 5000
+    apply = false
 } = {}) {
     if (!base44) throw new Error('Base44 client not configured (missing BASE44_APP_ID / BASE44_SERVICE_TOKEN)');
 
     const entity = base44.asServiceRole.entities[cfg.entityName];
     const metadataField = cfg.fieldMap.metadata;
-    const { rows, truncated } = await listRows(entity, { maxRows });
+    const { rows } = await listRows(entity);
     const results = [];
 
     for (const row of rows) {
@@ -197,7 +219,6 @@ export async function backfillSettlementEvidence({
     const count = outcome => results.filter(result => result.outcome === outcome).length;
     return {
         applied: apply,
-        truncated,
         scanned: rows.length,
         results,
         summary: {
@@ -216,9 +237,6 @@ function printReport(report) {
         ? 'Settlement-evidence backfill (APPLY): blocks written where missing'
         : 'Settlement-evidence backfill (report only; pass --apply to write)');
     console.log(`Scanned ${report.scanned} revenue row(s)`);
-    if (report.truncated) {
-        console.log(`! The scan stopped at its ${report.scanned}-row cap; older rows were not looked at. Re-run with a larger --limit to reach them.`);
-    }
     const { summary } = report;
     if (report.applied) console.log(`  bound         ${summary.bound}`);
     else console.log(`  would bind    ${summary.would_bind}`);
@@ -241,20 +259,14 @@ function printReport(report) {
 async function main() {
     const args = process.argv.slice(2);
     if (args.includes('--help') || args.includes('-h')) {
-        console.log('Usage: node scripts/backfill-settlement-evidence.mjs [--apply] [--json] [--limit N]');
+        console.log('Usage: node scripts/backfill-settlement-evidence.mjs [--apply] [--json]');
         return 0;
     }
     const apply = args.includes('--apply');
     const json = args.includes('--json');
-    const limitIndex = args.indexOf('--limit');
-    const maxRows = limitIndex >= 0 ? Number(args[limitIndex + 1]) : 5000;
-    if (limitIndex >= 0 && (!Number.isFinite(maxRows) || maxRows <= 0)) {
-        console.error('--limit needs a positive number');
-        return 1;
-    }
 
     const base44 = await buildBase44Client();
-    const report = await backfillSettlementEvidence({ base44, apply, maxRows });
+    const report = await backfillSettlementEvidence({ base44, apply });
 
     if (json) console.log(JSON.stringify(report, null, 2));
     else printReport(report);

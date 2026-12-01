@@ -1,6 +1,18 @@
 # Changelog
 
 ## 2026-11-25
+- `scripts/backfill-settlement-evidence.mjs` now reads the whole ledger instead
+  of stopping at 5,000 rows. The evidence backfill exists to bind blocks for
+  rows the settlement gate refuses as `settlement_evidence_missing`, and its
+  cap meant the oldest rows — the ones most likely to predate ingest-time
+  binding — were never examined, so re-running with a larger `--limit` was the
+  only way to reach them. The scan now pages to its end like the settlement
+  scan, de-duplicates rows by id so a row served again after a page shift is
+  examined once, and stops if the entity replays a page instead of advancing.
+  The `--limit` option and the `truncated` report go with the cap they served.
+  A test puts the only eligible row at 5,201 behind reversal rows and asserts it
+  is examined after several pages, and another asserts a row served twice is
+  counted once.
 - The silent-failure audit now reads every reversal in the Base44 ledger, not
   just the newest 5,000 rows. `readBase44RevenueReversals` paged through the
   capped `listRevenueRows` read, so on a larger ledger every older reversal was

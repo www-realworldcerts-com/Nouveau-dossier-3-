@@ -50,8 +50,9 @@ function revenueRow({ metadata = {}, status = 'VERIFIED', amount = 19 } = {}) {
     };
 }
 
-function fakeBase44(row) {
+function fakeBase44(row, { reversals = [] } = {}) {
     const updates = [];
+    const rows = [row, ...reversals].filter(Boolean);
     return {
         updates,
         base44: {
@@ -59,6 +60,9 @@ function fakeBase44(row) {
                 entities: {
                     RevenueEvent: {
                         filter: async () => (row ? [row] : []),
+                        // The gate reads the held reversals from the same ledger.
+                        list: async (_sort = '-created_date', limit = 50, offset = 0) =>
+                            rows.slice(offset, offset + limit),
                         update: async (id, patch) => {
                             updates.push({ id, patch });
                             return { id, ...patch };
@@ -67,6 +71,20 @@ function fakeBase44(row) {
                 }
             }
         }
+    };
+}
+
+/** A refund/reversal row as the webhook writes it: negative, naming the capture. */
+function reversalRow({ amount = 19, capture = CAPTURE, type = 'refunded' } = {}) {
+    return {
+        id: `rev-${type}-${amount}`,
+        created_date: '2026-11-21T10:00:00.000Z',
+        amount: -amount,
+        currency: 'USD',
+        occurred_at: '2026-11-21T09:59:00.000Z',
+        event_id: `refund_${capture}`,
+        status: 'VERIFIED',
+        metadata: { reversal_of: capture, reversal_type: type, paypal_refund_id: 'REF-1' }
     };
 }
 
@@ -176,6 +194,45 @@ test('a provider-backed row whose evidence was bound at ingest is approved', asy
     assert.equal(result.currency, 'USD', 'an approval names the currency it verified');
     assert.equal(blocks.length, 1, 'settlement reads the ingest block; it does not chain another');
     assert.equal(blocks[0], BOUND_EVIDENCE);
+});
+
+test('a capture refunded before settlement is refused instead of paid gross', async t => {
+    stubChain(t, BOUND_EVIDENCE);
+    useRegistry(t, [CAPTURE]);
+    const { base44, updates } = fakeBase44(
+        revenueRow({ metadata: { paypal_capture_id: CAPTURE } }),
+        { reversals: [reversalRow({ amount: 19 })] }
+    );
+
+    const result = await authorizeRevenueSettlement(base44, CFG, { revenueEventId: 'rev-1' });
+
+    assert.equal(result.ok, false);
+    assert.equal(result.reason, 'refunded_before_settlement');
+    assert.match(result.detail, /1 reversal row\(s\) already returned 19 USD of the 19 USD capture/);
+    assert.deepEqual(updates, [], 'nothing is written for money the buyer already has back');
+});
+
+test('a partly refunded capture is authorised only for the net remainder', async t => {
+    stubChain(t, BOUND_EVIDENCE);
+    useRegistry(t, [CAPTURE]);
+    const { base44 } = fakeBase44(
+        revenueRow({ metadata: { paypal_capture_id: CAPTURE } }),
+        {
+            reversals: [
+                reversalRow({ amount: 7 }),
+                // Another capture's refund is not money that came back from this sale.
+                reversalRow({ amount: 19, capture: OTHER_CAPTURE, type: 'reversed' })
+            ]
+        }
+    );
+
+    const result = await authorizeRevenueSettlement(base44, CFG, { revenueEventId: 'rev-1' });
+
+    assert.equal(result.ok, true);
+    assert.equal(result.amount, 12, 'the payout covers what is left after the refund');
+    assert.equal(result.gross_amount, 19);
+    assert.equal(result.reversed_amount, 7);
+    assert.equal(result.currency, 'USD');
 });
 
 test('a row with no bound evidence is refused instead of binding it at payout time', async t => {

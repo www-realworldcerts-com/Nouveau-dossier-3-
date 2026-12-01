@@ -100,6 +100,8 @@ function fakeBase44({ createdId = 'rev-new-1', row = null } = {}) {
             entities: {
                 RevenueEvent: {
                     filter: async () => (row ? [row] : []),
+                    // The settlement gate also reads the ledger for reversals.
+                    list: async () => (row ? [row] : []),
                     create: async data => ({ id: createdId, ...data }),
                     update: async (id, patch) => ({ id, ...patch })
                 }

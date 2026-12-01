@@ -1,6 +1,21 @@
 # Changelog
 
 ## 2026-11-25
+- Settlement now pays net of reversals. A refund, reversal or dispute is a
+  separate negative revenue row naming the capture, so the capture itself stays
+  `VERIFIED` and was paid in full — the buyer had the money back and the owner
+  was paid money nobody received. The settlement gate now sums the reversal rows
+  that name the capture (`metadata.reversal_of`, kind `refunded`/`reversed`/
+  `disputed`) and authorises only the remainder: a fully returned capture is
+  refused with `refunded_before_settlement`, a partly refunded one is approved
+  for its net amount, and a ledger too large to prove which rows name the
+  capture is refused rather than assumed clean. The daemon pays the approved
+  net in its batch items and batch id while the ledger row keeps its gross
+  amount and its reversal rows, recording `gross_amount`/`net_amount` on the
+  settlement details. Tests cover a fully refunded capture being refused with no
+  write, a partially refunded one authorised for the remainder with another
+  capture's refund ignored, and a daemon cycle exporting 12 of a 19 capture
+  refunded by 7.
 - Revenue the daemon refuses to settle is now a settlement finding and daemon
   health, not a console line. A row with no payable owner account, a missing or
   mismatched currency, and a batch waiting for manual approval reached only

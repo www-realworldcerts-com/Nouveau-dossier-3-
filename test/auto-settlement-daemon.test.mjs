@@ -1358,6 +1358,43 @@ test('a batch waiting for manual approval is held instead of looking idle', asyn
     assert.equal(line.batch_id, held.batch_id);
 });
 
+test('a capture refunded before settlement is exported net of the refund', async () => {
+    resetStop();
+    resetClaims();
+    fs.rmSync(exportsDir, { recursive: true, force: true });
+    fs.mkdirSync(exportsDir, { recursive: true });
+    // The capture is still VERIFIED and positive: the refund is its own negative
+    // row, which is why the gross row used to be paid after the buyer was refunded.
+    writeStore({
+        revenueEvents: [
+            revenueEvent('evt-net-1', 19),
+            {
+                id: 'rev-refund-1',
+                amount: -7,
+                currency: 'USD',
+                status: 'VERIFIED',
+                settled: false,
+                paid_out: false,
+                created_at: hoursAgo(47),
+                created_date: hoursAgo(47),
+                occurred_at: hoursAgo(47),
+                metadata: { reversal_of: '5O190127TN364715T', reversal_type: 'refunded' }
+            }
+        ]
+    });
+
+    await daemon.performSettlementCycle();
+
+    const row = readEvents().find(record => record.id === 'evt-net-1');
+    assert.equal(row.status, 'export_ready');
+    assert.equal(row.amount, 19, 'the ledger keeps the gross capture beside its reversal row');
+    assert.equal(row.settlement_details.gross_amount, 19);
+    assert.equal(row.settlement_details.net_amount, 12);
+
+    assert.match(csvText(), /,12,USD,/, 'the transfer moves what is left after the refund');
+    assert.doesNotMatch(csvText(), /,19,USD,/, 'the refunded 7 is never paid out');
+});
+
 test('a persisted stop survives a restart and refuses --once until it is cleared', async () => {
     resetClaims();
     fs.rmSync(exportsDir, { recursive: true, force: true });

@@ -75,6 +75,8 @@ function fakeBase44(row) {
           },
           RevenueEvent: {
             filter: async () => (row ? [row] : []),
+            // The settlement gate also reads the ledger for held reversals.
+            list: async () => (row ? [row] : []),
             update: async (id, patch) => {
               revenueUpdates.push({ id, patch });
               return { id, ...patch };

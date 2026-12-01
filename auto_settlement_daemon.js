@@ -105,6 +105,17 @@ function isSettleableAmount(event) {
   return Number.isFinite(amount) && amount > 0;
 }
 
+/**
+ * The money a batch item moves for this revenue row: what the settlement gate
+ * approved, which is the capture less anything already refunded. The row keeps
+ * its gross amount (its reversal rows stay beside it); `payout_amount` is
+ * settlement-only and is stripped again when the row is written.
+ */
+function payoutAmount(event) {
+  const value = Number(event?.payout_amount ?? event?.amount);
+  return Number.isFinite(value) ? value : 0;
+}
+
 function normalizeBatchAmount(value) {
   const amount = Number(value);
   if (!Number.isFinite(amount)) return String(value ?? '');
@@ -129,7 +140,7 @@ export function computeBatchId(rail, events, { attempt = 0 } = {}) {
   const rows = (events ?? [])
     .map(event => [
       String(event?.id ?? ''),
-      normalizeBatchAmount(event?.amount),
+      normalizeBatchAmount(payoutAmount(event)),
       String(event?.currency ?? '')
     ].join('\t'))
     .filter(row => row.split('\t')[0])
@@ -163,10 +174,12 @@ function snapshotDisagreement(event, authorization) {
   if (approvedCurrency !== snapshotCurrency) {
     return `the gate verified ${approvedCurrency || 'no currency'}, this batch item records ${snapshotCurrency || 'no currency'}`;
   }
-  const approvedAmount = Number(authorization.amount);
+  // The gate's `amount` is net of reversals; the snapshot it must agree with is
+  // the gross capture the evidence proves.
+  const approvedAmount = Number(authorization.gross_amount ?? authorization.amount);
   const snapshotAmount = Number(event?.amount);
   if (!Number.isFinite(approvedAmount) || !Number.isFinite(snapshotAmount) || approvedAmount !== snapshotAmount) {
-    return `the gate verified ${authorization.amount} ${approvedCurrency || ''}, this batch item records ${event?.amount} ${snapshotCurrency || ''}`.trim();
+    return `the gate verified ${authorization.gross_amount ?? authorization.amount} ${approvedCurrency || ''}, this batch item records ${event?.amount} ${snapshotCurrency || ''}`.trim();
   }
   return null;
 }
@@ -1099,7 +1112,14 @@ async function processRailBatch(rail, events, currency) {
       if (approved) {
         throw new Error(`STALE_SNAPSHOT: ${approved}; left unsettled`);
       }
-      validEvents.push(event);
+      const approvedNet = Number(authorization.amount);
+      validEvents.push({
+        ...event,
+        // Pay what the gate authorised, which is the capture less reversals.
+        ...(Number.isFinite(approvedNet) && approvedNet !== Number(event.amount)
+          ? { payout_amount: approvedNet }
+          : {})
+      });
     } catch (e) {
       console.error(`❌ Gate Check Failed for ${event.id}: ${e.message}`);
       state.addError(new Error(`Gate Check Failed for ${event.id}: ${e.message}`));
@@ -1119,7 +1139,7 @@ async function processRailBatch(rail, events, currency) {
   console.log(`📦 Created batch: ${batch.batch_id} (attempt ${attempt})`);
 
   // Step 3: Auto-approve (if under this currency's ceiling)
-  const totalAmount = validEvents.reduce((sum, e) => sum + Number(e.amount), 0);
+  const totalAmount = validEvents.reduce((sum, e) => sum + payoutAmount(e), 0);
   const currentThreshold = getCurrentAutoApproveThreshold(batch.currency);
 
   console.log(`💰 Batch amount: ${totalAmount.toFixed(2)} ${batch.currency}, current threshold: ${currentThreshold ?? 'none'}`);
@@ -1233,7 +1253,7 @@ async function createPayoutBatch(rail, events, { attempt = 0, currency = null } 
     }
   }
 
-  const totalAmount = events.reduce((sum, e) => sum + Number(e.amount), 0);
+  const totalAmount = events.reduce((sum, e) => sum + payoutAmount(e), 0);
 
   const batch = {
     batch_id: computeBatchId(rail, events, { attempt }),
@@ -1247,7 +1267,7 @@ async function createPayoutBatch(rail, events, { attempt = 0, currency = null } 
     status: 'pending_approval',
     revenue_event_ids: events.map(e => e.id),
     items: events.map(e => ({
-      ...generateOwnerPayoutConfig(Number(e.amount), batchCurrency),
+      ...generateOwnerPayoutConfig(payoutAmount(e), batchCurrency),
       sender_item_id: e.id
     })),
     created_at: new Date().toISOString(),
@@ -1779,16 +1799,24 @@ async function markEventsSettled(events, batchId, executionResult) {
   const unmarked = [];
 
   for (const event of events) {
+    // `payout_amount` is how this batch was priced, not a column of the ledger:
+    // the row keeps the gross capture its reversal rows are netted against.
+    const { payout_amount: netAmount, ...row } = event;
     try {
-      await revenueEntity.update(event.id, {
-        ...event,
+      await revenueEntity.update(row.id, {
+        ...row,
         status: manualCsv ? 'export_ready' : 'paid_out',
         settled: manualCsv ? false : true,
         ...(manualCsv
           ? { exported_at: new Date().toISOString() }
           : { settled_at: new Date().toISOString() }),
         payout_batch_id: batchId,
-        settlement_details: executionResult
+        settlement_details: {
+          ...(executionResult ?? {}),
+          ...(netAmount !== undefined
+            ? { gross_amount: Number(row.amount), net_amount: Number(netAmount) }
+            : {})
+        }
       });
       console.log(`  ${manualCsv ? 'Exported' : 'Settled'} ${event.id}.`);
     } catch (e) {

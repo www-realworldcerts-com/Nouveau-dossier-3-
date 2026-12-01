@@ -374,6 +374,45 @@ async function listRevenueRows(entity, cfg, { pageSize = 250, maxRows = 5000 } =
 
 const BASE44_REVERSAL_TYPES = new Set(["refunded", "reversed", "disputed"]);
 
+function roundMoney(value) {
+  const amount = Number(value);
+  return Number.isFinite(amount) ? Number(amount.toFixed(6)) : 0;
+}
+
+/**
+ * What has already come back from one capture.
+ *
+ * A refund, reversal or dispute is recorded as its own negative row that names
+ * the capture (`metadata.reversal_of`), never as a status change on the
+ * capture. The capture row therefore still reads `VERIFIED` and used to be paid
+ * in full after the buyer had already been refunded. Only rows that name this
+ * capture and are one of the reversal kinds count; anything else in the ledger
+ * is not money that came back from this sale.
+ */
+export async function readCaptureReversals(base44, cfg, captureId) {
+  const id = String(captureId ?? "").trim();
+  if (!id) return { total: 0, count: 0, truncated: false };
+  if (!base44) throw new Error("Base44 client not configured (missing BASE44_APP_ID / BASE44_SERVICE_TOKEN)");
+
+  const entity = base44.asServiceRole.entities[cfg.entityName];
+  const { rows, truncated } = await listRevenueRows(entity, cfg, { pageSize: 250, maxRows: 5000 });
+  const metadataField = cfg.fieldMap.metadata;
+
+  let total = 0;
+  let count = 0;
+  for (const row of rows) {
+    const meta = (metadataField ? row?.[metadataField] : null) ?? {};
+    if (String(meta?.reversal_of ?? "").trim() !== id) continue;
+    if (!BASE44_REVERSAL_TYPES.has(String(meta?.reversal_type ?? "").trim().toLowerCase())) continue;
+    const amount = Math.abs(Number(row?.[cfg.fieldMap.amount]));
+    if (!Number.isFinite(amount) || amount <= 0) continue;
+    total += amount;
+    count += 1;
+  }
+
+  return { total: roundMoney(total), count, truncated };
+}
+
 /**
  * Reverse a verified PayPal refund, reversal or dispute in the Base44 ledger.
  *
@@ -690,6 +729,41 @@ async function decideRevenueSettlement(base44, cfg, { revenueEventId } = {}) {
     };
   }
 
+  // A capture refunded or reversed before settlement is no longer money the
+  // owner holds: the buyer has it back, while the gross capture row still reads
+  // VERIFIED because the reversal is a separate negative row. Paying that row
+  // paid money nobody received, so what came back is subtracted before any
+  // payout is authorised. A ledger too large to prove which rows name this
+  // capture is refused rather than assumed to have no reversals.
+  let reversals;
+  try {
+    reversals = await readCaptureReversals(base44, cfg, verification.psp_id);
+  } catch (err) {
+    return {
+      ok: false,
+      reason: "reversals_unreadable",
+      psp_id: verification.psp_id,
+      error: String(err?.message ?? err)
+    };
+  }
+  if (reversals.truncated) {
+    return {
+      ok: false,
+      reason: "reversals_unreadable",
+      psp_id: verification.psp_id,
+      detail: "the revenue ledger is too large to prove which reversal rows name this capture"
+    };
+  }
+  const netAmount = roundMoney(proof.amount - reversals.total);
+  if (reversals.count > 0 && netAmount <= 0) {
+    return {
+      ok: false,
+      reason: "refunded_before_settlement",
+      psp_id: verification.psp_id,
+      detail: `${reversals.count} reversal row(s) already returned ${reversals.total} ${proof.currency} of the ${proof.amount} ${proof.currency} capture, leaving nothing to pay`
+    };
+  }
+
   const gateEvent = {
     id,
     amount: proof.amount,
@@ -747,7 +821,11 @@ async function decideRevenueSettlement(base44, cfg, { revenueEventId } = {}) {
     evidence: verification.source,
     // What this approval covers. The row can change between the caller's read
     // and this gate's, so the caller must pay these numbers, not its snapshot's.
-    amount: proof.amount,
+    // `amount` is net of anything already returned; `gross_amount` is the
+    // capture the evidence proves, which is what the caller's row must match.
+    amount: netAmount,
+    gross_amount: proof.amount,
+    reversed_amount: reversals.total,
     currency: normalizeCurrency(proof.currency)
   };
 }

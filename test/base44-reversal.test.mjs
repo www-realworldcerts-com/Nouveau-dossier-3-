@@ -133,6 +133,45 @@ test('a reversal whose capture row is missing from Base44 is a critical finding,
     assert.equal(created.length, 0);
 });
 
+function fillerRows(count) {
+    return Array.from({ length: count }, (_, i) => ({
+        id: `row_filler_${i}`,
+        event_id: `WH-FILLER-${i}`,
+        amount: 5,
+        currency: 'USD',
+        metadata: { kind: 'client_to_owner', paypal_capture_id: `FILLER${i}` }
+    }));
+}
+
+test('a capture past the old 5,000-row cap is found and its reversal written', async () => {
+    const { base44, created } = stubBase44({
+        rows: [...fillerRows(5200), captureRow({ id: 'row_beyond_cap' })]
+    });
+
+    const report = await createBase44RevenueReversal(base44, cfg, reversal());
+
+    assert.equal(report.applied, true);
+    assert.equal(report.reason, 'reversed');
+    assert.equal(report.capture_event_id, 'WH-CAPTURE-1');
+    assert.equal(created.length, 1);
+    assert.equal(created[0].amount, -30);
+    assert.equal(created[0].metadata.reversal_of, CAPTURE_ID);
+});
+
+test('a capture absent from a ledger past 5,000 rows is not found, never reported truncated', async () => {
+    const { base44, created } = stubBase44({
+        rows: [...fillerRows(5200), captureRow({ id: 'row_beyond_cap' })]
+    });
+
+    const report = await createBase44RevenueReversal(base44, cfg, reversal({ captureId: MISSING_CAPTURE_ID }));
+
+    assert.equal(report.applied, false);
+    assert.equal(report.reason, 'capture_not_found');
+    assert.equal(report.finding.code, REVENUE_REVERSAL_WITHOUT_CAPTURE);
+    assert.equal(report.finding.evidence.capture_id, MISSING_CAPTURE_ID);
+    assert.equal(created.length, 0);
+});
+
 test('an already-written reversal row is never mistaken for the capture it reverses', async () => {
     const { base44, created } = stubBase44({
         rows: [

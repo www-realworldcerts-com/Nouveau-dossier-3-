@@ -389,8 +389,12 @@ function roundMoney(value) {
  * payouts would stop altogether. Only a read that actually fails is unprovable.
  * Rows are de-duplicated by id because new rows arriving during the scan shift
  * later pages down.
+ *
+ * `onRow` may return `false` to stop the scan early — a lookup that has found
+ * the row it wanted has no reason to read on — and `extraFields` adds ledger
+ * columns to the projection when the caller needs more than the scan reads.
  */
-async function scanRevenueLedger(base44, cfg, { pageSize = 500, onRow } = {}) {
+async function scanRevenueLedger(base44, cfg, { pageSize = 500, extraFields = [], onRow } = {}) {
   if (!base44) throw new Error("Base44 client not configured (missing BASE44_APP_ID / BASE44_SERVICE_TOKEN)");
 
   const entity = base44.asServiceRole.entities[cfg.entityName];
@@ -399,7 +403,8 @@ async function scanRevenueLedger(base44, cfg, { pageSize = 500, onRow } = {}) {
     cfg.fieldMap.amount,
     cfg.fieldMap.currency,
     cfg.fieldMap.status,
-    cfg.fieldMap.metadata
+    cfg.fieldMap.metadata,
+    ...extraFields
   ].filter(Boolean);
 
   let scanned = 0;
@@ -411,6 +416,7 @@ async function scanRevenueLedger(base44, cfg, { pageSize = 500, onRow } = {}) {
     if (!Array.isArray(page) || page.length === 0) break;
 
     let fresh = 0;
+    let stopped = false;
     for (const row of page) {
       if (row?.id != null) {
         const key = String(row.id);
@@ -421,8 +427,12 @@ async function scanRevenueLedger(base44, cfg, { pageSize = 500, onRow } = {}) {
         fresh += 1;
       }
       scanned += 1;
-      onRow?.(row);
+      if (onRow?.(row) === false) {
+        stopped = true;
+        break;
+      }
     }
+    if (stopped) break;
 
     offset += page.length;
     if (page.length < pageSize) break;
@@ -432,6 +442,35 @@ async function scanRevenueLedger(base44, cfg, { pageSize = 500, onRow } = {}) {
   }
 
   return { scanned };
+}
+
+/**
+ * The ledger row for one capture: the first row that names the capture and is
+ * not itself a reversal.
+ *
+ * The capture id lives in `metadata`, which the entity cannot filter on, so the
+ * whole ledger is paged, exactly like the settlement scan — and for the same
+ * reason. A fixed row cap here did not merely slow the lookup down: once the
+ * ledger outgrew it, a real refund named a capture nobody could find and was
+ * reported `capture_search_truncated` instead of being recorded, leaving the
+ * capture it should reduce still payable.
+ */
+async function findCaptureRow(base44, cfg, captureId, { pageSize } = {}) {
+  const metadataField = cfg.fieldMap.metadata;
+  let capture = null;
+
+  await scanRevenueLedger(base44, cfg, {
+    pageSize,
+    extraFields: [cfg.fieldMap.externalId],
+    onRow(row) {
+      if (row?.[metadataField]?.reversal_of) return;
+      if (!captureIds(row, metadataField).includes(captureId)) return;
+      capture = row;
+      return false;
+    }
+  });
+
+  return capture;
 }
 
 /** The money one ledger row already returned from a capture, or null. */
@@ -513,14 +552,13 @@ export async function readReversalTotals(base44, cfg, { pageSize = 500 } = {}) {
  * reversal whose capture row cannot be found there is returned as a critical
  * finding instead of being written against nothing.
  */
-export async function createBase44RevenueReversal(base44, cfg, reversal, { pageSize, maxRows } = {}) {
+export async function createBase44RevenueReversal(base44, cfg, reversal, { pageSize } = {}) {
   const type = String(reversal?.type ?? "").trim().toLowerCase();
   if (!BASE44_REVERSAL_TYPES.has(type)) {
     throw new Error(`Not a refund, reversal or dispute: ${reversal?.type ?? "(none)"}`);
   }
   const captureId = String(reversal?.original_capture_id ?? "").trim();
   const now = new Date().toISOString();
-  const metadataField = cfg.fieldMap.metadata;
   const ledger = `the Base44 ${cfg.entityName} ledger`;
 
   const unmatched = (reason) => ({
@@ -537,13 +575,8 @@ export async function createBase44RevenueReversal(base44, cfg, reversal, { pageS
   if (!captureId) return unmatched("capture_id_missing");
   if (!base44) throw new Error("Base44 client not configured (missing BASE44_APP_ID / BASE44_SERVICE_TOKEN)");
 
-  const entity = base44.asServiceRole.entities[cfg.entityName];
-  const { rows, truncated } = await listRevenueRows(entity, cfg, { pageSize, maxRows });
-  const capture = rows.find((row) =>
-    !row?.[metadataField]?.reversal_of &&
-    captureIds(row, metadataField).includes(captureId)
-  );
-  if (!capture) return unmatched(truncated ? "capture_search_truncated" : "capture_not_found");
+  const capture = await findCaptureRow(base44, cfg, captureId, { pageSize });
+  if (!capture) return unmatched("capture_not_found");
 
   const declared = Number(reversal?.amount);
   const captured = Math.abs(Number(capture?.[cfg.fieldMap.amount]));

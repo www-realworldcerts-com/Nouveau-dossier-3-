@@ -1,6 +1,17 @@
 # Changelog
 
 ## 2026-11-25
+- Recording a refund no longer gives up on a ledger past 5,000 rows. The
+  reversal creator looked for the capture it reverses through a capped
+  `listRevenueRows` read, so on a larger ledger a real refund found nothing and
+  came back `capture_search_truncated`: the reversal was never written and the
+  capture it should have reduced stayed payable in full. The lookup now pages
+  the ledger to its end like the settlement scan, de-duplicating by id so rows
+  arriving mid-scan cannot make it skip one, and stops as soon as it has the
+  capture. `capture_search_truncated` is gone; a capture that really is absent
+  is `capture_not_found`. A test puts the capture at row 5,201 and asserts the
+  reversal is written, and a missing capture on a ledger that large is still
+  reported as not found rather than truncated.
 - A settlement cycle now reads the ledger's reversal totals once
   (`readReversalTotals`) and passes the map to the gate for each row, instead of
   the gate scanning the whole ledger once per approved claim — a hundred-row

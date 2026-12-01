@@ -474,6 +474,10 @@ export function planStatementImport(ledger, transactions, {
         report.applied.push({
             line: tx.line,
             payout: item.payout_key,
+            // The reference the statement carried, so a returned transfer can
+            // be matched to the settlement row it came back from.
+            reference: tx.reference ?? null,
+            description: tx.description ?? null,
             status: targetStatus,
             amount: tx.amount,
             currency: tx.currency,

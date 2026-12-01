@@ -1,6 +1,23 @@
 # Changelog
 
 ## 2026-11-25
+- A BANK_WIRE or PAYONEER export that bounces after it was confirmed now has a
+  return path. Those rails end at a CSV a human uploads, and once
+  `--confirm-payout` marked the rows `paid_out` nothing looked at them again: a
+  returned wire left the revenue counted as received while the money was back
+  with the owner, the manual-rail counterpart of the provider return gap. The
+  bounce can now be recorded from either place that can know it. A statement
+  import whose returned line names a confirmed export's revenue id or batch id
+  holds those rows at `payout_returned` (a returned credit is evidence the
+  transfer came back, not that a second one will land), and an operator can run
+  `--return-payout <batch_id>` to record it and put the rows back at `VERIFIED`
+  for a new attempt. Either way the return is stamped on the row and the claim,
+  the batch stops counting as a paid export and the next attempt gets a new
+  batch id, while a batch that keeps bouncing is held rather than retried in a
+  loop. Tests cover an operator return reopening a confirmed export, a statement
+  return holding its rows, refusals for an unconfirmed, provider-paid or unknown
+  batch, an all-or-nothing refusal when a row belongs to another batch, and a
+  dry run changing nothing.
 - Return reconciliation no longer reads every closed payout batch on every
   cycle, and a batch whose provider state cannot be read no longer keeps the
   settlement cycle red. The previous pass asked the provider about every closed,

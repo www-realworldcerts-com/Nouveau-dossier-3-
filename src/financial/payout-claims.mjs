@@ -412,7 +412,8 @@ export function recordPayoutReturn(root = process.cwd(), batchId = '', {
     statuses = [],
     reopenedRows = [],
     heldRows = [],
-    note = null
+    note = null,
+    source = null
 } = {}, { env = process.env } = {}) {
     const lock = acquirePayoutClaimLock(payoutClaimStorePath(root, env), { env });
     if (!lock) return { recorded: false, reason: 'claim_store_locked' };
@@ -442,6 +443,7 @@ export function recordPayoutReturn(root = process.cwd(), batchId = '', {
                 statuses,
                 reopened_rows: [...reopenedRows],
                 held_rows: [...heldRows],
+                source,
                 note,
                 at
             },

@@ -12,6 +12,7 @@ import {
     parseCsv,
     planStatementImport
 } from '../src/financial/payout-statements.mjs';
+import { applyStatementReturns } from '../src/financial/export-returns.mjs';
 
 /**
  * Import an Attijari or Payoneer statement and settle submitted payouts.
@@ -122,10 +123,37 @@ export function run(argv = process.argv.slice(2), { stdout = console.log } = {})
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
-    try {
-        run();
-    } catch (error) {
-        console.error(`statement-import: ${error.message}`);
-        process.exitCode = 1;
-    }
+    // Importing the file is the pure planning step; applying a return to the
+    // settlement ledger is what a real (non-dry) run adds afterwards.
+    (async () => {
+        try {
+            const report = run();
+            if (!report) return;
+            const returned = await applyStatementReturns({
+                report,
+                source: report.source,
+                dryRun: process.argv.includes('--dry-run')
+            });
+            for (const entry of returned.applied) {
+                console.log(
+                    `  RETURN HELD ${entry.batch_id} — ${entry.held.length} row(s) at payout_returned`
+                );
+            }
+            for (const issue of returned.issues) {
+                console.log(
+                    `  RETURN NOT APPLIED ${issue.reference ?? '(no reference)'} — ${issue.reason}` +
+                    `${issue.error ? ` (${issue.error})` : ''}`
+                );
+            }
+            if (returned.applied.length || returned.issues.length) {
+                console.log(
+                    `Settlement returns: ${returned.applied.length} batch(es) held, ` +
+                    `${returned.issues.length} issue(s)`
+                );
+            }
+        } catch (error) {
+            console.error(`statement-import: ${error.message}`);
+            process.exitCode = 1;
+        }
+    })();
 }

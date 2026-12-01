@@ -26,6 +26,7 @@ import {
   PAYOUT_RETURNED,
   assessReturnedPayout
 } from './src/financial/payout-returns.mjs';
+import { applyManualExportReturn } from './src/financial/export-returns.mjs';
 import {
   PAYOUT_EVIDENCE_FAILED,
   PAYOUT_EVIDENCE_SETTLED,
@@ -1850,6 +1851,38 @@ if (import.meta.url === pathToFileURL(process.argv[1]).href) {
         `✅ Batch ${result.batch_id}: ${result.confirmed.length} row(s) marked paid_out` +
         `${result.already_paid.length ? `, ${result.already_paid.length} already paid` : ''}.`
       );
+      process.exit(0);
+    }).catch(error => {
+      console.error(`❌ ${error?.message ?? error}`);
+      process.exit(1);
+    });
+  } else if (process.argv.includes('--return-payout')) {
+    const index = process.argv.indexOf('--return-payout');
+    const batchId = process.argv[index + 1] ?? '';
+    const noteIndex = process.argv.indexOf('--note');
+    applyManualExportReturn({
+      batchId,
+      by: 'operator',
+      note: noteIndex >= 0
+        ? process.argv[noteIndex + 1] ?? null
+        : 'operator confirmed the manual transfer bounced'
+    }).then(result => {
+      if (!result.applied) {
+        const detail = result.detail ? ` (${result.detail})` : '';
+        const message = `Batch ${result.batch_id ?? (batchId || '(none given)')}: ${result.reason}${detail}`;
+        // A second run of the same confirmation has nothing left to do.
+        if (result.reason === 'already_returned') {
+          console.log(`✅ ${message}; its rows were already returned.`);
+          process.exit(0);
+        }
+        console.error(`❌ ${message}`);
+        process.exit(1);
+      }
+      const rows = result.reopened.length
+        ? `${result.reopened.length} row(s) back in the settlement queue as VERIFIED`
+        : 'no row required reopening';
+      const held = result.held.length ? `, ${result.held.length} held at payout_returned` : '';
+      console.log(`↩️ Payout batch ${result.batch_id} return recorded; ${rows}${held}.`);
       process.exit(0);
     }).catch(error => {
       console.error(`❌ ${error?.message ?? error}`);

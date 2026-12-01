@@ -46,6 +46,7 @@ import {
   readPayoutClaims,
   recordPayoutOutcome,
   recordPayoutReturn,
+  recordPayoutReturnCheck,
   releasedPayoutAttempts,
   resolvePayoutClaim,
   PAYOUT_CLAIM_CLOSED,
@@ -401,6 +402,16 @@ export async function performSettlementCycle({ revenueEntity = null } = {}) {
     // from the provider on the next one. A provider read that fails changes no
     // row and is reported; it must not stop the batches it says nothing about.
     const returns = await reconcileReturnedPayouts();
+    // A provider that cannot answer for an old batch is not a settlement
+    // failure: the batch's rows are already where they were recorded, nothing is
+    // withheld, and an id the provider will never know would otherwise keep the
+    // whole cycle red forever. It is reported and spaced out by the claim's
+    // check interval; only a batch that really came back, or a return that could
+    // not be applied to the ledger, is a failure.
+    for (const message of returns.unreadable) {
+      console.error(`⚠️ ${message}`);
+      state.addError(new Error(message));
+    }
     for (const message of returns.errors) {
       failed = true;
       reportSettlementFailure(new Error(message), { phase: 'returns' });
@@ -601,6 +612,23 @@ async function reconcilePayoutClaims() {
 const PAYOUT_RETURN_REOPEN_LIMIT = Number(process.env.PAYOUT_RETURN_REOPEN_LIMIT ?? 1);
 
 /**
+ * How long a provider answer about a closed payout is trusted before the batch
+ * is read again.
+ *
+ * A return can surface days after the money moved, so a claim is never checked
+ * once and forgotten — but re-reading every closed batch on every cycle is one
+ * provider request per settled batch every few minutes, and a batch the
+ * provider can never answer for would be asked about forever. The claim's own
+ * `return_checked_at` spaces the checks out: each batch is read at most once per
+ * interval, and an unanswerable one costs one request per interval rather than
+ * one per cycle. `PAYOUT_RETURN_RECHECK_HOURS=0` checks every cycle again.
+ */
+const PAYOUT_RETURN_RECHECK_MS = (() => {
+  const hours = Number(process.env.PAYOUT_RETURN_RECHECK_HOURS ?? 24);
+  return (Number.isFinite(hours) && hours >= 0 ? hours : 24) * 60 * 60 * 1000;
+})();
+
+/**
  * Reopens the revenue rows of payouts the provider returned after the daemon
  * had recorded them as paid.
  *
@@ -622,25 +650,37 @@ const PAYOUT_RETURN_REOPEN_LIMIT = Number(process.env.PAYOUT_RETURN_REOPEN_LIMIT
  * already reopened by this batch is recognised on a retry, so a crash in the
  * middle finishes instead of reopening twice. One row that cannot be read or
  * written leaves the whole batch untouched, as the other payout paths do.
+ *
+ * Each check is stamped on the claim (`return_checked_at` and the outcome), and
+ * a batch checked within `PAYOUT_RETURN_RECHECK_MS` is skipped: the check runs
+ * once per interval, not once per cycle. A provider read that fails is returned
+ * in `unreadable`, not in `errors`, so an old batch nobody can verify is
+ * reported without failing the settlement cycle it says nothing about.
  */
 export async function reconcileReturnedPayouts({ fetchDetails = getPayoutBatchDetails } = {}) {
   const store = readPayoutClaims(process.cwd());
   // An unreadable store is already fatal in reconcilePayoutClaims, which runs
   // before this; there is nothing to check and nothing may be paid from it.
-  if (store.error) return { reopened: [], errors: [] };
+  if (store.error) return { reopened: [], errors: [], unreadable: [] };
 
+  const now = Date.now();
   const candidates = store.claims.filter(claim => {
     if (claim?.status !== PAYOUT_CLAIM_CLOSED) return false;
     if (!claim?.execution || claim.execution.method === 'manual_csv') return false;
     if (!String(claim.execution.provider_batch_id ?? '').trim()) return false;
-    return !['returned', 'not_sent'].includes(claim?.resolution?.outcome);
+    if (['returned', 'not_sent'].includes(claim?.resolution?.outcome)) return false;
+    // Checked recently enough: the same answer would only cost a request.
+    const checkedAt = Date.parse(claim.return_checked_at ?? '');
+    if (Number.isFinite(checkedAt) && now - checkedAt < PAYOUT_RETURN_RECHECK_MS) return false;
+    return true;
   });
-  if (candidates.length === 0) return { reopened: [], errors: [] };
+  if (candidates.length === 0) return { reopened: [], errors: [], unreadable: [] };
 
   const base44 = await buildBase44Client();
   const revenueEntity = base44.asServiceRole.entities[getRevenueConfigFromEnv().entityName];
   const reopened = [];
   const errors = [];
+  const unreadable = [];
 
   for (const claim of candidates) {
     const batchId = String(claim.batch_id);
@@ -650,15 +690,30 @@ export async function reconcileReturnedPayouts({ fetchDetails = getPayoutBatchDe
     try {
       details = await fetchDetails(providerBatchId);
     } catch (error) {
-      errors.push(
+      const message =
         `PAYOUT_RETURN_UNVERIFIED: the provider state of batch ${batchId} (${providerBatchId}) ` +
-        `could not be read (${error?.message ?? error}); its rows are left as recorded`
-      );
+        `could not be read (${error?.message ?? error}); its rows are left as recorded`;
+      // Stamped like any other check, so an id the provider will never answer
+      // for is asked about once per interval instead of on every cycle.
+      recordPayoutReturnCheck(process.cwd(), batchId, {
+        outcome: 'unreadable',
+        reason: String(error?.message ?? error)
+      });
+      unreadable.push(message);
       continue;
     }
 
     const assessment = assessReturnedPayout(details);
-    if (assessment.outcome !== PAYOUT_RETURNED) continue;
+    if (assessment.outcome !== PAYOUT_RETURNED) {
+      // The provider said it is still paid, pending or partly returned. That
+      // answer is recorded so it is not asked for again this interval; a late
+      // return is still picked up when the interval expires.
+      recordPayoutReturnCheck(process.cwd(), batchId, {
+        outcome: assessment.outcome,
+        reason: assessment.reason
+      });
+      continue;
+    }
 
     const rows = [];
     const refused = [];
@@ -774,7 +829,7 @@ export async function reconcileReturnedPayouts({ fetchDetails = getPayoutBatchDe
     }
   }
 
-  return { reopened, errors };
+  return { reopened, errors, unreadable };
 }
 
 // ============================================================================

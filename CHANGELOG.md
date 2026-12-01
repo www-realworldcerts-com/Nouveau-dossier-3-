@@ -1,6 +1,23 @@
 # Changelog
 
 ## 2026-11-25
+- Return reconciliation no longer reads every closed payout batch on every
+  cycle, and a batch whose provider state cannot be read no longer keeps the
+  settlement cycle red. The previous pass asked the provider about every closed,
+  provider-paid claim every five minutes — one request per settled batch per
+  cycle — and a batch the provider can never answer for (a deleted or foreign
+  payout id) reported a failure every time, so the daemon's health log stayed
+  open forever while nothing was wrong with the money it was holding. Each check
+  is now stamped on the claim (`return_checked_at`, `return_check_outcome`,
+  `return_check_count`), and a batch checked within the new
+  `PAYOUT_RETURN_RECHECK_HOURS` interval (default 24) is skipped, so a late
+  return is still found when the interval expires. A provider read that fails is
+  reported separately as `unreadable` and is logged without failing the cycle;
+  only a batch that really came back, or a return that could not be written to
+  the ledger, is a settlement failure. Tests cover an unreadable provider state
+  leaving the row and claim untouched, being stamped, and not being re-read in
+  the same interval, plus a claim re-read once its check is older than the
+  interval and reopening its row.
 - A payout the provider returns after it was recorded as paid now reopens the
   revenue it settled instead of staying `paid_out` forever. The daemon marked a
   row paid as soon as the rail accepted the batch and never read the payout

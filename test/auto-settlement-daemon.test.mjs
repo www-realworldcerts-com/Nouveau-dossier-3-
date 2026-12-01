@@ -1439,7 +1439,17 @@ test('a payout that only partly came back is left paid', async () => {
     const [record] = readEvents();
     assert.equal(record.status, 'paid_out');
     assert.equal(record.settled, true);
-    assert.equal(claims()[0].resolution, undefined, 'a partly paid batch is not recorded as returned');
+    const [claim] = claims();
+    assert.equal(claim.resolution, undefined, 'a partly paid batch is not recorded as returned');
+    assert.equal(claim.return_check_outcome, 'not_returned', 'the provider answer is recorded');
+    assert.equal(typeof claim.return_checked_at, 'string');
+
+    // The same answer is not asked for again until the check interval passes.
+    let calls = 0;
+    await daemon.reconcileReturnedPayouts({
+        fetchDetails: async () => { calls += 1; return returnedPayout(); }
+    });
+    assert.equal(calls, 0, 'a batch checked this interval is not read again');
 });
 
 test('a row whose payout returns twice is held for a human instead of paid again', async () => {
@@ -1494,10 +1504,59 @@ test('a provider state that cannot be read leaves every row as recorded', async 
     });
 
     assert.deepEqual(result.reopened, []);
-    assert.match(result.errors[0], /PAYOUT_RETURN_UNVERIFIED/);
+    assert.match(result.unreadable[0], /PAYOUT_RETURN_UNVERIFIED/);
+    assert.deepEqual(result.errors, [], 'an unreadable provider state does not fail the settlement cycle');
     const [record] = readEvents();
     assert.equal(record.status, 'paid_out', 'an unknown provider state never un-pays a row');
-    assert.equal(claims()[0].resolution, undefined);
+
+    const [claim] = claims();
+    assert.equal(claim.resolution, undefined);
+    assert.equal(claim.return_check_outcome, 'unreadable');
+    assert.equal(typeof claim.return_checked_at, 'string', 'the check is stamped on the claim');
+
+    // A batch the provider cannot answer for is not asked about again this
+    // interval: a permanently unknown old batch costs one request, not one a cycle.
+    let calls = 0;
+    await daemon.reconcileReturnedPayouts({
+        fetchDetails: async () => { calls += 1; throw new Error('PayPal 503'); }
+    });
+    assert.equal(calls, 0);
+});
+
+test('a closed batch is read again once its check interval has passed', async () => {
+    resetClaims();
+    const batchId = 'BATCH_PAYPAL_eeeeeeeeeeeeeeeeeeeeeeee';
+    writeStore({
+        revenueEvents: [revenueEvent('evt-recheck-1', 19, {
+            status: 'paid_out',
+            settled: true,
+            paid_out: true,
+            payout_batch_id: batchId
+        })]
+    });
+    writeClaims([paidOutClaim(batchId, ['evt-recheck-1'], {
+        return_checked_at: hoursAgo(1),
+        return_check_outcome: 'not_returned'
+    })]);
+
+    let calls = 0;
+    const recent = await daemon.reconcileReturnedPayouts({
+        fetchDetails: async () => { calls += 1; return returnedPayout(); }
+    });
+    assert.equal(calls, 0, 'a batch checked an hour ago is not read again');
+    assert.deepEqual(recent.reopened, []);
+
+    // Past the interval the same batch is read again, so a late return is not lost.
+    writeClaims([paidOutClaim(batchId, ['evt-recheck-1'], {
+        return_checked_at: hoursAgo(25),
+        return_check_outcome: 'unreadable'
+    })]);
+    const stale = await daemon.reconcileReturnedPayouts({
+        fetchDetails: async () => { calls += 1; return returnedPayout(); }
+    });
+    assert.equal(calls, 1);
+    assert.equal(stale.reopened.length, 1);
+    assert.equal(readEvents()[0].status, 'VERIFIED');
 });
 
 test('the emergency stop latches and refuses every later payout', async () => {

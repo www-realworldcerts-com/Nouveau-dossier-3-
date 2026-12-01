@@ -363,6 +363,50 @@ export function confirmPayoutBatch(root = process.cwd(), batchId = '', { by = nu
  * reconciliation may close it. A claim already resolved as never sent has no
  * payout to return.
  */
+/**
+ * Record that a closed claim's provider state was checked.
+ *
+ * A returned payout can surface days after it was paid, so the return check must
+ * keep running — but reading every closed batch on every daemon cycle is one
+ * provider request per settled batch every five minutes, and a batch the
+ * provider can never answer for (a deleted or foreign payout id) is re-read
+ * forever. The timestamp lets the caller space its checks out: the claim is read
+ * once per interval instead of once per cycle, and the outcome of the last check
+ * is kept beside it so an operator can see what the provider last said.
+ *
+ * This never changes a claim's status or resolution; only a real return does.
+ */
+export function recordPayoutReturnCheck(root = process.cwd(), batchId = '', {
+    outcome = null,
+    reason = null,
+    checkedAt = null
+} = {}, { env = process.env } = {}) {
+    const lock = acquirePayoutClaimLock(payoutClaimStorePath(root, env), { env });
+    if (!lock) return { recorded: false, reason: 'claim_store_locked' };
+    try {
+        const store = readPayoutClaims(root, { env });
+        if (store.error) return { recorded: false, reason: 'claim_store_unreadable', error: store.error };
+
+        const id = String(batchId ?? '').trim();
+        const existing = store.claims.find(claim => String(claim?.batch_id ?? '') === id);
+        if (!existing) return { recorded: false, reason: 'claim_missing' };
+
+        const at = checkedAt ?? new Date().toISOString();
+        const next = {
+            ...existing,
+            return_checked_at: at,
+            return_check_outcome: outcome ?? null,
+            return_check_reason: reason ?? null,
+            return_check_count: Number(existing.return_check_count ?? 0) + 1
+        };
+        const claims = store.claims.map(claim => (claim === existing ? next : claim));
+        savePayoutClaims(store.path, claims);
+        return { recorded: true, claim: next };
+    } finally {
+        lock.release();
+    }
+}
+
 export function recordPayoutReturn(root = process.cwd(), batchId = '', {
     providerBatchId = null,
     statuses = [],
@@ -400,7 +444,13 @@ export function recordPayoutReturn(root = process.cwd(), batchId = '', {
                 held_rows: [...heldRows],
                 note,
                 at
-            }
+            },
+            // The return was just read from the provider, so it counts as the
+            // claim's latest check.
+            return_checked_at: at,
+            return_check_outcome: 'returned',
+            return_check_reason: note ?? null,
+            return_check_count: Number(existing.return_check_count ?? 0) + 1
         };
         const claims = store.claims.map(claim => (claim === existing ? next : claim));
         savePayoutClaims(store.path, claims);

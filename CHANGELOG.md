@@ -1,6 +1,13 @@
 # Changelog
 
 ## 2026-11-25
+- The reversal scan behind net settlement now pages the ledger to its end
+  instead of stopping at 5,000 rows. The old cap only counted as “unprovable”
+  above its limit, which would have refused every settlement — freezing payouts
+  entirely — as soon as the ledger outgrew it. Rows are de-duplicated by id
+  because rows arriving mid-scan shift later pages; only a failed read now
+  refuses with `reversals_unreadable`. The gate test covers a 5,200-row ledger
+  whose capture reversal sits past the old cap.
 - Settlement now pays net of reversals. A refund, reversal or dispute is a
   separate negative revenue row naming the capture, so the capture itself stays
   `VERIFIED` and was paid in full — the buyer had the money back and the owner

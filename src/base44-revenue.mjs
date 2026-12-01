@@ -388,29 +388,67 @@ function roundMoney(value) {
  * in full after the buyer had already been refunded. Only rows that name this
  * capture and are one of the reversal kinds count; anything else in the ledger
  * is not money that came back from this sale.
+ *
+ * `metadata.reversal_of` is not a column the entity can filter on, so the whole
+ * ledger is paged to its end. Stopping at a fixed row cap would be worse than
+ * slow: once the ledger outgrew it, every settlement would look unprovable and
+ * payouts would stop altogether. Only a read that actually fails is unprovable.
+ * Rows are de-duplicated by id because new rows arriving during the scan shift
+ * later pages down.
  */
-export async function readCaptureReversals(base44, cfg, captureId) {
+export async function readCaptureReversals(base44, cfg, captureId, { pageSize = 500 } = {}) {
   const id = String(captureId ?? "").trim();
-  if (!id) return { total: 0, count: 0, truncated: false };
+  if (!id) return { total: 0, count: 0, scanned: 0 };
   if (!base44) throw new Error("Base44 client not configured (missing BASE44_APP_ID / BASE44_SERVICE_TOKEN)");
 
   const entity = base44.asServiceRole.entities[cfg.entityName];
-  const { rows, truncated } = await listRevenueRows(entity, cfg, { pageSize: 250, maxRows: 5000 });
   const metadataField = cfg.fieldMap.metadata;
+  const fields = [
+    "id",
+    cfg.fieldMap.amount,
+    cfg.fieldMap.currency,
+    cfg.fieldMap.status,
+    cfg.fieldMap.metadata
+  ].filter(Boolean);
 
   let total = 0;
   let count = 0;
-  for (const row of rows) {
-    const meta = (metadataField ? row?.[metadataField] : null) ?? {};
-    if (String(meta?.reversal_of ?? "").trim() !== id) continue;
-    if (!BASE44_REVERSAL_TYPES.has(String(meta?.reversal_type ?? "").trim().toLowerCase())) continue;
-    const amount = Math.abs(Number(row?.[cfg.fieldMap.amount]));
-    if (!Number.isFinite(amount) || amount <= 0) continue;
-    total += amount;
-    count += 1;
+  let scanned = 0;
+  let offset = 0;
+  const seen = new Set();
+
+  while (true) {
+    const page = await entity.list("-created_date", pageSize, offset, fields);
+    if (!Array.isArray(page) || page.length === 0) break;
+
+    let fresh = 0;
+    for (const row of page) {
+      if (row?.id != null) {
+        const key = String(row.id);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        fresh += 1;
+      } else {
+        fresh += 1;
+      }
+      scanned += 1;
+      const meta = (metadataField ? row?.[metadataField] : null) ?? {};
+      if (String(meta?.reversal_of ?? "").trim() !== id) continue;
+      if (!BASE44_REVERSAL_TYPES.has(String(meta?.reversal_type ?? "").trim().toLowerCase())) continue;
+      const amount = Math.abs(Number(row?.[cfg.fieldMap.amount]));
+      if (!Number.isFinite(amount) || amount <= 0) continue;
+      total += amount;
+      count += 1;
+    }
+
+    offset += page.length;
+    if (page.length < pageSize) break;
+    // A full page of rows already read means the entity is replaying from the
+    // start instead of advancing, so reading on would never end.
+    if (fresh === 0) break;
   }
 
-  return { total: roundMoney(total), count, truncated };
+  return { total: roundMoney(total), count, scanned };
 }
 
 /**
@@ -733,8 +771,8 @@ async function decideRevenueSettlement(base44, cfg, { revenueEventId } = {}) {
   // owner holds: the buyer has it back, while the gross capture row still reads
   // VERIFIED because the reversal is a separate negative row. Paying that row
   // paid money nobody received, so what came back is subtracted before any
-  // payout is authorised. A ledger too large to prove which rows name this
-  // capture is refused rather than assumed to have no reversals.
+  // payout is authorised. The scan pages the whole ledger; only a read that
+  // fails outright is treated as unprovable, never the ledger's size.
   let reversals;
   try {
     reversals = await readCaptureReversals(base44, cfg, verification.psp_id);
@@ -744,14 +782,6 @@ async function decideRevenueSettlement(base44, cfg, { revenueEventId } = {}) {
       reason: "reversals_unreadable",
       psp_id: verification.psp_id,
       error: String(err?.message ?? err)
-    };
-  }
-  if (reversals.truncated) {
-    return {
-      ok: false,
-      reason: "reversals_unreadable",
-      psp_id: verification.psp_id,
-      detail: "the revenue ledger is too large to prove which reversal rows name this capture"
     };
   }
   const netAmount = roundMoney(proof.amount - reversals.total);

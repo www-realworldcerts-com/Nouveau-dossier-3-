@@ -212,6 +212,28 @@ test('a capture refunded before settlement is refused instead of paid gross', as
     assert.deepEqual(updates, [], 'nothing is written for money the buyer already has back');
 });
 
+test('a reversal past the old row cap is still found instead of freezing every payout', async t => {
+    stubChain(t, BOUND_EVIDENCE);
+    useRegistry(t, [CAPTURE]);
+    const filler = Array.from({ length: 5200 }, (_, i) => ({
+        id: `filled-${i}`,
+        amount: 5,
+        currency: 'USD',
+        status: 'VERIFIED',
+        metadata: {}
+    }));
+    const { base44 } = fakeBase44(
+        revenueRow({ metadata: { paypal_capture_id: CAPTURE } }),
+        { reversals: [...filler, reversalRow({ amount: 7 })] }
+    );
+
+    const result = await authorizeRevenueSettlement(base44, CFG, { revenueEventId: 'rev-1' });
+
+    assert.equal(result.ok, true, 'a long ledger is read to its end, not treated as unprovable');
+    assert.equal(result.amount, 12);
+    assert.equal(result.reversed_amount, 7);
+});
+
 test('a partly refunded capture is authorised only for the net remainder', async t => {
     stubChain(t, BOUND_EVIDENCE);
     useRegistry(t, [CAPTURE]);

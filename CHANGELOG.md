@@ -1,6 +1,25 @@
 # Changelog
 
 ## 2026-11-25
+- A payout the provider returns after it was recorded as paid now reopens the
+  revenue it settled instead of staying `paid_out` forever. The daemon marked a
+  row paid as soon as the rail accepted the batch and never read the payout
+  again, so a PayPal transfer that later came back as RETURNED (a closed
+  recipient account, a wrong address) left the revenue counted as received and
+  the owner unpaid, invisible to `fetchReadyForSettlement`. Every cycle now
+  reads each closed provider-paid batch back from the provider and, only when
+  every item came back, clears the marks the payout wrote, records the return on
+  the row and the claim, and puts the row back at `VERIFIED` so the same gate,
+  proof and currency checks authorise any second transfer. A batch with one
+  successful item is left paid (part of the money arrived), a pending item is
+  not a return, and a row that has already been returned once is held at
+  `payout_returned` and reported as `PAYOUT_RETURNED_UNRESOLVED` instead of
+  re-paying a destination that keeps bouncing. A returned claim also counts as
+  an attempt, so the retry travels under a new batch id rather than reusing the
+  `sender_batch_id` PayPal refuses. Tests cover a full return reopening its row
+  and stamping its claim, a partly returned batch staying paid, a second return
+  holding the row for a human, and an unreadable provider state leaving every
+  row untouched.
 - Offset paging in `fetchReadyForSettlement` no longer lets one revenue row
   enter a batch twice. The daemon pages the ledger 100 rows at a time, and a
   ledger that changes between page reads can shift the window so the last row

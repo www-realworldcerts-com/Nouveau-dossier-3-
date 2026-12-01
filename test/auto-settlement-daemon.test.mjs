@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { latchEmergencyStop } from '../src/financial/settlement-emergency-stop.mjs';
 
 import { startStub } from '../scripts/lib/http-stub.mjs';
-import { resolvePayoutClaim } from '../src/financial/payout-claims.mjs';
+import { releasedPayoutAttempts, resolvePayoutClaim } from '../src/financial/payout-claims.mjs';
 import { openSettlementBlocks, readSettlementBlocks } from '../src/resilience/settlement-blocks.mjs';
 import { FINDING_CATALOG } from '../src/resilience/silent-failure.mjs';
 import { OWNER_ACCOUNTS } from '../src/owner-directive.mjs';
@@ -1346,6 +1346,158 @@ test('a persisted stop refuses a manual trigger in a fresh process', async () =>
     assert.equal(readEvents()[0].status, 'VERIFIED');
     assert.deepEqual(exportFiles(), []);
     assert.equal(daemon.getDaemonHealth().emergencyStopped, true, 'the latch is now this process\'s state too');
+});
+
+/** A provider answer for a batch whose every item came back. */
+function returnedPayout(statuses = ['RETURNED'], batchStatus = 'SUCCESS') {
+    return {
+        batch_header: { batch_status: batchStatus },
+        items: statuses.map((status, index) => ({ payout_item_id: `pi-${index}`, transaction_status: status }))
+    };
+}
+
+/** A closed claim for a PayPal batch the daemon recorded as paid. */
+function paidOutClaim(batchId, rowIds, overrides = {}) {
+    return claimRecord({
+        batch_id: batchId,
+        batch_key: batchId,
+        rail: 'PAYPAL',
+        revenue_event_ids: rowIds,
+        status: 'closed',
+        closed_at: hoursAgo(2),
+        execution: { provider_batch_id: `PAYPAL-${batchId}` },
+        ...overrides
+    });
+}
+
+test('a payout the provider returned reopens its rows instead of staying paid', async () => {
+    resetStop();
+    resetClaims();
+    const batchId = 'BATCH_PAYPAL_0123456789abcdef01234567';
+    const paidAt = hoursAgo(2);
+    writeStore({
+        revenueEvents: [revenueEvent('evt-return-1', 19, {
+            status: 'paid_out',
+            settled: true,
+            paid_out: true,
+            payout_batch_id: batchId,
+            settled_at: paidAt
+        })]
+    });
+    writeClaims([paidOutClaim(batchId, ['evt-return-1'])]);
+
+    const result = await daemon.reconcileReturnedPayouts({
+        fetchDetails: async () => returnedPayout()
+    });
+
+    assert.deepEqual(result.errors, []);
+    assert.deepEqual(result.reopened.map(entry => entry.rows), [['evt-return-1']]);
+
+    const [record] = readEvents();
+    assert.equal(record.status, 'VERIFIED', 'returned money is owed again');
+    assert.equal(record.settled, false);
+    assert.equal(record.paid_out, false);
+    assert.equal(record.payout_batch_id, null, 'the returned transfer no longer owns the row');
+    assert.equal(record.payout_return_count, 1);
+    assert.equal(record.payout_return_batch_id, batchId);
+    assert.deepEqual(record.payout_return_statuses, ['returned']);
+
+    const [claim] = claims();
+    assert.equal(claim.resolution.outcome, 'returned');
+    assert.equal(claim.resolution.provider_batch_id, `PAYPAL-${batchId}`);
+    assert.deepEqual(claim.payout_return.reopened_rows, ['evt-return-1']);
+    assert.deepEqual(claim.payout_return.held_rows, []);
+
+    // The rows travel again, but the returned transfer's id is spent: a second
+    // attempt is numbered so PayPal (and the claim store) never see the old one.
+    assert.equal(releasedPayoutAttempts(tmp, batchId), 1);
+
+    // A later cycle sees the claim as returned and does not reopen it twice.
+    const again = await daemon.reconcileReturnedPayouts({ fetchDetails: async () => returnedPayout() });
+    assert.deepEqual(again.reopened, []);
+    assert.equal(readEvents()[0].payout_return_count, 1);
+});
+
+test('a payout that only partly came back is left paid', async () => {
+    resetClaims();
+    const batchId = 'BATCH_PAYPAL_bbbbbbbbbbbbbbbbbbbbbbbb';
+    writeStore({
+        revenueEvents: [revenueEvent('evt-partial-return-1', 19, {
+            status: 'paid_out',
+            settled: true,
+            paid_out: true,
+            payout_batch_id: batchId
+        })]
+    });
+    writeClaims([paidOutClaim(batchId, ['evt-partial-return-1'])]);
+
+    const result = await daemon.reconcileReturnedPayouts({
+        fetchDetails: async () => returnedPayout(['RETURNED', 'SUCCESS'])
+    });
+
+    assert.deepEqual(result.reopened, [], 'one paid item means part of the money arrived');
+    const [record] = readEvents();
+    assert.equal(record.status, 'paid_out');
+    assert.equal(record.settled, true);
+    assert.equal(claims()[0].resolution, undefined, 'a partly paid batch is not recorded as returned');
+});
+
+test('a row whose payout returns twice is held for a human instead of paid again', async () => {
+    resetClaims();
+    const batchId = 'BATCH_PAYPAL_cccccccccccccccccccccccc';
+    writeStore({
+        revenueEvents: [revenueEvent('evt-double-return-1', 19, {
+            status: 'paid_out',
+            settled: true,
+            paid_out: true,
+            payout_batch_id: batchId,
+            payout_return_count: 1,
+            payout_return_batch_id: 'BATCH_PAYPAL_000000000000000000000000'
+        })]
+    });
+    writeClaims([paidOutClaim(batchId, ['evt-double-return-1'])]);
+
+    const result = await daemon.reconcileReturnedPayouts({
+        fetchDetails: async () => returnedPayout()
+    });
+
+    assert.deepEqual(result.errors, []);
+    assert.deepEqual(result.reopened.map(entry => entry.held), [['evt-double-return-1']]);
+
+    const [record] = readEvents();
+    assert.equal(record.status, 'payout_returned', 'a bouncing destination is not paid automatically again');
+    assert.equal(record.settled, false);
+    assert.equal(record.paid_out, false);
+    assert.equal(record.payout_return_count, 2);
+
+    const [claim] = claims();
+    assert.equal(claim.resolution.outcome, 'returned');
+    assert.deepEqual(claim.payout_return.held_rows, ['evt-double-return-1']);
+    assert.deepEqual(claim.payout_return.reopened_rows, []);
+});
+
+test('a provider state that cannot be read leaves every row as recorded', async () => {
+    resetClaims();
+    const batchId = 'BATCH_PAYPAL_dddddddddddddddddddddddd';
+    writeStore({
+        revenueEvents: [revenueEvent('evt-return-unreadable-1', 19, {
+            status: 'paid_out',
+            settled: true,
+            paid_out: true,
+            payout_batch_id: batchId
+        })]
+    });
+    writeClaims([paidOutClaim(batchId, ['evt-return-unreadable-1'])]);
+
+    const result = await daemon.reconcileReturnedPayouts({
+        fetchDetails: async () => { throw new Error('PayPal 503'); }
+    });
+
+    assert.deepEqual(result.reopened, []);
+    assert.match(result.errors[0], /PAYOUT_RETURN_UNVERIFIED/);
+    const [record] = readEvents();
+    assert.equal(record.status, 'paid_out', 'an unknown provider state never un-pays a row');
+    assert.equal(claims()[0].resolution, undefined);
 });
 
 test('the emergency stop latches and refuses every later payout', async () => {

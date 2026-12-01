@@ -162,11 +162,14 @@ export function exportedClaimsAwaitingConfirmation(claims = []) {
 }
 
 /**
- * How many attempts of these rows were released as never sent. A released
- * attempt is money that did not move, so the rows may travel again — but under
- * a new batch id, because the old one still names an export file an operator may
- * have uploaded by hand. Records written before `batch_key` existed fall back to
- * their own id, which for an attempt-0 batch is the same key.
+ * How many attempts of these rows ended without the money staying with the
+ * owner: released as never sent, or paid and then returned by the provider.
+ * Either way the rows may travel again — but under a new batch id, because the
+ * old one still names a transfer the provider has already seen (an export file
+ * an operator may have uploaded, or a `sender_batch_id` PayPal refuses to reuse)
+ * and the claim store refuses to reuse it too. Records written before
+ * `batch_key` existed fall back to their own id, which for an attempt-0 batch is
+ * the same key.
  */
 export function releasedPayoutAttempts(root = process.cwd(), baseBatchId = '', { env = process.env } = {}) {
     const id = String(baseBatchId ?? '').trim();
@@ -175,7 +178,7 @@ export function releasedPayoutAttempts(root = process.cwd(), baseBatchId = '', {
     if (store.error) return 0;
     return store.claims.filter(claim =>
         String(claim?.batch_key ?? claim?.batch_id ?? '') === id &&
-        claim?.resolution?.outcome === 'not_sent'
+        ['not_sent', 'returned'].includes(claim?.resolution?.outcome)
     ).length;
 }
 
@@ -342,6 +345,66 @@ export function confirmPayoutBatch(root = process.cwd(), batchId = '', { by = nu
         const claims = store.claims.map(claim => (claim === existing ? next : claim));
         savePayoutClaims(store.path, claims);
         return { confirmed: true, claim: next };
+    } finally {
+        lock.release();
+    }
+}
+
+/**
+ * Record that a payout the provider accepted later came back.
+ *
+ * The claim is already closed and its rows were marked paid, so nothing on the
+ * daemon side knows the revenue was returned. The provider does, and this
+ * stamps its answer on the claim before the caller reopens the rows: the claim
+ * keeps the transfer's fate, stops being scanned for returns, and the next
+ * batch for the same rows is numbered as a new attempt.
+ *
+ * An open claim is refused: its money is still unresolved and only
+ * reconciliation may close it. A claim already resolved as never sent has no
+ * payout to return.
+ */
+export function recordPayoutReturn(root = process.cwd(), batchId = '', {
+    providerBatchId = null,
+    statuses = [],
+    reopenedRows = [],
+    heldRows = [],
+    note = null
+} = {}, { env = process.env } = {}) {
+    const lock = acquirePayoutClaimLock(payoutClaimStorePath(root, env), { env });
+    if (!lock) return { recorded: false, reason: 'claim_store_locked' };
+    try {
+        const store = readPayoutClaims(root, { env });
+        if (store.error) return { recorded: false, reason: 'claim_store_unreadable', error: store.error };
+
+        const id = String(batchId ?? '').trim();
+        const existing = store.claims.find(claim => String(claim?.batch_id ?? '') === id);
+        if (!existing) return { recorded: false, reason: 'claim_missing' };
+        if (OPEN_STATUSES.has(existing.status)) return { recorded: false, reason: 'claim_open', claim: existing };
+        if (existing.resolution?.outcome === 'not_sent') return { recorded: false, reason: 'never_sent', claim: existing };
+        if (existing.resolution?.outcome === 'returned') return { recorded: true, already_recorded: true, claim: existing };
+
+        const at = new Date().toISOString();
+        const next = {
+            ...existing,
+            resolution: {
+                outcome: 'returned',
+                provider_batch_id: providerBatchId,
+                statuses,
+                note,
+                at
+            },
+            payout_return: {
+                provider_batch_id: providerBatchId,
+                statuses,
+                reopened_rows: [...reopenedRows],
+                held_rows: [...heldRows],
+                note,
+                at
+            }
+        };
+        const claims = store.claims.map(claim => (claim === existing ? next : claim));
+        savePayoutClaims(store.path, claims);
+        return { recorded: true, claim: next };
     } finally {
         lock.release();
     }

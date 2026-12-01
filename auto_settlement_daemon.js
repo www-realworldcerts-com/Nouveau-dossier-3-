@@ -21,7 +21,11 @@ import {
   recordSettlementCycleOk,
   recordSettlementDaemonError
 } from './src/resilience/settlement-blocks.mjs';
-import { createPayPalPayoutBatch } from './src/paypal-api.mjs';
+import { createPayPalPayoutBatch, getPayoutBatchDetails } from './src/paypal-api.mjs';
+import {
+  PAYOUT_RETURNED,
+  assessReturnedPayout
+} from './src/financial/payout-returns.mjs';
 import {
   PAYOUT_EVIDENCE_FAILED,
   PAYOUT_EVIDENCE_SETTLED,
@@ -41,6 +45,7 @@ import {
   openPayoutClaims,
   readPayoutClaims,
   recordPayoutOutcome,
+  recordPayoutReturn,
   releasedPayoutAttempts,
   resolvePayoutClaim,
   PAYOUT_CLAIM_CLOSED,
@@ -389,7 +394,19 @@ export async function performSettlementCycle({ revenueEntity = null } = {}) {
   let failed = false;
 
   try {
-    // Step 0: Reconcile whatever a previous process left in flight. This runs
+    // Step 0: A payout the provider returned after it was recorded as paid left
+    // its revenue counted as received and the owner unpaid. This runs before
+    // claim reconciliation and before the queue is read, so a returned row is
+    // back in the queue this cycle and a claim closed by this cycle is read back
+    // from the provider on the next one. A provider read that fails changes no
+    // row and is reported; it must not stop the batches it says nothing about.
+    const returns = await reconcileReturnedPayouts();
+    for (const message of returns.errors) {
+      failed = true;
+      reportSettlementFailure(new Error(message), { phase: 'returns' });
+    }
+
+    // Step 1: Reconcile whatever a previous process left in flight. This runs
     // before any payout is chosen, because a batch claimed by a crashed cycle
     // may already have been sent.
     const claims = await reconcilePayoutClaims();
@@ -402,7 +419,7 @@ export async function performSettlementCycle({ revenueEntity = null } = {}) {
       return;
     }
 
-    // Step 1: Fetch verified revenue events ready for settlement. Rows an open
+    // Step 2: Fetch verified revenue events ready for settlement. Rows an open
     // claim reserves are withheld: the money may already be on its way.
     const readyEvents = (await fetchReadyForSettlement({ entity: revenueEntity }))
       .filter(event => !claims.claimedEventIds.has(String(event.id)));
@@ -414,10 +431,10 @@ export async function performSettlementCycle({ revenueEntity = null } = {}) {
 
     console.log(`📦 Found ${readyEvents.length} events ready for settlement`);
 
-    // Step 2: Group events by optimal rail and currency
+    // Step 3: Group events by optimal rail and currency
     const batches = groupEventsByRail(readyEvents);
 
-    // Step 3: Process each rail batch. The grouped currency is passed on
+    // Step 4: Process each rail batch. The grouped currency is passed on
     // rather than recomputed from the rows, so the batch is the currency the
     // grouping checked.
     for (const { rail, currency, events } of batches) {
@@ -572,6 +589,192 @@ async function reconcilePayoutClaims() {
     blocked: false,
     claimedEventIds: claimedRevenueEventIds(unresolved.map(item => item.claim))
   };
+}
+
+/**
+ * How many times one row is reopened after its payout came back before it is
+ * held for a human instead. A return is a real non-payment, but re-sending to
+ * a destination that keeps bouncing is a loop, not a settlement: after this
+ * many returns the row stops being paid automatically and waits for someone to
+ * correct the destination.
+ */
+const PAYOUT_RETURN_REOPEN_LIMIT = Number(process.env.PAYOUT_RETURN_REOPEN_LIMIT ?? 1);
+
+/**
+ * Reopens the revenue rows of payouts the provider returned after the daemon
+ * had recorded them as paid.
+ *
+ * `processRailBatch` marks a row `paid_out` as soon as the rail accepts the
+ * batch, and nothing looked at the payout again. When PayPal later reports the
+ * transfer as RETURNED — a closed recipient account, a wrong address — the row
+ * still read `paid_out`: the revenue counted as received, the owner was never
+ * paid, and the row was invisible to `fetchReadyForSettlement` forever.
+ *
+ * Only a closed, provider-paid claim is checked, and only the provider's own
+ * state decides. A batch whose items all came back is reopened: the marks the
+ * payout wrote are cleared and the row returns to `VERIFIED`, so the same gate,
+ * proof and ceiling authorise any second transfer. A row that has already been
+ * reopened once for a return is not paid again automatically — a return loop is
+ * reported (`payout_returned` on the row) and needs a human, because the next
+ * transfer would fail the same way.
+ *
+ * Everything is written before the claim is stamped as returned, and a row
+ * already reopened by this batch is recognised on a retry, so a crash in the
+ * middle finishes instead of reopening twice. One row that cannot be read or
+ * written leaves the whole batch untouched, as the other payout paths do.
+ */
+export async function reconcileReturnedPayouts({ fetchDetails = getPayoutBatchDetails } = {}) {
+  const store = readPayoutClaims(process.cwd());
+  // An unreadable store is already fatal in reconcilePayoutClaims, which runs
+  // before this; there is nothing to check and nothing may be paid from it.
+  if (store.error) return { reopened: [], errors: [] };
+
+  const candidates = store.claims.filter(claim => {
+    if (claim?.status !== PAYOUT_CLAIM_CLOSED) return false;
+    if (!claim?.execution || claim.execution.method === 'manual_csv') return false;
+    if (!String(claim.execution.provider_batch_id ?? '').trim()) return false;
+    return !['returned', 'not_sent'].includes(claim?.resolution?.outcome);
+  });
+  if (candidates.length === 0) return { reopened: [], errors: [] };
+
+  const base44 = await buildBase44Client();
+  const revenueEntity = base44.asServiceRole.entities[getRevenueConfigFromEnv().entityName];
+  const reopened = [];
+  const errors = [];
+
+  for (const claim of candidates) {
+    const batchId = String(claim.batch_id);
+    const providerBatchId = String(claim.execution.provider_batch_id).trim();
+
+    let details;
+    try {
+      details = await fetchDetails(providerBatchId);
+    } catch (error) {
+      errors.push(
+        `PAYOUT_RETURN_UNVERIFIED: the provider state of batch ${batchId} (${providerBatchId}) ` +
+        `could not be read (${error?.message ?? error}); its rows are left as recorded`
+      );
+      continue;
+    }
+
+    const assessment = assessReturnedPayout(details);
+    if (assessment.outcome !== PAYOUT_RETURNED) continue;
+
+    const rows = [];
+    const refused = [];
+    try {
+      for (const rowId of (claim.revenue_event_ids ?? []).map(String)) {
+        const found = await revenueEntity.filter({ id: rowId }, '-created_date', 1, 0);
+        const row = Array.isArray(found) ? found[0] : null;
+        if (!row) {
+          refused.push(`${rowId} (no longer in the ledger)`);
+          continue;
+        }
+        const alreadyReturned = String(row.payout_return_batch_id ?? '') === batchId;
+        if (alreadyReturned) {
+          rows.push({ row, alreadyReturned: true });
+          continue;
+        }
+        if (!rowPaidOut(row)) {
+          refused.push(`${rowId} (status ${row.status ?? 'unknown'}, not a paid row)`);
+          continue;
+        }
+        if (String(row.payout_batch_id ?? '') !== batchId) {
+          refused.push(`${rowId} (its payout batch is ${row.payout_batch_id ?? 'unrecorded'})`);
+          continue;
+        }
+        rows.push({ row, alreadyReturned: false });
+      }
+    } catch (error) {
+      errors.push(`PAYOUT_RETURN_UNVERIFIED: batch ${batchId} rows could not be read (${error?.message ?? error})`);
+      continue;
+    }
+
+    if (refused.length > 0) {
+      errors.push(
+        `PAYOUT_RETURN_UNREOPENED: batch ${batchId} came back but no row was changed: ${refused.join(', ')}`
+      );
+      continue;
+    }
+
+    const at = new Date().toISOString();
+    const reopenedRows = [];
+    const heldRows = [];
+    let writeError = null;
+    for (const { row, alreadyReturned } of rows) {
+      if (alreadyReturned) {
+        reopenedRows.push(String(row.id));
+        continue;
+      }
+
+      const returns = Number(row.payout_return_count ?? 0);
+      const nextCount = Number.isFinite(returns) && returns >= 0 ? returns + 1 : 1;
+      const reopen = nextCount <= PAYOUT_RETURN_REOPEN_LIMIT;
+      try {
+        await revenueEntity.update(row.id, {
+          ...row,
+          status: reopen ? 'VERIFIED' : 'payout_returned',
+          settled: false,
+          paid_out: false,
+          payout_batch_id: null,
+          settled_at: null,
+          payout_returned_at: at,
+          payout_return_batch_id: batchId,
+          payout_return_provider_batch_id: providerBatchId,
+          payout_return_statuses: assessment.statuses,
+          payout_return_count: nextCount,
+          settlement_details: {
+            ...(row.settlement_details ?? {}),
+            payout_returned_at: at,
+            payout_return_batch_id: batchId,
+            payout_return_provider_batch_id: providerBatchId,
+            payout_return_statuses: assessment.statuses
+          }
+        });
+        (reopen ? reopenedRows : heldRows).push(String(row.id));
+      } catch (error) {
+        writeError = error;
+        break;
+      }
+    }
+
+    if (writeError) {
+      errors.push(
+        `PAYOUT_RETURN_UNREOPENED: batch ${batchId} came back but its rows could not be reopened ` +
+        `(${writeError?.message ?? writeError}); the claim is unchanged and the next cycle retries`
+      );
+      continue;
+    }
+
+    const recorded = recordPayoutReturn(process.cwd(), batchId, {
+      providerBatchId,
+      statuses: assessment.statuses,
+      reopenedRows,
+      heldRows,
+      note: assessment.reason
+    });
+    if (!recorded.recorded && !recorded.already_recorded) {
+      errors.push(
+        `PAYOUT_RETURN_UNRECORDED: the rows of batch ${batchId} were reopened but the claim could not ` +
+        `record the return (${recorded.reason ?? 'unknown reason'}); the next cycle retries`
+      );
+      continue;
+    }
+
+    reopened.push({ batch_id: batchId, provider_batch_id: providerBatchId, rows: reopenedRows, held: heldRows });
+    if (reopenedRows.length > 0) {
+      console.log(`↩️ Payout batch ${batchId} came back from the provider; ${reopenedRows.length} row(s) returned to the settlement queue.`);
+    }
+    if (heldRows.length > 0) {
+      const message =
+        `PAYOUT_RETURNED_HELD: batch ${batchId} came back again after it had already been reopened; ` +
+        `rows ${heldRows.join(', ')} are held at payout_returned pending a corrected destination`;
+      console.error(`⚠️ ${message}`);
+      state.addError(new Error(message));
+    }
+  }
+
+  return { reopened, errors };
 }
 
 // ============================================================================
@@ -1627,5 +1830,6 @@ export default {
   emergencyStop,
   triggerManualSettlement,
   confirmExportedBatch,
+  reconcileReturnedPayouts,
   resolveExportedBatch
 };

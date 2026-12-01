@@ -271,6 +271,19 @@ export const FINDING_CATALOG = {
         owner_action: 'Compare the listed export files with the owner account, then confirm or close each batch.',
         sla_hours: 24
     },
+    PAYOUT_RETURNED_UNRESOLVED: {
+        domain: 'revenue',
+        severity: 'high',
+        title: 'A payout came back and its revenue rows are held instead of paid again',
+        impact: 'The provider returned a payout the daemon had already recorded as paid: the money is back with the owner, so the revenue behind it was never received, but re-sending it to the same destination would return the same way. Those rows are held at `payout_returned` and left out of every automatic batch, so the revenue stays unsettled until someone looks at why it bounced.',
+        containment: 'Do not mark the held rows settled, and do not force them back to VERIFIED to pay the same destination again.',
+        obligation: 'Find out why the payout came back, correct the destination, then decide whether and how to pay it.',
+        remedy: 'Read the listed batch and rows, then check the owner account and the provider for the returned transfer and its reason (a closed recipient account, a wrong or unverified address, a currency the recipient cannot hold). Correct the owner account details for that rail, then set the affected rows back to `VERIFIED` with `settled`, `paid_out` and `payout_batch_id` cleared, which puts them through the same gate, proof and ceiling as any other settlement. The returned payout itself stays recorded on the row and on its claim, so the corrected transfer is a new attempt with a new batch id.',
+        mitigation: 'The daemon reads each provider-paid batch back from the provider; a batch whose items all came back is stamped `returned`, its rows are reopened once for a new attempt, and any further return is held and reported here and in daemon health.',
+        verification: 'Every listed batch\'s rows have a corrected destination or a recorded decision, and the next audit reports no PAYOUT_RETURNED_UNRESOLVED finding.',
+        owner_action: 'Check why the transfer returned, correct the owner account, then return the affected rows to the queue once the destination is right.',
+        sla_hours: 48
+    },
     SILENT_EXCEPTION_SWALLOW: {
         domain: 'code',
         severity: 'medium',
@@ -1222,6 +1235,40 @@ export function detectSilentFailures({
                 threshold_days: exportConfirmDays,
                 log: payoutClaimStore.path || null,
                 rows: staleExports
+            }
+        );
+    }
+
+    // A payout the provider returned is money that came back after the daemon
+    // had recorded it as received. The daemon reopens such rows by itself, but a
+    // row it has already reopened once is held instead: re-sending to a
+    // destination that keeps bouncing is a loop, and only a human can correct
+    // where the money should go.
+    const returnedHolds = payoutClaimStore.error
+        ? []
+        : (payoutClaimStore.claims || [])
+            .filter(claim => claim?.resolution?.outcome === 'returned' && (claim?.payout_return?.held_rows ?? []).length > 0)
+            .map(claim => ({
+                batch_id: claim.batch_id ?? null,
+                rail: claim.rail ?? null,
+                amount: claim.amount ?? null,
+                currency: claim.currency ?? null,
+                provider_batch_id: claim.payout_return?.provider_batch_id ?? null,
+                statuses: claim.payout_return?.statuses ?? [],
+                held_rows: claim.payout_return?.held_rows ?? [],
+                returned_at: claim.payout_return?.at ?? null
+            }));
+    if (returnedHolds.length) {
+        add(
+            'PAYOUT_RETURNED_UNRESOLVED',
+            `${returnedHolds.length} returned payout batch(es) have rows held at payout_returned: ` +
+                `${returnedHolds.map(row => `${row.batch_id} (${row.held_rows.join(', ')})`).join('; ')}. ` +
+                'The provider already sent these transfers back, so the revenue is unsettled, but paying again ' +
+                'to the same destination would bounce the same way.',
+            {
+                count: returnedHolds.length,
+                log: payoutClaimStore.path || null,
+                rows: returnedHolds
             }
         );
     }

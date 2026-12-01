@@ -5,6 +5,7 @@ import path from 'node:path';
 import test from 'node:test';
 
 import { applyPayoutItemUpdate } from '../src/paypal-webhook-server.mjs';
+import { getRevenueConfigFromEnv, readBase44RevenueReversals } from '../src/base44-revenue.mjs';
 import { EvidenceIntegrityChain } from '../src/real/evidence-integrity.mjs';
 import { openSettlementBlocks, readSettlementBlocks } from '../src/resilience/settlement-blocks.mjs';
 import { RedressEngine } from '../src/resilience/redress.mjs';
@@ -188,7 +189,51 @@ test('an approved settlement marks revenue paid_out and invents no log when noth
   assert.equal(revenueUpdates.length, 1);
   assert.equal(revenueUpdates[0].id, 'rev-1');
   assert.equal(revenueUpdates[0].patch.status, 'paid_out');
+  const settledAt = revenueUpdates[0].patch.settled_at;
+  assert.equal(typeof settledAt, 'string', 'the row records when the payout was stamped');
+  assert.ok(Number.isFinite(Date.parse(settledAt)), 'settled_at is a real timestamp');
   assert.equal(fs.existsSync(logFile), false, 'no block has ever been written, so there is nothing to close');
+});
+
+test('a row settled by the webhook can order a refund that arrives later', async t => {
+  stubGateDependencies(t);
+  useBlockLog(t);
+  useRegistry(t, [CAPTURE]);
+  const { base44, revenueUpdates } = fakeBase44(revenueRow({ paypal_capture_id: CAPTURE }));
+
+  const result = await applyPayoutItemUpdate(base44, payoutUpdate());
+  assert.equal(result.revenueUpdated, true);
+  const settledAt = revenueUpdates[0].patch.settled_at;
+
+  // The row as the webhook left it, and a refund recorded after it.
+  const paid = { ...revenueRow({ paypal_capture_id: CAPTURE }), status: 'paid_out', settled_at: settledAt };
+  const refundedAt = new Date(Date.parse(settledAt) + 3600000).toISOString();
+  const reversal = {
+    id: 'rev-late-refund',
+    created_date: refundedAt,
+    amount: -7,
+    currency: 'USD',
+    occurred_at: refundedAt,
+    event_id: 'REFUND-LATE-1',
+    status: 'VERIFIED',
+    metadata: { reversal_of: CAPTURE, reversal_type: 'refunded' }
+  };
+  const ledger = {
+    asServiceRole: {
+      entities: {
+        RevenueEvent: {
+          list: async (_sort, limit = 50, offset = 0) => [paid, reversal].slice(offset, offset + limit)
+        }
+      }
+    }
+  };
+
+  const read = await readBase44RevenueReversals(ledger, getRevenueConfigFromEnv());
+
+  assert.equal(read.settled_captures.length, 1);
+  assert.equal(read.settled_captures[0].capture_id, CAPTURE);
+  assert.equal(read.settled_captures[0].settled_at, settledAt, 'the audit can place the payout in time');
+  assert.equal(read.records.length, 1, 'the later refund is read');
 });
 
 test('a block followed by a successful settlement is closed, not left open', async t => {

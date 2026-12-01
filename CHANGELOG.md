@@ -1,6 +1,15 @@
 # Changelog
 
 ## 2026-11-25
+- A revenue row the PayPal payout webhook marks `paid_out` now records when,
+  in the same `settled_at` field the daemon writes. The after-settlement audit
+  orders a refund against that stamp, so a row settled by the webhook used to
+  carry no time at all: a refund arriving after it could not be placed and was
+  only counted as unplaceable instead of raising
+  `REVENUE_REVERSED_AFTER_SETTLEMENT`. The row is stamped in the same update
+  that writes the status and batch id, so there is no window where it is paid
+  without a time. Tests assert the webhook's patch carries a real timestamp and
+  that the audit reads the row back with it and still sees a later refund.
 - One provider capture can no longer be settled twice. Two ledger rows can name
   the same capture — a webhook replay recorded under another event id, a manual
   import beside the webhook row — and the settlement gate authorised each row

@@ -1390,6 +1390,11 @@ export async function applyPayoutItemUpdate(base44, update) {
     if (revenueSettlement.ok) {
       const revPatch = { [revenueCfg.fieldMap.status]: "paid_out" };
       if (revenueCfg.fieldMap.payoutBatchId && batchId) revPatch[revenueCfg.fieldMap.payoutBatchId] = batchId;
+      // When this row became paid money. The daemon stamps the same field on
+      // the rows it settles, and the after-settlement audit orders a later
+      // refund against it; without it a row settled here cannot be placed and
+      // its refund is only counted as unplaceable.
+      revPatch.settled_at = new Date().toISOString();
       try {
         await revenueEntity.update(revenueEventId, revPatch);
         revenueUpdated = true;

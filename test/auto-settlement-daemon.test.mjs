@@ -1490,6 +1490,55 @@ test('a batch only reads reversal rows back to its oldest capture', async () => 
     assert.match(csvText(), /,12,USD,/, 'the late reversal is still subtracted');
 });
 
+test('two rows naming one provider capture are paid once', async () => {
+    resetStop();
+    resetClaims();
+    fs.rmSync(exportsDir, { recursive: true, force: true });
+    fs.mkdirSync(exportsDir, { recursive: true });
+    const capture = '5O190127TN364715T';
+    const proof = {
+        verification_proof: {
+            type: 'paypal_capture',
+            psp_id: capture,
+            amount: 19,
+            currency: 'USD',
+            timestamp: hoursAgo(48)
+        }
+    };
+    const rows = [
+        revenueEvent('evt-dup-1', 19, proof),
+        revenueEvent('evt-dup-2', 19, proof)
+    ];
+    writeStore({ revenueEvents: rows });
+
+    // The gate reads the ledger as it is now: after the first cycle the pair
+    // must show what that cycle wrote, not the snapshot the test started with.
+    const client = {
+        asServiceRole: {
+            entities: {
+                RevenueEvent: {
+                    filter: async (predicate = {}) =>
+                        readEvents().filter(row => !predicate?.id || row.id === predicate.id),
+                    list: async (_sort, limit = 50, offset = 0) =>
+                        readEvents().slice(offset, offset + limit)
+                }
+            }
+        }
+    };
+
+    await daemon.performSettlementCycle({ base44: client });
+
+    assert.equal((csvText().match(/,19,USD,/g) || []).length, 1, 'one capture is one payout');
+    const committed = readEvents().filter(row =>
+        row.settled || row.paid_out || String(row.status || '').toLowerCase() === 'export_ready');
+    assert.equal(committed.length, 1, 'only one row is committed to a payout');
+
+    // The duplicate is still VERIFIED, so the next cycle offers it again; the
+    // capture is now paid, and that must keep it out.
+    await daemon.performSettlementCycle({ base44: client });
+    assert.equal((csvText().match(/,19,USD,/g) || []).length, 1, 'the next cycle does not pay it again');
+});
+
 test('a capture refunded before settlement is exported net of the refund', async () => {
     resetStop();
     resetClaims();

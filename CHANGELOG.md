@@ -1,6 +1,21 @@
 # Changelog
 
 ## 2026-11-25
+- One provider capture can no longer be settled twice. Two ledger rows can name
+  the same capture — a webhook replay recorded under another event id, a manual
+  import beside the webhook row — and the settlement gate authorised each row
+  on its own, so both entered the batch and the same money went out twice. The
+  gate now refuses a capture another row was already paid out for
+  (`capture_already_settled`), reading the paid captures from the batch's
+  single ledger pass, or from the same scan that totals the reversals when a
+  row is settled on its own. The daemon also refuses a second row for a capture
+  it has already taken into the current batch
+  (`duplicate_capture_in_batch`), which the settled set cannot see because it
+  is read before the payout. An `export_ready` row counts as committed for
+  this check, since its file may already have been uploaded. Only one row is
+  paid; the duplicate stays unsettled and its refusal is recorded. Tests cover the batch facts, the
+  sibling already paid in the ledger, and a daemon cycle whose two rows name
+  one capture exporting one payout and refusing it again next cycle.
 - The settlement and audit reversal scans no longer read the whole ledger. A
   reversal row cannot be written before the capture it names, and the ledger is
   ordered by `created_date`, so the settlement cycle bounds its totals scan at

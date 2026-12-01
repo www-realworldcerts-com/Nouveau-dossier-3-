@@ -1100,6 +1100,7 @@ async function processRailBatch(rail, events, currency, base44Client = null) {
   // whole ledger a hundred times each cycle. If this read fails the map stays
   // unset and each row's own lookup refuses it rather than paying gross.
   let reversalTotals;
+  let settledCaptures;
   try {
     // A reversal cannot predate the capture it names, so the batch's oldest
     // row bounds the scan: everything older cannot hold one of these reversals
@@ -1108,16 +1109,22 @@ async function processRailBatch(rail, events, currency, base44Client = null) {
       const ms = Date.parse(event?.created_date ?? event?.[revenueConfig.fieldMap.occurredAt] ?? "");
       return Number.isFinite(ms) && (oldest == null || ms < oldest) ? ms : oldest;
     }, null);
-    reversalTotals = (await readReversalTotals(base44, revenueConfig, {
+    const ledgerFacts = await readReversalTotals(base44, revenueConfig, {
       notBefore: oldestCaptureMs == null
         ? null
         : new Date(oldestCaptureMs - REVERSAL_SCAN_MARGIN_MS).toISOString()
-    })).totals;
+    });
+    reversalTotals = ledgerFacts.totals;
+    settledCaptures = ledgerFacts.settledCaptures;
   } catch (error) {
     console.error(`⚠️ Reversal totals unreadable for this batch, checking rows individually: ${error.message}`);
   }
 
   const validEvents = [];
+  // One provider capture enters a batch once. The gate refuses a capture a
+  // previous cycle paid; a second row for a capture this batch already took is
+  // caught here, before it can be exported as a second payout.
+  const capturesInBatch = new Map();
   for (const event of events) {
     try {
       if (!isSettleableAmount(event)) {
@@ -1125,7 +1132,8 @@ async function processRailBatch(rail, events, currency, base44Client = null) {
       }
       const authorization = await authorizeRevenueSettlement(base44, revenueConfig, {
         revenueEventId: event.id,
-        reversalTotals
+        reversalTotals,
+        settledCaptures
       });
       if (!authorization.ok) {
         const detail = authorization.error || authorization.detail;
@@ -1139,7 +1147,15 @@ async function processRailBatch(rail, events, currency, base44Client = null) {
       if (approved) {
         throw new Error(`STALE_SNAPSHOT: ${approved}; left unsettled`);
       }
+      const captureKey = String(authorization.psp_id ?? '').trim();
+      if (captureKey && capturesInBatch.has(captureKey)) {
+        throw new Error(
+          `MONEY_GATE_FAIL: duplicate_capture_in_batch (capture ${captureKey} is already in this batch ` +
+          `as ${capturesInBatch.get(captureKey)}); one provider capture pays once`
+        );
+      }
       const approvedNet = Number(authorization.amount);
+      if (captureKey) capturesInBatch.set(captureKey, event.id);
       validEvents.push({
         ...event,
         // Pay what the gate authorised, which is the capture less reversals.

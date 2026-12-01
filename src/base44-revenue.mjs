@@ -344,7 +344,10 @@ export async function createBase44RevenueEvent(base44, cfg, event, { dryRun } = 
 function captureIds(row, metadataField) {
   const meta = row?.[metadataField] ?? {};
   const proof = meta?.verification_proof ?? null;
-  return [meta.paypal_capture_id, meta.psp_transaction_id, proof?.psp_id]
+  // The top-level proof is the legacy location, and rows written by an older
+  // writer can name their capture only there.
+  const topLevelProof = row?.verification_proof ?? null;
+  return [meta.paypal_capture_id, meta.psp_transaction_id, proof?.psp_id, topLevelProof?.psp_id]
     .filter((value) => value != null && String(value).trim() !== "")
     .map((value) => String(value).trim());
 }
@@ -507,15 +510,23 @@ function reversalOf(row, cfg) {
  */
 export async function readCaptureReversals(base44, cfg, captureId, { pageSize = 500, notBefore = null } = {}) {
   const id = String(captureId ?? "").trim();
-  if (!id) return { total: 0, count: 0, currencies: [], scanned: 0 };
+  if (!id) return { total: 0, count: 0, currencies: [], settled: false, scanned: 0 };
 
   let total = 0;
   let count = 0;
+  let settled = false;
   const currencies = new Set();
   const { scanned } = await scanRevenueLedger(base44, cfg, {
     pageSize,
     notBefore,
     onRow(row) {
+      const status = String(row?.[cfg.fieldMap.status] ?? "").trim().toLowerCase();
+      // An export is committed money: the instruction may already be uploaded,
+      // so it blocks a second payout exactly as a confirmed one does.
+      if (["paid_out", "settled", "export_ready"].includes(status) &&
+          captureIds(row, cfg.fieldMap.metadata).includes(id)) {
+        settled = true;
+      }
       const reversal = reversalOf(row, cfg);
       if (!reversal || reversal.captureId !== id) return;
       total += reversal.amount;
@@ -524,7 +535,7 @@ export async function readCaptureReversals(base44, cfg, captureId, { pageSize = 
     }
   });
 
-  return { total: roundMoney(total), count, currencies: [...currencies].sort(), scanned };
+  return { total: roundMoney(total), count, currencies: [...currencies].sort(), settled, scanned };
 }
 
 /**
@@ -534,13 +545,23 @@ export async function readCaptureReversals(base44, cfg, captureId, { pageSize = 
  * a batch of a hundred claims would otherwise read the whole ledger a hundred
  * times per cycle. The gate falls back to its own single-capture read when it is
  * given no map, so a caller that settles one row still works.
+ *
+ * The same pass records the captures already paid out: one provider capture
+ * pays once, and two ledger rows can name the same capture, so the gate needs to
+ * know a capture it is about to pay has already been paid.
  */
 export async function readReversalTotals(base44, cfg, { pageSize = 500, notBefore = null } = {}) {
   const totals = new Map();
+  const settledCaptures = new Set();
   const { scanned } = await scanRevenueLedger(base44, cfg, {
     pageSize,
     notBefore,
     onRow(row) {
+      const status = String(row?.[cfg.fieldMap.status] ?? "").trim().toLowerCase();
+      // An export is committed money: the instruction may already be uploaded.
+      if (["paid_out", "settled", "export_ready"].includes(status)) {
+        for (const captureId of captureIds(row, cfg.fieldMap.metadata)) settledCaptures.add(captureId);
+      }
       const reversal = reversalOf(row, cfg);
       if (!reversal) return;
       const entry = totals.get(reversal.captureId) ?? { total: 0, count: 0, currencies: new Set() };
@@ -555,7 +576,7 @@ export async function readReversalTotals(base44, cfg, { pageSize = 500, notBefor
     entry.total = roundMoney(entry.total);
     entry.currencies = [...entry.currencies].sort();
   }
-  return { totals, scanned };
+  return { totals, settledCaptures, scanned };
 }
 
 /**
@@ -843,7 +864,7 @@ export async function authorizeRevenueSettlement(base44, cfg, options = {}) {
 }
 
 /** The decision itself. The exported wrapper is what guarantees no throwing. */
-async function decideRevenueSettlement(base44, cfg, { revenueEventId, reversalTotals } = {}) {
+async function decideRevenueSettlement(base44, cfg, { revenueEventId, reversalTotals, settledCaptures } = {}) {
   const id = String(revenueEventId ?? "").trim();
   if (!id) return { ok: false, reason: "revenue_event_id_missing" };
   if (!base44) return { ok: false, reason: "base44_not_configured" };
@@ -967,6 +988,24 @@ async function decideRevenueSettlement(base44, cfg, { revenueEventId, reversalTo
         `${reversals.count} reversal row(s) naming this capture are recorded in ` +
         `${foreignReversal}, the capture is ${captureCurrency || "no currency"}; ` +
         "netting one currency into another would pay an amount nobody can prove"
+    };
+  }
+
+  // One provider capture pays once. Two ledger rows can name the same capture
+  // (a replayed webhook under another event id, a manual import beside the
+  // webhook row) and this gate authorises each row on its own, so without this
+  // the same money could be sent twice, in one batch or in two. A batch passes
+  // the captures it saw already paid out in its single ledger read; on its own
+  // the gate learns it from the same scan that totals the reversals.
+  const alreadySettled = settledCaptures instanceof Set
+    ? settledCaptures.has(verification.psp_id)
+    : reversals.settled === true;
+  if (alreadySettled) {
+    return {
+      ok: false,
+      reason: "capture_already_settled",
+      psp_id: verification.psp_id,
+      detail: "another ledger row naming this capture is already paid out; one provider capture pays once"
     };
   }
 

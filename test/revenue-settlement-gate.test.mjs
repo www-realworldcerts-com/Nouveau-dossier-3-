@@ -250,6 +250,44 @@ test('a supplied reversal map still refuses a fully returned capture', async t =
     assert.deepEqual(updates, []);
 });
 
+test('a capture another row already settled is refused by the batch facts', async t => {
+    stubChain(t, BOUND_EVIDENCE);
+    useRegistry(t, [CAPTURE]);
+    const { base44, updates } = fakeBase44(revenueRow({ metadata: { paypal_capture_id: CAPTURE } }));
+
+    const result = await authorizeRevenueSettlement(base44, CFG, {
+        revenueEventId: 'rev-1',
+        reversalTotals: new Map(),
+        settledCaptures: new Set([CAPTURE])
+    });
+
+    assert.equal(result.ok, false);
+    assert.equal(result.reason, 'capture_already_settled');
+    assert.match(result.detail, /one provider capture pays once/);
+    assert.deepEqual(updates, [], 'a capture that already paid is not paid again');
+});
+
+test('a row whose capture another ledger row already paid is refused', async t => {
+    stubChain(t, BOUND_EVIDENCE);
+    useRegistry(t, [CAPTURE]);
+    // The sibling was settled in an earlier cycle; this row still says VERIFIED.
+    const sibling = {
+        ...revenueRow({ metadata: { paypal_capture_id: CAPTURE } }),
+        id: 'rev-1-paid',
+        status: 'paid_out'
+    };
+    const { base44, updates } = fakeBase44(
+        revenueRow({ metadata: { paypal_capture_id: CAPTURE } }),
+        { reversals: [sibling] }
+    );
+
+    const result = await authorizeRevenueSettlement(base44, CFG, { revenueEventId: 'rev-1' });
+
+    assert.equal(result.ok, false);
+    assert.equal(result.reason, 'capture_already_settled');
+    assert.deepEqual(updates, []);
+});
+
 test('one ledger scan totals the reversals of every capture', async t => {
     const rows = [
         reversalRow({ amount: 7 }),

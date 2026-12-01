@@ -1,6 +1,18 @@
 # Changelog
 
 ## 2026-11-25
+- The silent-failure audit now reads every reversal in the Base44 ledger, not
+  just the newest 5,000 rows. `readBase44RevenueReversals` paged through the
+  capped `listRevenueRows` read, so on a larger ledger every older reversal was
+  invisible: `REVENUE_REVERSED_AFTER_FULFILLMENT` went quiet for exactly the
+  refunds most likely to be old enough to matter, and its silence looked like a
+  clean audit. The reader now pages the ledger to its end like the settlement
+  scan, de-duplicating by id so rows arriving mid-scan cannot make it skip one,
+  and returns the rows it scanned. The `truncated` flag is gone with the cap it
+  reported — a read can no longer end early except by failing, which the CLI
+  already records as `status: error` — and the audit evidence keeps
+  `base44.scanned`. A test puts a reversal at row 5,201 behind 5,200 capture
+  rows and asserts it is returned and the reader paged.
 - Recording a refund no longer gives up on a ledger past 5,000 rows. The
   reversal creator looked for the capture it reverses through a capped
   `listRevenueRows` read, so on a larger ledger a real refund found nothing and

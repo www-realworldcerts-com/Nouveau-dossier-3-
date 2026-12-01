@@ -121,8 +121,7 @@ async function collectRevenueReversals(root) {
                 status: 'ok',
                 since,
                 scanned: base44.scanned,
-                reversals: base44.records.length,
-                truncated: base44.truncated
+                reversals: base44.records.length
             }
         });
     } catch (error) {

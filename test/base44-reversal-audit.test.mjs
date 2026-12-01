@@ -106,7 +106,6 @@ test('a Base44 reversal row is read in the shape the audit joins on', async () =
     const read = await readBase44RevenueReversals(base44, CFG, { since: new Date(NOW.getTime() - 30 * DAY).toISOString() });
 
     assert.equal(read.records.length, 1, 'the capture row is not a reversal');
-    assert.equal(read.truncated, false);
     const [entry] = read.records;
     assert.equal(entry.file, 'base44:rev-row-1');
     assert.equal(entry.source, 'base44');
@@ -127,13 +126,21 @@ test('a reversal older than the audit window is not returned', async () => {
     assert.equal(read.records.length, 0);
 });
 
-test('hitting the row cap is reported, not silently truncated', async () => {
-    const { base44 } = fakeBase44([base44Reversal({ id: 'r1' }), base44Reversal({ id: 'r2' }), base44Reversal({ id: 'r3' })]);
+test('a reversal past the old 5,000-row cap is read, not hidden by the cap', async () => {
+    const fillers = Array.from({ length: 5200 }, (_, i) => ({
+        ...base44Capture(),
+        id: `rev-row-filler-${i}`,
+        event_id: `CAPTURE-FILLER-${i}`
+    }));
+    const { base44, calls } = fakeBase44([...fillers, base44Reversal({ id: 'rev-row-old' })]);
 
-    const read = await readBase44RevenueReversals(base44, CFG, { maxRows: 2 });
+    const read = await readBase44RevenueReversals(base44, CFG);
 
-    assert.equal(read.truncated, true);
-    assert.equal(read.scanned, 2);
+    assert.equal(read.scanned, 5201);
+    assert.ok(calls.length > 1, 'the reader paged the ledger instead of reading one capped page');
+    assert.equal(read.records.length, 1);
+    assert.equal(read.records[0].file, 'base44:rev-row-old');
+    assert.equal(read.records[0].record.reversal_of, CAPTURE);
 });
 
 test('the same reversal seen in both ledgers is counted once, production first', () => {
@@ -161,7 +168,7 @@ test('a Base44-only reversal on a delivered order is the finding', async () => {
     const { base44 } = fakeBase44([base44Reversal()]);
     const read = await readBase44RevenueReversals(base44, CFG);
     const reversals = mergeRevenueReversals([read], {
-        base44: { status: 'ok', scanned: read.scanned, reversals: read.records.length, truncated: read.truncated }
+        base44: { status: 'ok', scanned: read.scanned, reversals: read.records.length }
     });
 
     const { findings, evidence } = detectSilentFailures(cleanOptions({

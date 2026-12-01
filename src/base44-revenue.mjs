@@ -349,29 +349,6 @@ function captureIds(row, metadataField) {
     .map((value) => String(value).trim());
 }
 
-/** Revenue rows, newest first, bounded so a huge entity cannot hang a webhook. */
-async function listRevenueRows(entity, cfg, { pageSize = 250, maxRows = 5000 } = {}) {
-  const fields = [
-    "id",
-    cfg.fieldMap.amount,
-    cfg.fieldMap.currency,
-    cfg.fieldMap.occurredAt,
-    cfg.fieldMap.externalId,
-    cfg.fieldMap.status,
-    cfg.fieldMap.metadata
-  ].filter(Boolean);
-  const rows = [];
-  let offset = 0;
-  while (rows.length < maxRows) {
-    const page = await entity.list("-created_date", pageSize, offset, fields);
-    if (!Array.isArray(page) || page.length === 0) break;
-    rows.push(...page);
-    offset += page.length;
-    if (page.length < pageSize) break;
-  }
-  return { rows: rows.slice(0, maxRows), truncated: rows.length >= maxRows };
-}
-
 const BASE44_REVERSAL_TYPES = new Set(["refunded", "reversed", "disputed"]);
 
 function roundMoney(value) {
@@ -653,56 +630,56 @@ export async function createBase44RevenueReversal(base44, cfg, reversal, { pageS
  * record shapes.
  *
  * Only rows whose metadata names a capture are reversals; every other revenue
- * row is skipped. `since` bounds the scan to the audit window; `truncated`
- * says the scan hit its row cap and the audit cannot claim it saw everything.
+ * row is skipped. `since` bounds the scan to the audit window.
+ *
+ * The ledger is paged to its end like the settlement scan. A fixed row cap here
+ * would hide every reversal older than the cap from the silent-failure audit,
+ * whose whole job is to notice money that came back on a delivered order — and
+ * its silence would then prove nothing. Only a read that fails hides rows, and
+ * the CLI reports that as an error rather than an empty result.
  */
-export async function readBase44RevenueReversals(base44, cfg, { pageSize, maxRows, since = null } = {}) {
-  if (!base44) throw new Error("Base44 client not configured (missing BASE44_APP_ID / BASE44_SERVICE_TOKEN)");
-
-  const entity = base44.asServiceRole.entities[cfg.entityName];
-  const { rows, truncated } = await listRevenueRows(entity, cfg, { pageSize, maxRows });
+export async function readBase44RevenueReversals(base44, cfg, { pageSize, since = null } = {}) {
   const metadataField = cfg.fieldMap.metadata;
   const sinceMs = since ? Date.parse(since) : NaN;
   const records = [];
 
-  for (const row of rows) {
-    const meta = (metadataField ? row?.[metadataField] : null) ?? {};
-    const captureId = String(meta.reversal_of ?? "").trim();
-    if (!captureId) continue;
+  const { scanned } = await scanRevenueLedger(base44, cfg, {
+    pageSize,
+    extraFields: [cfg.fieldMap.occurredAt, cfg.fieldMap.externalId],
+    onRow(row) {
+      const meta = (metadataField ? row?.[metadataField] : null) ?? {};
+      const captureId = String(meta.reversal_of ?? "").trim();
+      if (!captureId) return;
 
-    const occurredAt = row?.[cfg.fieldMap.occurredAt] ?? row?.created_date ?? null;
-    const occurredMs = Date.parse(occurredAt || "");
-    if (Number.isFinite(sinceMs) && Number.isFinite(occurredMs) && occurredMs < sinceMs) continue;
+      const occurredAt = row?.[cfg.fieldMap.occurredAt] ?? row?.created_date ?? null;
+      const occurredMs = Date.parse(occurredAt || "");
+      if (Number.isFinite(sinceMs) && Number.isFinite(occurredMs) && occurredMs < sinceMs) return;
 
-    const amount = Number(row?.[cfg.fieldMap.amount]);
-    const reversalType = String(meta.reversal_type ?? "").trim().toLowerCase() || null;
-    records.push({
-      file: `base44:${row?.id ?? captureId}`,
-      source: "base44",
-      record: {
-        event_id: row?.[cfg.fieldMap.externalId] ?? null,
-        amount: Number.isFinite(amount) ? amount : null,
-        currency: String(row?.[cfg.fieldMap.currency] ?? "").toUpperCase() || null,
-        occurred_at: occurredAt,
-        // The audit reads `status` as the reversal kind; the ledger's own
-        // column is kept beside it rather than overwritten.
-        status: reversalType || "reversal",
-        ledger_status: row?.[cfg.fieldMap.status] ?? null,
-        reversal_of: captureId,
-        reversal_type: reversalType,
-        ...(meta.paypal_refund_id ? { paypal_refund_id: meta.paypal_refund_id } : {}),
-        ...(meta.paypal_dispute_id ? { paypal_dispute_id: meta.paypal_dispute_id } : {}),
-        base44_record_id: row?.id ?? null
-      }
-    });
-  }
+      const amount = Number(row?.[cfg.fieldMap.amount]);
+      const reversalType = String(meta.reversal_type ?? "").trim().toLowerCase() || null;
+      records.push({
+        file: `base44:${row?.id ?? captureId}`,
+        source: "base44",
+        record: {
+          event_id: row?.[cfg.fieldMap.externalId] ?? null,
+          amount: Number.isFinite(amount) ? amount : null,
+          currency: String(row?.[cfg.fieldMap.currency] ?? "").toUpperCase() || null,
+          occurred_at: occurredAt,
+          // The audit reads `status` as the reversal kind; the ledger's own
+          // column is kept beside it rather than overwritten.
+          status: reversalType || "reversal",
+          ledger_status: row?.[cfg.fieldMap.status] ?? null,
+          reversal_of: captureId,
+          reversal_type: reversalType,
+          ...(meta.paypal_refund_id ? { paypal_refund_id: meta.paypal_refund_id } : {}),
+          ...(meta.paypal_dispute_id ? { paypal_dispute_id: meta.paypal_dispute_id } : {}),
+          base44_record_id: row?.id ?? null
+        }
+      });
+    }
+  });
 
-  return {
-    directory: `base44:${cfg.entityName}`,
-    records,
-    scanned: rows.length,
-    truncated
-  };
+  return { directory: `base44:${cfg.entityName}`, records, scanned };
 }
 
 export async function createBase44RevenueEventIdempotent(base44, cfg, event, { dryRun } = {}) {

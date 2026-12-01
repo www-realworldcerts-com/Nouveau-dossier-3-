@@ -247,11 +247,11 @@ it appends `DELIVERED` or a retry, so a delivery made since this change is
 covered; lines written before it cannot be joined, and that gap is visible in
 the evidence rather than reported as a clean result. A reversal whose capture is
 missing from the ledger is already `REVENUE_REVERSAL_WITHOUT_CAPTURE` at write
-time and is not reported twice. The Base44 read is newest-first and capped; if
-it hits the cap `evidence.reversals.base44.truncated` is `true`, which means the
-audit did **not** see the whole window and its silence about older reversals
-proves nothing. A Base44 read that fails is `status: error` with the message,
-not an empty result.
+time and is not reported twice. The Base44 read is newest-first and paged to
+the end of the ledger, so a ledger larger than any fixed row cap is still read
+in full and `evidence.reversals.base44.scanned` says how many rows it read. A
+Base44 read that fails is `status: error` with the message, not an empty
+result.
 
 ### A payout that succeeded while its revenue row did not settle
 

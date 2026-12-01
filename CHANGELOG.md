@@ -1,6 +1,18 @@
 # Changelog
 
 ## 2026-11-25
+- Net settlement now refuses a reversal recorded in a different currency from
+  its capture instead of subtracting it as if it were the capture's currency.
+  `reversalOf` dropped the reversal row's currency, so a €20 refund of a $30
+  capture was netted as $10 payable when roughly $22 had come back — and the
+  reverse case under-refused and blocked a legitimate payout. The totals now
+  carry the currency of every reversal row (both the once-per-cycle map and the
+  single-capture fallback), and the gate refuses
+  `reversal_currency_mismatch` before any net amount is computed when a row
+  naming the capture is in another currency; nothing is written. A reversal
+  recorded before its currency was stored carries none and cannot contradict
+  the row. Tests cover a euro refund refused with no write, a batch map carrying
+  the foreign currency to the gate, and a same-currency dispute still netted.
 - `scripts/backfill-settlement-evidence.mjs` now reads the whole ledger instead
   of stopping at 5,000 rows. The evidence backfill exists to bind blocks for
   rows the settlement gate refuses as `settlement_evidence_missing`, and its

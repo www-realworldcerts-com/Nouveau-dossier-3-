@@ -459,7 +459,9 @@ function reversalOf(row, cfg) {
   if (!BASE44_REVERSAL_TYPES.has(String(meta?.reversal_type ?? "").trim().toLowerCase())) return null;
   const amount = Math.abs(Number(row?.[cfg.fieldMap.amount]));
   if (!Number.isFinite(amount) || amount <= 0) return null;
-  return { captureId, amount };
+  // The currency travels with the reversal: an amount netted against a capture
+  // in another currency is not the money that came back from that sale.
+  return { captureId, amount, currency: normalizeCurrency(row?.[cfg.fieldMap.currency]) };
 }
 
 /**
@@ -482,6 +484,7 @@ export async function readCaptureReversals(base44, cfg, captureId, { pageSize = 
 
   let total = 0;
   let count = 0;
+  const currencies = new Set();
   const { scanned } = await scanRevenueLedger(base44, cfg, {
     pageSize,
     onRow(row) {
@@ -489,10 +492,11 @@ export async function readCaptureReversals(base44, cfg, captureId, { pageSize = 
       if (!reversal || reversal.captureId !== id) return;
       total += reversal.amount;
       count += 1;
+      if (reversal.currency) currencies.add(reversal.currency);
     }
   });
 
-  return { total: roundMoney(total), count, scanned };
+  return { total: roundMoney(total), count, currencies: [...currencies].sort(), scanned };
 }
 
 /**
@@ -510,14 +514,18 @@ export async function readReversalTotals(base44, cfg, { pageSize = 500 } = {}) {
     onRow(row) {
       const reversal = reversalOf(row, cfg);
       if (!reversal) return;
-      const entry = totals.get(reversal.captureId) ?? { total: 0, count: 0 };
+      const entry = totals.get(reversal.captureId) ?? { total: 0, count: 0, currencies: new Set() };
       entry.total += reversal.amount;
       entry.count += 1;
+      if (reversal.currency) entry.currencies.add(reversal.currency);
       totals.set(reversal.captureId, entry);
     }
   });
 
-  for (const entry of totals.values()) entry.total = roundMoney(entry.total);
+  for (const entry of totals.values()) {
+    entry.total = roundMoney(entry.total);
+    entry.currencies = [...entry.currencies].sort();
+  }
   return { totals, scanned };
 }
 
@@ -841,7 +849,11 @@ async function decideRevenueSettlement(base44, cfg, { revenueEventId, reversalTo
   let reversals;
   if (reversalTotals instanceof Map) {
     const known = reversalTotals.get(verification.psp_id);
-    reversals = { total: roundMoney(known?.total ?? 0), count: Number(known?.count ?? 0) };
+    reversals = {
+      total: roundMoney(known?.total ?? 0),
+      count: Number(known?.count ?? 0),
+      currencies: Array.isArray(known?.currencies) ? known.currencies : []
+    };
   } else {
     try {
       reversals = await readCaptureReversals(base44, cfg, verification.psp_id);
@@ -854,6 +866,29 @@ async function decideRevenueSettlement(base44, cfg, { revenueEventId, reversalTo
       };
     }
   }
+  // A reversal is subtracted from a capture in the capture's own currency. A
+  // refund recorded in another one is not a smaller amount of this currency:
+  // netting it as if it were pays an owner a number nobody can prove, in the
+  // wrong direction either way (a €20 refund of a $30 capture is about $22, not
+  // $20). No conversion happens here, so the two must agree. A reversal
+  // recorded before its currency was captured names none, and so cannot
+  // contradict the row.
+  const captureCurrency = normalizeCurrency(proof.currency);
+  const foreignReversal = (reversals.currencies ?? []).find(
+    (code) => code && code !== captureCurrency
+  );
+  if (foreignReversal) {
+    return {
+      ok: false,
+      reason: "reversal_currency_mismatch",
+      psp_id: verification.psp_id,
+      detail:
+        `${reversals.count} reversal row(s) naming this capture are recorded in ` +
+        `${foreignReversal}, the capture is ${captureCurrency || "no currency"}; ` +
+        "netting one currency into another would pay an amount nobody can prove"
+    };
+  }
+
   const netAmount = roundMoney(proof.amount - reversals.total);
   if (reversals.count > 0 && netAmount <= 0) {
     return {

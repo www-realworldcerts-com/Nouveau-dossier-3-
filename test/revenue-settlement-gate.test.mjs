@@ -76,12 +76,12 @@ function fakeBase44(row, { reversals = [] } = {}) {
 }
 
 /** A refund/reversal row as the webhook writes it: negative, naming the capture. */
-function reversalRow({ amount = 19, capture = CAPTURE, type = 'refunded' } = {}) {
+function reversalRow({ amount = 19, capture = CAPTURE, type = 'refunded', currency = 'USD' } = {}) {
     return {
         id: `rev-${type}-${amount}`,
         created_date: '2026-11-21T10:00:00.000Z',
         amount: -amount,
-        currency: 'USD',
+        currency,
         occurred_at: '2026-11-21T09:59:00.000Z',
         event_id: `refund_${capture}`,
         status: 'VERIFIED',
@@ -222,7 +222,7 @@ test('a supplied reversal map serves every row without reading the ledger', asyn
     base44.asServiceRole.entities.RevenueEvent.list = async () => {
         throw new Error('the ledger must not be re-read when totals are supplied');
     };
-    const reversalTotals = new Map([[CAPTURE, { total: 7, count: 1 }]]);
+    const reversalTotals = new Map([[CAPTURE, { total: 7, count: 1, currencies: ['USD'] }]]);
 
     const result = await authorizeRevenueSettlement(base44, CFG, {
         revenueEventId: 'rev-1',
@@ -275,8 +275,8 @@ test('one ledger scan totals the reversals of every capture', async t => {
 
     assert.equal(listCalls, 1, 'the whole ledger is read in one pass');
     assert.equal(scanned, rows.length);
-    assert.deepEqual(totals.get(CAPTURE), { total: 15, count: 3 });
-    assert.deepEqual(totals.get(OTHER_CAPTURE), { total: 9, count: 1 });
+    assert.deepEqual(totals.get(CAPTURE), { total: 15, count: 3, currencies: ['USD'] });
+    assert.deepEqual(totals.get(OTHER_CAPTURE), { total: 9, count: 1, currencies: ['USD'] });
 });
 
 test('a reversal past the old row cap is still found instead of freezing every payout', async t => {
@@ -322,6 +322,55 @@ test('a partly refunded capture is authorised only for the net remainder', async
     assert.equal(result.gross_amount, 19);
     assert.equal(result.reversed_amount, 7);
     assert.equal(result.currency, 'USD');
+});
+
+test('a reversal recorded in another currency is refused, not netted', async t => {
+    stubChain(t, BOUND_EVIDENCE);
+    useRegistry(t, [CAPTURE]);
+    const { base44, updates } = fakeBase44(
+        revenueRow({ metadata: { paypal_capture_id: CAPTURE } }),
+        { reversals: [reversalRow({ amount: 7, currency: 'EUR' })] }
+    );
+
+    const result = await authorizeRevenueSettlement(base44, CFG, { revenueEventId: 'rev-1' });
+
+    assert.equal(result.ok, false);
+    assert.equal(result.reason, 'reversal_currency_mismatch');
+    assert.match(result.detail, /recorded in EUR/);
+    assert.match(result.detail, /the capture is USD/);
+    assert.deepEqual(updates, [], 'nothing is written against an amount nobody can prove');
+});
+
+test('a batch totals map carries a foreign reversal currency to the gate', async t => {
+    stubChain(t, BOUND_EVIDENCE);
+    useRegistry(t, [CAPTURE]);
+    const { base44 } = fakeBase44(revenueRow({ metadata: { paypal_capture_id: CAPTURE } }));
+    base44.asServiceRole.entities.RevenueEvent.list = async () => {
+        throw new Error('the ledger must not be re-read when totals are supplied');
+    };
+
+    const result = await authorizeRevenueSettlement(base44, CFG, {
+        revenueEventId: 'rev-1',
+        reversalTotals: new Map([[CAPTURE, { total: 7, count: 1, currencies: ['EUR'] }]])
+    });
+
+    assert.equal(result.ok, false);
+    assert.equal(result.reason, 'reversal_currency_mismatch');
+});
+
+test('a reversal in the capture currency is still netted', async t => {
+    stubChain(t, BOUND_EVIDENCE);
+    useRegistry(t, [CAPTURE]);
+    const { base44 } = fakeBase44(
+        revenueRow({ metadata: { paypal_capture_id: CAPTURE } }),
+        { reversals: [reversalRow({ amount: 7, type: 'disputed' })] }
+    );
+
+    const result = await authorizeRevenueSettlement(base44, CFG, { revenueEventId: 'rev-1' });
+
+    assert.equal(result.ok, true);
+    assert.equal(result.amount, 12);
+    assert.equal(result.reversed_amount, 7);
 });
 
 test('a row with no bound evidence is refused instead of binding it at payout time', async t => {

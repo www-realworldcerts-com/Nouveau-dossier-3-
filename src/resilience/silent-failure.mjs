@@ -194,6 +194,19 @@ export const FINDING_CATALOG = {
         owner_action: 'Review the reversed orders and record whether the refund is accepted or the dispute is contested with delivery evidence.',
         sla_hours: 24
     },
+    REVENUE_REVERSED_AFTER_SETTLEMENT: {
+        domain: 'revenue',
+        severity: 'high',
+        title: 'A capture was refunded, reversed or disputed after it was paid out',
+        impact: 'The owner sent the settlement, and the buyer then had the payment returned. The payout is gone and the revenue it settled is no longer money the business holds, but nothing reads a reversal back against a settled row: the loss appears only as a smaller ledger total, and a chargeback unanswered because nobody noticed becomes a permanent loss plus a fee.',
+        containment: 'Do not re-pay the capture, and do not delete the reversal row. Treat the payout batch as reconciled-not-paid until the provider state is known.',
+        obligation: 'Reconcile each listed payout batch with the provider, and decide whether the reversal is an accepted loss or a dispute to answer with delivery evidence.',
+        remedy: 'Read the batch id and amount, find the payout batch and its reversal at the provider, then either accept the returned amount as a loss or submit delivery evidence for the dispute. The revenue row stays paid_out: this finding is about money that left the owner\'s account, not about settling it again.',
+        mitigation: 'The Base44 reversal read collects paid-out captures with their payout batch from the same ledger pass as the reversals, and every audit joins the two, so a refund after settlement is an incident finding instead of only a smaller revenue total.',
+        verification: 'Each listed batch has a recorded decision and the next audit reports no REVENUE_REVERSED_AFTER_SETTLEMENT finding for it.',
+        owner_action: 'Check each listed payout batch with the provider and record whether the returned amount is accepted or contested.',
+        sla_hours: 24
+    },
     REVENUE_SETTLEMENT_BLOCKED: {
         domain: 'revenue',
         severity: 'critical',
@@ -627,10 +640,18 @@ export function readRevenueReversals(root = process.cwd(), { ledgerDir } = {}) {
 export function mergeRevenueReversals(sources = [], { base44 = null } = {}) {
     const records = [];
     const seen = new Set();
+    const settledCaptures = [];
+    const seenSettled = new Set();
     const parts = [];
     for (const source of sources) {
         if (!source) continue;
         if (source.directory) parts.push(source.directory);
+        for (const settled of source.settled_captures || []) {
+            const captureId = String(settled?.capture_id ?? '').trim();
+            if (!captureId || seenSettled.has(captureId)) continue;
+            seenSettled.add(captureId);
+            settledCaptures.push(settled);
+        }
         for (const entry of source.records || []) {
             const record = entry?.record ?? {};
             const identity = record.event_id
@@ -648,6 +669,7 @@ export function mergeRevenueReversals(sources = [], { base44 = null } = {}) {
     return {
         directory: parts.join(' + ') || null,
         records,
+        settled_captures: settledCaptures,
         ...(base44 ? { base44 } : {})
     };
 }
@@ -1059,6 +1081,69 @@ export function detectSilentFailures({
             ledger: ledgerReversals.directory || null,
             base44: ledgerReversals.base44 || null,
             orders: reversedAfterFulfillment
+        });
+    }
+
+    // A reversal on a capture that was already paid out is money the owner sent
+    // and then had returned. The delivery join above does not see it: a settled
+    // row need not have a delivered queue line at all, and the reversal can
+    // arrive long after the order closed. Nothing else reads a reversal back
+    // against settlement, so the loss appeared only as a smaller ledger total.
+    // The settled row carries the batch that paid it, which is what a
+    // reconciliation against the provider needs.
+    const settledByCapture = new Map();
+    for (const settled of ledgerReversals.settled_captures || []) {
+        const captureId = String(settled?.capture_id ?? '').trim();
+        if (captureId) settledByCapture.set(captureId, settled);
+    }
+    const reversedAfterSettlement = [];
+    let unsettledReversalTiming = 0;
+    for (const { record } of ledgerReversals.records || []) {
+        const captureId = String(record?.reversal_of ?? '').trim();
+        if (!captureId) continue;
+        const settled = settledByCapture.get(captureId);
+        if (!settled) continue;
+        const reversedAt = record?.occurred_at ?? record?.created_at ?? null;
+        const reversedMs = Date.parse(reversedAt || '');
+        // When the money left: the daemon stamps `settled_at` at the payout and
+        // `exported_at` when a CSV instruction is written (a lower bound, since
+        // the batch is committed before the file exists). A row settled by the
+        // provider webhook carries neither, so its ordering cannot be proven
+        // and it is counted rather than guessed at.
+        const settledMs = Date.parse(settled?.settled_at || settled?.exported_at || '');
+        if (!Number.isFinite(reversedMs) || !Number.isFinite(settledMs)) {
+            unsettledReversalTiming += 1;
+            continue;
+        }
+        // A reversal recorded before the payout was authorised was netted
+        // against it at settlement; only one that lands afterwards is money
+        // the owner sent out and had returned.
+        if (reversedMs <= settledMs) continue;
+        if ((at.getTime() - reversedMs) / 86400000 > reversalWindowDays) continue;
+        const amount = Number(record?.amount);
+        reversedAfterSettlement.push({
+            revenue_event_id: settled?.revenue_event_id ?? null,
+            capture_id: captureId,
+            payout_batch_id: settled?.payout_batch_id ?? null,
+            reversal_event_id: record?.event_id ?? null,
+            reversal_type: String(record?.status || 'reversal').toLowerCase(),
+            amount: Number.isFinite(amount) ? Math.abs(amount) : null,
+            currency: String(record?.currency || '').toUpperCase() || null,
+            reversed_at: reversedAt,
+            settled_at: settled?.settled_at ?? settled?.exported_at ?? null
+        });
+    }
+    if (reversedAfterSettlement.length) {
+        const listed = reversedAfterSettlement.map(item =>
+            `${item.capture_id} (batch ${item.payout_batch_id || 'unrecorded'}, ` +
+            `${item.amount ?? '?'} ${item.currency || '?'})`);
+        add('REVENUE_REVERSED_AFTER_SETTLEMENT', `${reversedAfterSettlement.length} settled capture(s) had their payment refunded, reversed or disputed after the payout within ${reversalWindowDays} days: ${listed.join(', ')}. The owner paid out revenue that came back.`, {
+            count: reversedAfterSettlement.length,
+            window_days: reversalWindowDays,
+            unplaced_reversals: unsettledReversalTiming,
+            ledger: ledgerReversals.directory || null,
+            base44: ledgerReversals.base44 || null,
+            reversals: reversedAfterSettlement
         });
     }
 
@@ -1534,6 +1619,8 @@ export function detectSilentFailures({
             reversals: {
                 ledger: ledgerReversals.directory || null,
                 scanned: (ledgerReversals.records || []).length,
+                settled_captures: settledByCapture.size,
+                reversed_after_settlement: reversedAfterSettlement.length,
                 base44: ledgerReversals.base44 || null
             },
             settlement_blocks: {

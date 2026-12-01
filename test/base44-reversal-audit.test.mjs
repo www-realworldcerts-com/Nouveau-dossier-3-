@@ -18,6 +18,7 @@ const CFG = {
         occurredAt: 'occurred_at',
         externalId: 'event_id',
         status: 'status',
+        payoutBatchId: 'payout_batch_id',
         metadata: 'metadata'
     }
 };
@@ -60,6 +61,18 @@ function base44Reversal(overrides = {}) {
             reversal_type: type,
             paypal_refund_id: 'REF-1'
         }
+    };
+}
+
+/** A capture row the settlement daemon marked paid, with the batch that paid it. */
+function settledCapture(overrides = {}) {
+    return {
+        ...base44Capture(),
+        id: 'rev-row-settled',
+        status: 'paid_out',
+        payout_batch_id: 'BATCH-77',
+        settled_at: new Date(NOW.getTime() - 2 * DAY).toISOString(),
+        ...overrides
     };
 }
 
@@ -106,6 +119,7 @@ test('a Base44 reversal row is read in the shape the audit joins on', async () =
     const read = await readBase44RevenueReversals(base44, CFG, { since: new Date(NOW.getTime() - 30 * DAY).toISOString() });
 
     assert.equal(read.records.length, 1, 'the capture row is not a reversal');
+    assert.deepEqual(read.settled_captures, [], 'an unsettled capture is not reported as paid');
     const [entry] = read.records;
     assert.equal(entry.file, 'base44:rev-row-1');
     assert.equal(entry.source, 'base44');
@@ -141,6 +155,70 @@ test('a reversal past the old 5,000-row cap is read, not hidden by the cap', asy
     assert.equal(read.records.length, 1);
     assert.equal(read.records[0].file, 'base44:rev-row-old');
     assert.equal(read.records[0].record.reversal_of, CAPTURE);
+});
+
+test('a reversal on a paid-out capture is a finding naming its batch and amount', async () => {
+    const { base44 } = fakeBase44([
+        base44Reversal({ id: 'rev-row-late', amount: 7 }),
+        settledCapture()
+    ]);
+
+    const read = await readBase44RevenueReversals(base44, CFG);
+    assert.equal(read.settled_captures.length, 1);
+    assert.equal(read.settled_captures[0].payout_batch_id, 'BATCH-77');
+
+    const reversals = mergeRevenueReversals([read], { base44: { status: 'ok' } });
+    const { findings, evidence } = detectSilentFailures(cleanOptions({ reversals }));
+
+    const finding = findings.find(item => item.code === 'REVENUE_REVERSED_AFTER_SETTLEMENT');
+    assert.ok(finding, 'a refund after the payout must be a finding, not only a smaller total');
+    assert.equal(finding.evidence.count, 1);
+    const [entry] = finding.evidence.reversals;
+    assert.equal(entry.capture_id, CAPTURE);
+    assert.equal(entry.payout_batch_id, 'BATCH-77');
+    assert.equal(entry.amount, 7);
+    assert.equal(entry.currency, 'USD');
+    assert.match(finding.detail, /BATCH-77, 7 USD/);
+    assert.equal(evidence.reversals.reversed_after_settlement, 1);
+});
+
+test('a reversal the payout already netted is not reported as returned after it', async () => {
+    const { base44 } = fakeBase44([
+        base44Reversal({
+            id: 'rev-row-early',
+            amount: 7,
+            occurred_at: new Date(NOW.getTime() - 3 * DAY).toISOString()
+        }),
+        settledCapture({ settled_at: new Date(NOW.getTime() - DAY).toISOString() })
+    ]);
+
+    const read = await readBase44RevenueReversals(base44, CFG);
+    const reversals = mergeRevenueReversals([read], { base44: { status: 'ok' } });
+    const { findings } = detectSilentFailures(cleanOptions({ reversals }));
+
+    assert.equal(
+        findings.some(item => item.code === 'REVENUE_REVERSED_AFTER_SETTLEMENT'),
+        false,
+        'money already subtracted at settlement did not come back after it'
+    );
+});
+
+test('a refund after a CSV export counts as returned after settlement', async () => {
+    const { base44 } = fakeBase44([
+        base44Reversal({ id: 'rev-row-late', amount: 7 }),
+        // A manual rail records the export, not settled_at; the batch was
+        // committed before the file existed, so the export is a lower bound.
+        settledCapture({
+            settled_at: null,
+            exported_at: new Date(NOW.getTime() - 2 * DAY).toISOString()
+        })
+    ]);
+
+    const read = await readBase44RevenueReversals(base44, CFG);
+    const reversals = mergeRevenueReversals([read], { base44: { status: 'ok' } });
+    const { findings } = detectSilentFailures(cleanOptions({ reversals }));
+
+    assert.ok(findings.some(item => item.code === 'REVENUE_REVERSED_AFTER_SETTLEMENT'));
 });
 
 test('the same reversal seen in both ledgers is counted once, production first', () => {

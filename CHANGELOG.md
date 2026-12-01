@@ -1,6 +1,21 @@
 # Changelog
 
 ## 2026-11-25
+- A capture refunded, reversed or disputed after it was paid out is now an audit
+  finding. The audit joined reversals only to the fulfilment queue, so a
+  reversal naming a settled row with no delivered line — or one that arrived
+  long after delivery — was invisible: the owner had sent the payout, the buyer
+  had the money back, and the only trace was a smaller ledger total. The Base44
+  reversal read now also collects paid-out captures from the same pass, with
+  the batch that paid them and when it was stamped, and the audit raises
+  `REVENUE_REVERSED_AFTER_SETTLEMENT` (high) for a reversal recorded after that
+  settlement inside the reversal window, naming the capture, payout batch,
+  amount and currency. A reversal recorded before the payout was authorised was
+  netted against it and is not reported; a row settled with neither `settled_at`
+  nor `exported_at` cannot be ordered and is counted in the evidence instead of
+  guessed at. Tests cover a refund after the payout naming its batch, a refund
+  the payout already netted staying quiet, and a refund after a manual CSV
+  export.
 - Net settlement now refuses a reversal recorded in a different currency from
   its capture instead of subtracting it as if it were the capture's currency.
   `reversalOf` dropped the reversal row's currency, so a €20 refund of a $30

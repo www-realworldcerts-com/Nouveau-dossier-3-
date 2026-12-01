@@ -640,6 +640,12 @@ export async function createBase44RevenueReversal(base44, cfg, reversal, { pageS
  * Only rows whose metadata names a capture are reversals; every other revenue
  * row is skipped. `since` bounds the scan to the audit window.
  *
+ * The same pass also collects the captures already paid out, with the batch
+ * that paid them and when it was recorded. A refund that arrives afterwards is
+ * money the owner sent and then had returned, and the batch id is what a
+ * reconciliation against the provider needs; reading both from one scan keeps
+ * the hourly audit at one walk of the ledger.
+ *
  * The ledger is paged to its end like the settlement scan. A fixed row cap here
  * would hide every reversal older than the cap from the silent-failure audit,
  * whose whole job is to notice money that came back on a delivered order — and
@@ -650,11 +656,37 @@ export async function readBase44RevenueReversals(base44, cfg, { pageSize, since 
   const metadataField = cfg.fieldMap.metadata;
   const sinceMs = since ? Date.parse(since) : NaN;
   const records = [];
+  const settledCaptures = new Map();
 
   const { scanned } = await scanRevenueLedger(base44, cfg, {
     pageSize,
-    extraFields: [cfg.fieldMap.occurredAt, cfg.fieldMap.externalId],
+    // `settled_at` and `exported_at` are the daemon's own settlement stamps,
+    // written under those literal names rather than through the field map.
+    extraFields: [
+      cfg.fieldMap.occurredAt,
+      cfg.fieldMap.externalId,
+      cfg.fieldMap.payoutBatchId,
+      "settled_at",
+      "exported_at"
+    ],
     onRow(row) {
+      const status = String(row?.[cfg.fieldMap.status] ?? "").trim().toLowerCase();
+      if (status === "paid_out" || status === "settled") {
+        const settledCapture = captureIds(row, metadataField)[0];
+        if (settledCapture && !settledCaptures.has(settledCapture)) {
+          const settledAmount = Number(row?.[cfg.fieldMap.amount]);
+          settledCaptures.set(settledCapture, {
+            capture_id: settledCapture,
+            revenue_event_id: row?.id ?? null,
+            payout_batch_id: row?.[cfg.fieldMap.payoutBatchId] ?? null,
+            amount: Number.isFinite(settledAmount) ? settledAmount : null,
+            currency: normalizeCurrency(row?.[cfg.fieldMap.currency]),
+            settled_at: row?.settled_at ?? null,
+            exported_at: row?.exported_at ?? null
+          });
+        }
+      }
+
       const meta = (metadataField ? row?.[metadataField] : null) ?? {};
       const captureId = String(meta.reversal_of ?? "").trim();
       if (!captureId) return;
@@ -687,7 +719,12 @@ export async function readBase44RevenueReversals(base44, cfg, { pageSize, since 
     }
   });
 
-  return { directory: `base44:${cfg.entityName}`, records, scanned };
+  return {
+    directory: `base44:${cfg.entityName}`,
+    records,
+    settled_captures: [...settledCaptures.values()],
+    scanned
+  };
 }
 
 export async function createBase44RevenueEventIdempotent(base44, cfg, event, { dryRun } = {}) {

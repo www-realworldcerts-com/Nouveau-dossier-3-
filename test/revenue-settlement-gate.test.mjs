@@ -5,6 +5,7 @@ import path from 'node:path';
 import test from 'node:test';
 
 import {
+    REVERSAL_SCAN_MARGIN_MS,
     authorizeRevenueSettlement,
     readReversalTotals,
     settlementEvidenceProof,
@@ -277,6 +278,45 @@ test('one ledger scan totals the reversals of every capture', async t => {
     assert.equal(scanned, rows.length);
     assert.deepEqual(totals.get(CAPTURE), { total: 15, count: 3, currencies: ['USD'] });
     assert.deepEqual(totals.get(OTHER_CAPTURE), { total: 9, count: 1, currencies: ['USD'] });
+});
+
+test('a late-written reversal is still counted when the scan is bounded by the capture', async () => {
+    const captureCreated = Date.now() - 40 * 86400000;
+    const rows = [
+        // Recorded a moment ago for a capture forty days old: a reversal row is
+        // written after the capture, so a created_date bound still keeps it.
+        { ...reversalRow({ amount: 7 }), created_date: new Date(Date.now() - 3600000).toISOString() },
+        // The ledger's tail is far older than the bound; it cannot name this
+        // capture and does not need reading.
+        ...Array.from({ length: 1200 }, (_, i) => ({
+            id: `old-row-${i}`,
+            amount: 5,
+            currency: 'USD',
+            status: 'VERIFIED',
+            created_date: new Date(captureCreated - 20 * 86400000 - i * 1000).toISOString(),
+            metadata: {}
+        }))
+    ];
+    let listCalls = 0;
+    const base44 = {
+        asServiceRole: {
+            entities: {
+                RevenueEvent: {
+                    list: async (_sort, limit = 50, offset = 0) => {
+                        listCalls += 1;
+                        return rows.slice(offset, offset + limit);
+                    }
+                }
+            }
+        }
+    };
+
+    const { totals } = await readReversalTotals(base44, CFG, {
+        notBefore: new Date(captureCreated - REVERSAL_SCAN_MARGIN_MS).toISOString()
+    });
+
+    assert.equal(totals.get(CAPTURE).total, 7, 'the late row is still a reversal of this capture');
+    assert.ok(listCalls <= 2, `the bounded scan read ${listCalls} pages instead of the whole ledger`);
 });
 
 test('a reversal past the old row cap is still found instead of freezing every payout', async t => {

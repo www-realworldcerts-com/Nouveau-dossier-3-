@@ -1421,6 +1421,75 @@ test('a batch reads the reversal ledger once for all of its rows', async () => {
         'a row paid in full carries no net/gross rewrite');
 });
 
+test('a batch only reads reversal rows back to its oldest capture', async () => {
+    resetStop();
+    resetClaims();
+    fs.rmSync(exportsDir, { recursive: true, force: true });
+    fs.mkdirSync(exportsDir, { recursive: true });
+    const capture = '5O190127TN364715T';
+    const proof = {
+        verification_proof: {
+            type: 'paypal_capture',
+            psp_id: capture,
+            amount: 19,
+            currency: 'USD',
+            timestamp: hoursAgo(48)
+        }
+    };
+    const rows = [
+        // Written a moment ago for a capture two days old: a reversal can be
+        // written long after the money moved, so the bound is the capture's own
+        // row, never the reversal's date.
+        {
+            id: 'rev-scan-late',
+            amount: -7,
+            currency: 'USD',
+            status: 'VERIFIED',
+            settled: false,
+            paid_out: false,
+            created_at: hoursAgo(1),
+            created_date: hoursAgo(1),
+            occurred_at: hoursAgo(1),
+            metadata: { reversal_of: capture, reversal_type: 'refunded' }
+        },
+        revenueEvent('evt-bound-1', 19, proof),
+        // The ledger's tail is older than any capture in this batch.
+        ...Array.from({ length: 1200 }, (_, i) => ({
+            id: `old-row-${i}`,
+            amount: 5,
+            currency: 'USD',
+            status: 'VERIFIED',
+            settled: true,
+            paid_out: true,
+            created_date: hoursAgo(24 * 90 + i),
+            occurred_at: hoursAgo(24 * 90 + i),
+            metadata: {}
+        }))
+    ];
+    writeStore({ revenueEvents: [revenueEvent('evt-bound-1', 19, proof)] });
+
+    let listCalls = 0;
+    const client = {
+        asServiceRole: {
+            entities: {
+                RevenueEvent: {
+                    filter: async (predicate = {}) =>
+                        rows.filter(row => !predicate?.id || row.id === predicate.id),
+                    list: async (_sort, limit = 50, offset = 0) => {
+                        listCalls += 1;
+                        return rows.slice(offset, offset + limit);
+                    }
+                }
+            }
+        }
+    };
+
+    await daemon.performSettlementCycle({ base44: client });
+
+    assert.ok(listCalls <= 2, `the bounded scan read ${listCalls} pages of a 1,202-row ledger`);
+    assert.match(csvText(), /,12,USD,/, 'the late reversal is still subtracted');
+});
+
 test('a capture refunded before settlement is exported net of the refund', async () => {
     resetStop();
     resetClaims();

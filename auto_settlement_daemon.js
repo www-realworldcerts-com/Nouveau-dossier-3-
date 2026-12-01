@@ -11,6 +11,7 @@ import {
 } from './src/owner-directive.mjs';
 import { buildBase44Client } from './src/base44-client.mjs';
 import {
+  REVERSAL_SCAN_MARGIN_MS,
   authorizeRevenueSettlement,
   getRevenueConfigFromEnv,
   readReversalTotals,
@@ -1100,7 +1101,18 @@ async function processRailBatch(rail, events, currency, base44Client = null) {
   // unset and each row's own lookup refuses it rather than paying gross.
   let reversalTotals;
   try {
-    reversalTotals = (await readReversalTotals(base44, revenueConfig)).totals;
+    // A reversal cannot predate the capture it names, so the batch's oldest
+    // row bounds the scan: everything older cannot hold one of these reversals
+    // and does not need reading every cycle.
+    const oldestCaptureMs = events.reduce((oldest, event) => {
+      const ms = Date.parse(event?.created_date ?? event?.[revenueConfig.fieldMap.occurredAt] ?? "");
+      return Number.isFinite(ms) && (oldest == null || ms < oldest) ? ms : oldest;
+    }, null);
+    reversalTotals = (await readReversalTotals(base44, revenueConfig, {
+      notBefore: oldestCaptureMs == null
+        ? null
+        : new Date(oldestCaptureMs - REVERSAL_SCAN_MARGIN_MS).toISOString()
+    })).totals;
   } catch (error) {
     console.error(`⚠️ Reversal totals unreadable for this batch, checking rows individually: ${error.message}`);
   }

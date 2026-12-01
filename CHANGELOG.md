@@ -1,6 +1,19 @@
 # Changelog
 
 ## 2026-11-25
+- The settlement and audit reversal scans no longer read the whole ledger. A
+  reversal row cannot be written before the capture it names, and the ledger is
+  ordered by `created_date`, so the settlement cycle bounds its totals scan at
+  the oldest capture in the batch, the gate's per-capture fallback at its own
+  row, and the hourly audit at its reversal window, each less a two-day margin
+  for clock skew and a webhook retried days later. The scan stops at the first
+  page whose newest row is older than the bound instead of walking to the end,
+  and a row written late for an older capture stays inside the bound because
+  its own date is recent. Tests read a 1,202-row ledger in two pages for both
+  the batch and the audit, and assert a reversal written today for a
+  forty-day-old capture is still counted. The post-settlement join sees payouts
+  recorded inside the scanned range, so a refund of a payout far older than the
+  reversal window is no longer joined to it.
 - A capture refunded, reversed or disputed after it was paid out is now an audit
   finding. The audit joined reversals only to the fulfilment queue, so a
   reversal naming a settled row with no delivered line — or one that arrived

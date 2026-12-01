@@ -357,11 +357,25 @@ function roundMoney(value) {
 }
 
 /**
- * One pass over the whole revenue ledger, newest first, calling `onRow` for each
+ * How far before a capture's own row a reversal naming it can still be written.
+ *
+ * A reversal cannot predate the capture it names, so a scan that looks for the
+ * reversals of a known capture does not need rows older than that capture. The
+ * margin covers clock skew between a provider event and Base44's own
+ * `created_date`, and a webhook retried days later — the row is still written
+ * after the capture, so it stays inside the bound.
+ */
+export const REVERSAL_SCAN_MARGIN_MS = 2 * 86400000;
+
+/**
+ * One pass over the revenue ledger, newest first, calling `onRow` for each
  * distinct row.
  *
  * `metadata.reversal_of` is not a column the entity can filter on, so the whole
- * ledger is paged to its end. Stopping at a fixed row cap would be worse than
+ * ledger is paged to its end unless `notBefore` bounds it: the rows are ordered
+ * by `created_date`, and a caller that knows the oldest capture it cares about
+ * passes that time (less the margin) so the scan stops instead of walking rows
+ * that cannot name it. Stopping at a fixed row cap would be worse than
  * slow: once the ledger outgrew it, every settlement would look unprovable and
  * payouts would stop altogether. Only a read that actually fails is unprovable.
  * Rows are de-duplicated by id because new rows arriving during the scan shift
@@ -371,12 +385,14 @@ function roundMoney(value) {
  * the row it wanted has no reason to read on — and `extraFields` adds ledger
  * columns to the projection when the caller needs more than the scan reads.
  */
-async function scanRevenueLedger(base44, cfg, { pageSize = 500, extraFields = [], onRow } = {}) {
+async function scanRevenueLedger(base44, cfg, { pageSize = 500, extraFields = [], notBefore = null, onRow } = {}) {
   if (!base44) throw new Error("Base44 client not configured (missing BASE44_APP_ID / BASE44_SERVICE_TOKEN)");
 
   const entity = base44.asServiceRole.entities[cfg.entityName];
+  const notBeforeMs = notBefore ? Date.parse(notBefore) : NaN;
   const fields = [
     "id",
+    "created_date",
     cfg.fieldMap.amount,
     cfg.fieldMap.currency,
     cfg.fieldMap.status,
@@ -391,6 +407,17 @@ async function scanRevenueLedger(base44, cfg, { pageSize = 500, extraFields = []
   while (true) {
     const page = await entity.list("-created_date", pageSize, offset, fields);
     if (!Array.isArray(page) || page.length === 0) break;
+
+    // The page is ordered newest first. When every row on it carries a date and
+    // even the newest is older than the bound, this page and every later one
+    // are older than it, so nothing further can name a capture inside the
+    // bound. A page with an undated row is read rather than assumed old.
+    if (Number.isFinite(notBeforeMs)) {
+      const dated = page
+        .map(row => Date.parse(row?.created_date || ""))
+        .filter(Number.isFinite);
+      if (dated.length === page.length && Math.max(...dated) < notBeforeMs) break;
+    }
 
     let fresh = 0;
     let stopped = false;
@@ -478,15 +505,16 @@ function reversalOf(row, cfg) {
  * `readReversalTotals` once and pass the map to the gate, so one cycle does not
  * scan the whole ledger once per claim.
  */
-export async function readCaptureReversals(base44, cfg, captureId, { pageSize = 500 } = {}) {
+export async function readCaptureReversals(base44, cfg, captureId, { pageSize = 500, notBefore = null } = {}) {
   const id = String(captureId ?? "").trim();
-  if (!id) return { total: 0, count: 0, scanned: 0 };
+  if (!id) return { total: 0, count: 0, currencies: [], scanned: 0 };
 
   let total = 0;
   let count = 0;
   const currencies = new Set();
   const { scanned } = await scanRevenueLedger(base44, cfg, {
     pageSize,
+    notBefore,
     onRow(row) {
       const reversal = reversalOf(row, cfg);
       if (!reversal || reversal.captureId !== id) return;
@@ -507,10 +535,11 @@ export async function readCaptureReversals(base44, cfg, captureId, { pageSize = 
  * times per cycle. The gate falls back to its own single-capture read when it is
  * given no map, so a caller that settles one row still works.
  */
-export async function readReversalTotals(base44, cfg, { pageSize = 500 } = {}) {
+export async function readReversalTotals(base44, cfg, { pageSize = 500, notBefore = null } = {}) {
   const totals = new Map();
   const { scanned } = await scanRevenueLedger(base44, cfg, {
     pageSize,
+    notBefore,
     onRow(row) {
       const reversal = reversalOf(row, cfg);
       if (!reversal) return;
@@ -657,9 +686,15 @@ export async function readBase44RevenueReversals(base44, cfg, { pageSize, since 
   const sinceMs = since ? Date.parse(since) : NaN;
   const records = [];
   const settledCaptures = new Map();
+  // `since` filters on when the money moved; the ledger is ordered by when the
+  // row was written, which is the same time or later. A reversal inside the
+  // window therefore sits at or after `since`, so the hourly audit can stop
+  // reading rows older than the window start (less the margin).
+  const notBeforeMs = Number.isFinite(sinceMs) ? sinceMs - REVERSAL_SCAN_MARGIN_MS : NaN;
 
   const { scanned } = await scanRevenueLedger(base44, cfg, {
     pageSize,
+    notBefore: Number.isFinite(notBeforeMs) ? new Date(notBeforeMs).toISOString() : null,
     // `settled_at` and `exported_at` are the daemon's own settlement stamps,
     // written under those literal names rather than through the field map.
     extraFields: [
@@ -893,7 +928,16 @@ async function decideRevenueSettlement(base44, cfg, { revenueEventId, reversalTo
     };
   } else {
     try {
-      reversals = await readCaptureReversals(base44, cfg, verification.psp_id);
+      // A reversal cannot predate the capture, so this row cannot be named by
+      // one written before it (less the margin). Without that bound every
+      // fallback read walked the whole ledger, and a failed batch read made
+      // every row do it.
+      const capturedMs = Date.parse(row.created_date ?? row[cfg.fieldMap.occurredAt] ?? "");
+      reversals = await readCaptureReversals(base44, cfg, verification.psp_id, {
+        notBefore: Number.isFinite(capturedMs)
+          ? new Date(capturedMs - REVERSAL_SCAN_MARGIN_MS).toISOString()
+          : null
+      });
     } catch (err) {
       return {
         ok: false,

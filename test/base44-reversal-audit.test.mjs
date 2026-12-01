@@ -157,6 +157,28 @@ test('a reversal past the old 5,000-row cap is read, not hidden by the cap', asy
     assert.equal(read.records[0].record.reversal_of, CAPTURE);
 });
 
+test('the audit stops paging before rows older than its window', async () => {
+    const { base44, calls } = fakeBase44([
+        base44Reversal({ id: 'rev-row-in-window' }),
+        // Rows older than the window cannot hold a reversal inside it, so the
+        // hourly audit must not read this tail.
+        ...Array.from({ length: 1200 }, (_, i) => ({
+            ...base44Capture(),
+            id: `rev-row-old-${i}`,
+            created_date: new Date(NOW.getTime() - 90 * DAY - i).toISOString(),
+            occurred_at: new Date(NOW.getTime() - 90 * DAY).toISOString()
+        }))
+    ]);
+
+    const read = await readBase44RevenueReversals(base44, CFG, {
+        since: new Date(NOW.getTime() - 30 * DAY).toISOString()
+    });
+
+    assert.equal(read.records.length, 1);
+    assert.equal(read.records[0].file, 'base44:rev-row-in-window');
+    assert.ok(calls.length <= 2, `the bounded audit read ${calls.length} pages instead of the whole ledger`);
+});
+
 test('a reversal on a paid-out capture is a finding naming its batch and amount', async () => {
     const { base44 } = fakeBase44([
         base44Reversal({ id: 'rev-row-late', amount: 7 }),

@@ -42,6 +42,15 @@ export const SETTLEMENT_EVIDENCE_AMOUNT_MISMATCH = 'evidence_amount_mismatch';
  */
 export const SETTLEMENT_DAEMON_ERROR = 'daemon_error';
 /**
+ * Revenue the settlement daemon deliberately did not settle: a currency no
+ * owner account receives, a row whose proof contradicts its currency, or a
+ * batch waiting for manual approval. No payout failed — the row is simply held —
+ * but a hold only in console and memory was invisible on a serverless host, so
+ * it is recorded here and the audit raises it until the row settles or the hold
+ * is closed.
+ */
+export const SETTLEMENT_HELD = 'held';
+/**
  * Daemon-health lines are keyed on the daemon, not a revenue row: repeated
  * failures collapse into one open line and a clean cycle can close it.
  */
@@ -179,6 +188,57 @@ export function readSettlementBlocks(root = process.cwd(), { env = process.env }
         }
     }
     return { path: file, records };
+}
+
+/**
+ * Write the holds a settlement cycle decided on, and close the ones it no longer
+ * holds.
+ *
+ * The log is append-only and the latest line per key wins, so a hold is written
+ * only when it changed: an unchanged hold would otherwise append a line every
+ * cycle. Keys are the revenue row for a refused row and `batch:<key>` for a
+ * batch waiting for approval; a hold whose key is absent from this cycle's set
+ * is closed, which is what stops a finding from outliving the condition.
+ * Never throws: a log that cannot be written is returned as an error for the
+ * caller to report, so a frozen disk cannot halt settlement.
+ */
+export function flushSettlementHolds(root = process.cwd(), records = [], env = process.env) {
+    const file = settlementBlockLogPath(root, env);
+    const latest = new Map();
+    for (const line of readSettlementBlocks(root, { env }).records) {
+        const key = line?.key || settlementBlockKey(line);
+        if (key) latest.set(key, line);
+    }
+
+    const held = new Map();
+    const errors = [];
+    let written = 0;
+    let closed = 0;
+
+    for (const record of Array.isArray(records) ? records : []) {
+        const key = settlementBlockKey(record);
+        if (!key) continue;
+        held.set(key, record);
+        const last = latest.get(key);
+        if (last?.outcome === SETTLEMENT_HELD && last.reason === record.reason) continue;
+        const result = append(root, { ...record, key, outcome: SETTLEMENT_HELD }, env);
+        if (result.recorded) written += 1;
+        else errors.push(`the hold on ${key} could not be written (${result.reason || result.error || 'unknown'})`);
+    }
+
+    for (const [key, line] of latest) {
+        if (line?.outcome !== SETTLEMENT_HELD || held.has(key)) continue;
+        const result = append(root, {
+            key,
+            at: new Date().toISOString(),
+            outcome: SETTLEMENT_SETTLED,
+            reason: 'no longer held'
+        }, env);
+        if (result.recorded) closed += 1;
+        else errors.push(`the hold on ${key} could not be closed (${result.reason || result.error || 'unknown'})`);
+    }
+
+    return { path: file, written, closed, errors, held: [...held.keys()] };
 }
 
 /** The latest line per revenue row, keeping only rows left blocked. */

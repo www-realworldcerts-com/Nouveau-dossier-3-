@@ -1,6 +1,21 @@
 # Changelog
 
 ## 2026-11-25
+- Revenue the daemon refuses to settle is now a settlement finding and daemon
+  health, not a console line. A row with no payable owner account, a missing or
+  mismatched currency, and a batch waiting for manual approval reached only
+  `console.error` and the in-memory error list, which the payout sentinel never
+  reads — and an unapproved batch was not persisted anywhere at all (no claim is
+  written until it is approved), so stranded revenue looked exactly like an idle
+  daemon. Every cycle now writes the holds it decided on to
+  `data/resilience/settlement-blocks.ndjson` as a `held` line, keyed by revenue
+  row or `batch:<key>`, and closes the ones it no longer holds; the audit reads
+  those lines as `REVENUE_SETTLEMENT_HELD` (never as a blocked payout) and
+  `getDaemonHealth().held_revenue` lists the same rows with their reason,
+  amount, currency and detail. Tests cover a euro row held for want of a payable
+  account (finding line, health entry, and the hold closing once the row leaves
+  the queue) and a batch above its ceiling held for approval with its batch id,
+  amount and rows, writing no export and no claim.
 - A BANK_WIRE or PAYONEER export that bounces after it was confirmed now has a
   return path. Those rails end at a CSV a human uploads, and once
   `--confirm-payout` marked the rows `paid_out` nothing looked at them again: a

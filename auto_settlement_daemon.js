@@ -18,6 +18,7 @@ import {
 import { normalizeCurrency } from './src/financial/currency.mjs';
 import { revenueVerificationProof } from './src/real/revenue-verification.mjs';
 import {
+  flushSettlementHolds,
   recordSettlementCycleOk,
   recordSettlementDaemonError
 } from './src/resilience/settlement-blocks.mjs';
@@ -237,6 +238,31 @@ class SettlementState {
     this.totalSettled = 0;
     this.settlementCount = 0;
     this.errors = [];
+    // Revenue this cycle decided not to settle. It is persisted to the
+    // settlement log when the cycle ends and exposed in health, because a hold
+    // that exists only in this array is invisible to the payout sentinel.
+    this.held = new Map();
+    this.holdCycle = false;
+  }
+
+  beginHoldCycle() {
+    this.held.clear();
+    this.holdCycle = true;
+  }
+
+  /** Record that this cycle is holding a revenue row or a batch. */
+  hold(key, record = {}) {
+    const id = String(key ?? '').trim();
+    if (!id) return;
+    this.held.set(id, { ...record, key: id });
+  }
+
+  heldRecords() {
+    return [...this.held.values()];
+  }
+
+  endHoldCycle() {
+    this.holdCycle = false;
   }
 
   markCheck() {
@@ -436,6 +462,11 @@ export async function performSettlementCycle({ revenueEntity = null } = {}) {
     const readyEvents = (await fetchReadyForSettlement({ entity: revenueEntity }))
       .filter(event => !claims.claimedEventIds.has(String(event.id)));
 
+    // From here the cycle knows the queue, so the holds it records replace the
+    // previous cycle's set. A cycle that fails before this leaves old holds
+    // untouched: it did not decide anything about the revenue.
+    state.beginHoldCycle();
+
     if (readyEvents.length === 0) {
       console.log('✅ No events ready for settlement');
       return;
@@ -466,6 +497,18 @@ export async function performSettlementCycle({ revenueEntity = null } = {}) {
     console.error('❌ Settlement cycle error:', error);
     reportSettlementFailure(error, { phase: 'cycle' });
   } finally {
+    // Persist what this cycle held, and close holds it no longer holds, in the
+    // log the audit reads. A failure to write is reported but never throws out
+    // of a cycle that may already have paid something.
+    if (state.holdCycle) {
+      const flushed = flushSettlementHolds(process.cwd(), state.heldRecords());
+      for (const message of flushed.errors) {
+        process.stderr.write(`FINDING REVENUE_SETTLEMENT_HELD [high] ${message}\n`);
+        state.addError(new Error(message));
+      }
+      state.endHoldCycle();
+    }
+
     // A cycle that ran without a cycle or batch failure closes the daemon line,
     // so the sentinel's finding follows the daemon instead of staying red once
     // it recovers. A halted (emergency-stop) cycle returns before this.
@@ -947,6 +990,13 @@ function groupEventsByRail(events) {
       const message = `CURRENCY_MISSING: ${event.id} (${event.amount}) has no usable currency code; left unsettled`;
       console.error(`❌ ${message}`);
       state.addError(new Error(message));
+      state.hold(`revenue:${event.id}`, {
+        revenue_event_id: event.id,
+        amount: event.amount,
+        currency: null,
+        reason: 'CURRENCY_MISSING',
+        detail: 'the row has no usable currency code'
+      });
       continue;
     }
 
@@ -957,6 +1007,13 @@ function groupEventsByRail(events) {
       const message = `CURRENCY_MISMATCH: ${event.id} cannot be paid as ${currency}: ${mismatch}; left unsettled`;
       console.error(`❌ ${message}`);
       state.addError(new Error(message));
+      state.hold(`revenue:${event.id}`, {
+        revenue_event_id: event.id,
+        amount: event.amount,
+        currency,
+        reason: 'CURRENCY_MISMATCH',
+        detail: mismatch
+      });
       continue;
     }
 
@@ -969,6 +1026,13 @@ function groupEventsByRail(events) {
       const message = `NO_PAYABLE_OWNER_ACCOUNT: ${event.id} (${event.amount} ${currency}) has no owner account this daemon can pay; left unsettled`;
       console.error(`❌ ${message}`);
       state.addError(new Error(message));
+      state.hold(`revenue:${event.id}`, {
+        revenue_event_id: event.id,
+        amount: event.amount,
+        currency,
+        reason: 'NO_PAYABLE_OWNER_ACCOUNT',
+        detail: `no owner account can pay ${currency}`
+      });
       continue;
     }
 
@@ -978,6 +1042,26 @@ function groupEventsByRail(events) {
   }
 
   return [...batches.values()];
+}
+
+/**
+ * Record a batch that was built but waits for a human to approve it.
+ *
+ * An unapproved batch was never persisted anywhere — no claim is written until
+ * it is approved — so its revenue looked idle to every health signal and the
+ * audit. The hold names the batch, its rows, amount and currency so the
+ * operator knows what to approve.
+ */
+function holdBatchForApproval(batch, amount, detail) {
+  state.hold(`batch:${batch.batch_key}`, {
+    batch_id: batch.batch_id,
+    rail: batch.rail,
+    amount,
+    currency: batch.currency,
+    reason: 'MANUAL_APPROVAL_REQUIRED',
+    detail,
+    rows: batch.revenue_event_ids ?? []
+  });
 }
 
 /**
@@ -1041,6 +1125,7 @@ async function processRailBatch(rail, events, currency) {
   console.log(`💰 Batch amount: ${totalAmount.toFixed(2)} ${batch.currency}, current threshold: ${currentThreshold ?? 'none'}`);
 
   if (currentThreshold === null) {
+    holdBatchForApproval(batch, totalAmount, `no auto-approve ceiling is configured for ${batch.currency}`);
     console.log(`⏳ Batch requires manual approval (${totalAmount.toFixed(2)} ${batch.currency}): no auto-approve ceiling is configured for ${batch.currency}`);
     return; // Wait for manual approval
   }
@@ -1049,6 +1134,7 @@ async function processRailBatch(rail, events, currency) {
     console.log(`✅ Auto-approving batch (${totalAmount.toFixed(2)} ${batch.currency})`);
     await approveBatch(batch.batch_id);
   } else {
+    holdBatchForApproval(batch, totalAmount, `the batch is above the ${currentThreshold} ${batch.currency} auto-approve ceiling`);
     console.log(`⏳ Batch requires manual approval (${totalAmount.toFixed(2)} ${batch.currency})`);
     return; // Wait for manual approval
   }
@@ -1753,6 +1839,21 @@ export function getDaemonHealth() {
           exported_at: claim.closed_at
         }))
     },
+    // Revenue this cycle deliberately did not settle: a row with no payable
+    // account, a currency the row and its proof disagree about, or a batch
+    // waiting for approval. The same set is written to the settlement log, so
+    // the audit raises it on a host where nobody reads the daemon's console.
+    held_revenue: state.heldRecords().map(record => ({
+      key: record.key,
+      revenue_event_id: record.revenue_event_id ?? null,
+      batch_id: record.batch_id ?? null,
+      rail: record.rail ?? null,
+      amount: record.amount ?? null,
+      currency: record.currency ?? null,
+      reason: record.reason ?? null,
+      detail: record.detail ?? null,
+      rows: record.rows ?? []
+    })),
     owner_accounts: Object.keys(OWNER_ACCOUNTS).map(key => ({
       type: key,
       enabled: OWNER_ACCOUNTS[key].enabled,

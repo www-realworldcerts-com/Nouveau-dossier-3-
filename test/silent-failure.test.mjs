@@ -959,6 +959,38 @@ test('the CLI records a blocked checkout gate from CHECKOUT_HEALTH_URL', async (
     assert.match(finding.detail, /CHECKOUT_ATTEMPT_STORE_INSTANCE_LOCAL/);
 });
 
+test('held revenue is its own finding, not a blocked payout', () => {
+    const { findings } = detectSilentFailures({
+        now: NOW,
+        ...cleanOptions({
+            payoutClaims: { path: 'claims', claims: [], error: null },
+            settlementBlocks: {
+                path: 'settlement-blocks.ndjson',
+                records: [{
+                    key: 'rev-held-1',
+                    outcome: 'held',
+                    reason: 'NO_PAYABLE_OWNER_ACCOUNT',
+                    revenue_event_id: 'rev-held-1',
+                    amount: 19,
+                    currency: 'EUR',
+                    detail: 'no owner account can pay EUR',
+                    at: new Date(NOW.getTime() - 2 * 3600000).toISOString()
+                }]
+            }
+        })
+    });
+
+    const codes = findings.map(finding => finding.code);
+    assert.ok(codes.includes('REVENUE_SETTLEMENT_HELD'), codes.join(', '));
+    assert.ok(!codes.includes('REVENUE_SETTLEMENT_BLOCKED'), 'no payout failed for a held row');
+
+    const finding = findings.find(item => item.code === 'REVENUE_SETTLEMENT_HELD');
+    assert.match(finding.detail, /rev-held-1/);
+    assert.match(finding.detail, /NO_PAYABLE_OWNER_ACCOUNT/);
+    assert.equal(finding.evidence.holds[0].currency, 'EUR');
+    assert.equal(finding.evidence.holds[0].detail, 'no owner account can pay EUR');
+});
+
 test('a healthy webhook probe adds no finding', () => {
     const probes = [{ url: 'https://host/api/webhooks/paypal', status: 400, verdict: 'reachable', ok: true }];
     const { findings } = detectSilentFailures({ now: NOW, ...cleanOptions({ webhookProbes: probes }) });

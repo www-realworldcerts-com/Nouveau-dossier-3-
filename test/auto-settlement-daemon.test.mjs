@@ -1295,6 +1295,69 @@ test('a failed rail batch is written with its rail, not only to health', async (
     assert.equal(failure.rail, 'PAYONEER');
 });
 
+test('a row the daemon cannot pay is held in the log the audit reads, and in health', async () => {
+    resetStop();
+    resetClaims();
+    fs.rmSync(exportsDir, { recursive: true, force: true });
+    fs.mkdirSync(exportsDir, { recursive: true });
+    writeEvents([eurRevenueEvent('evt-held-eur-1', 19)]);
+
+    await daemon.performSettlementCycle();
+
+    const [held] = daemon.getDaemonHealth().held_revenue;
+    assert.equal(held.reason, 'NO_PAYABLE_OWNER_ACCOUNT');
+    assert.equal(held.revenue_event_id, 'evt-held-eur-1');
+    assert.equal(held.amount, 19);
+    assert.equal(held.currency, 'EUR');
+    assert.match(held.detail, /EUR/);
+
+    const [line] = readSettlementBlocks(tmp, { env: process.env }).records
+        .filter(record => record.key === 'evt-held-eur-1');
+    assert.equal(line.outcome, 'held', 'the hold is where the sentinel can see it');
+    assert.equal(line.reason, 'NO_PAYABLE_OWNER_ACCOUNT');
+
+    // The row leaves the queue (here: quarantined), so the hold is closed on the
+    // next cycle rather than outliving the condition it described.
+    writeEvents([eurRevenueEvent('evt-held-eur-1', 19, { status: 'QUARANTINED' })]);
+    await daemon.performSettlementCycle();
+
+    assert.deepEqual(daemon.getDaemonHealth().held_revenue, []);
+    const latest = readSettlementBlocks(tmp, { env: process.env }).records
+        .filter(record => record.key === 'evt-held-eur-1')
+        .at(-1);
+    assert.equal(latest.outcome, 'settled');
+    assert.equal(latest.reason, 'no longer held');
+});
+
+test('a batch waiting for manual approval is held instead of looking idle', async () => {
+    resetStop();
+    resetClaims();
+    fs.rmSync(exportsDir, { recursive: true, force: true });
+    fs.mkdirSync(exportsDir, { recursive: true });
+    // Above the default USD auto-approve ceiling, so the batch is built and then
+    // waits for a human — the state that used to be reported only to console.
+    writeEvents([revenueEvent('evt-held-approval-1', 6000)]);
+
+    await daemon.performSettlementCycle();
+
+    const [held] = daemon.getDaemonHealth().held_revenue;
+    assert.equal(held.reason, 'MANUAL_APPROVAL_REQUIRED');
+    assert.equal(held.amount, 6000);
+    assert.equal(held.currency, 'USD');
+    assert.deepEqual(held.rows, ['evt-held-approval-1']);
+    assert.match(held.detail, /ceiling/);
+    assert.match(held.batch_id, /^BATCH_BANK_WIRE_[0-9a-f]{24}$/);
+
+    assert.deepEqual(exportFiles(), [], 'an unapproved batch writes no instruction');
+    assert.deepEqual(claims(), [], 'and no claim, so only the hold records it');
+
+    const [line] = readSettlementBlocks(tmp, { env: process.env }).records
+        .filter(record => record.key === held.key);
+    assert.equal(line.outcome, 'held');
+    assert.equal(line.reason, 'MANUAL_APPROVAL_REQUIRED');
+    assert.equal(line.batch_id, held.batch_id);
+});
+
 test('a persisted stop survives a restart and refuses --once until it is cleared', async () => {
     resetClaims();
     fs.rmSync(exportsDir, { recursive: true, force: true });

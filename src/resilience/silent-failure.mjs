@@ -25,6 +25,7 @@ import {
     SETTLEMENT_DAEMON_ERROR,
     SETTLEMENT_EVIDENCE_AMOUNT_MISMATCH,
     SETTLEMENT_EVIDENCE_UNBOUND,
+    SETTLEMENT_HELD,
     openSettlementBlocks,
     readSettlementBlocks
 } from './settlement-blocks.mjs';
@@ -270,6 +271,19 @@ export const FINDING_CATALOG = {
         verification: 'Each listed batch has a paid or not-sent resolution, and the next audit reports no PAYOUT_EXPORT_UNCONFIRMED finding.',
         owner_action: 'Compare the listed export files with the owner account, then confirm or close each batch.',
         sla_hours: 24
+    },
+    REVENUE_SETTLEMENT_HELD: {
+        domain: 'revenue',
+        severity: 'high',
+        title: 'The settlement daemon is holding revenue instead of paying it',
+        impact: 'Verified revenue is sitting in the settlement queue while the daemon refuses to pay it: no owner account can receive its currency, the row and its verification proof name different currencies, or the batch is waiting for manual approval. Nothing failed loudly — the row is simply never selected again — so the revenue looks outstanding while no payment is even being attempted.',
+        containment: 'Do not force the row through by relabelling its currency or by editing a paid row; hold it until the account or the row is correct, because a payout built on the wrong currency pays the wrong money.',
+        obligation: 'Decide for each held row or batch whether the destination must be corrected, the row re-recorded, or the batch approved, then let settlement run.',
+        remedy: 'Read the reason on each listed hold. `NO_PAYABLE_OWNER_ACCOUNT` means no owner account can receive that currency: add the currency to the correct account in the recipient registry only after confirming that account receives it, or correct the row. `CURRENCY_MISMATCH` means the ledger and its verification proof disagree: reconcile the row against the provider capture and re-record it, never change one field to match the other. `MANUAL_APPROVAL_REQUIRED` means the batch is above its auto-approve ceiling or its currency has no ceiling: set `AUTO_APPROVE_THRESHOLD_<CCY>` (with `_ABOVE_USD=1` if it exceeds the dollar tier) or approve the transfer on purpose. The hold closes on the next cycle that can settle the row.',
+        mitigation: 'Every cycle writes the holds it decided on to `data/resilience/settlement-blocks.ndjson` and closes the ones it no longer holds, and daemon health lists the same set, so a held row cannot exist only in a console line or an in-memory array.',
+        verification: 'Every listed row is settled or has a recorded decision, no hold remains open in the settlement log, and the next audit reports no REVENUE_SETTLEMENT_HELD finding.',
+        owner_action: 'Check each held row or batch against the owner accounts, its verified capture and the approval ceilings, then correct the cause or approve the batch.',
+        sla_hours: 48
     },
     PAYOUT_RETURNED_UNRESOLVED: {
         domain: 'revenue',
@@ -1069,6 +1083,10 @@ export function detectSilentFailures({
             error: record.error || null,
             webhook_event_id: record.webhook_event_id || null,
             source: record.source || null,
+            detail: record.detail || null,
+            amount: record.amount ?? null,
+            currency: record.currency || null,
+            rows: Array.isArray(record.rows) ? record.rows : [],
             blocked_at: blockedAt,
             age_hours: Number.isFinite(blockedMs) ? round((at.getTime() - blockedMs) / 3600000) : null
         };
@@ -1273,10 +1291,45 @@ export function detectSilentFailures({
         );
     }
 
+    // Revenue the daemon built or considered but did not settle: a currency no
+    // owner account receives, a row whose proof names another currency, or a
+    // batch waiting for manual approval. No payout failed, so this is not a
+    // blocked settlement: the revenue is simply held, and it stays held until
+    // the row settles or the daemon stops holding it.
+    const heldRevenue = openSettlements
+        .filter(row => row.outcome === SETTLEMENT_HELD)
+        .map(row => ({
+            key: row.revenue_event_id || row.batch_id || null,
+            revenue_event_id: row.revenue_event_id,
+            batch_id: row.batch_id,
+            rail: row.rail,
+            reason: row.reason,
+            detail: row.detail,
+            amount: row.amount,
+            currency: row.currency,
+            rows: row.rows,
+            held_at: row.blocked_at,
+            age_hours: row.age_hours
+        }));
+    if (heldRevenue.length) {
+        add(
+            'REVENUE_SETTLEMENT_HELD',
+            `${heldRevenue.length} revenue hold(s) the settlement daemon is not paying: ` +
+                `${heldRevenue.map(row => `${row.key ?? 'unknown'} (${row.reason ?? 'held'})`).join(', ')}. ` +
+                'The money is neither paid nor blocked by a payout — the daemon refuses to settle it, and nothing changes until the cause is fixed.',
+            {
+                count: heldRevenue.length,
+                log: settlementBlockLog.path || null,
+                holds: heldRevenue
+            }
+        );
+    }
+
     const blockedSettlements = openSettlements.filter(
         row => row.outcome !== SETTLEMENT_EVIDENCE_UNBOUND
             && row.outcome !== SETTLEMENT_EVIDENCE_AMOUNT_MISMATCH
             && row.outcome !== SETTLEMENT_DAEMON_ERROR
+            && row.outcome !== SETTLEMENT_HELD
     );
     if (blockedSettlements.length) {
         add(

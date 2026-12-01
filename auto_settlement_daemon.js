@@ -13,6 +13,7 @@ import { buildBase44Client } from './src/base44-client.mjs';
 import {
   authorizeRevenueSettlement,
   getRevenueConfigFromEnv,
+  readReversalTotals,
   verificationProofCurrency
 } from './src/base44-revenue.mjs';
 import { normalizeCurrency } from './src/financial/currency.mjs';
@@ -422,7 +423,7 @@ export async function startAutoSettlementDaemon() {
 /**
  * Main settlement cycle - runs periodically
  */
-export async function performSettlementCycle({ revenueEntity = null } = {}) {
+export async function performSettlementCycle({ revenueEntity = null, base44: base44Override = null } = {}) {
   const latch = emergencyStopState();
   if (state.emergencyStopped || latch.stopped) {
     console.log(`⛔ Emergency stop is latched: no settlement will be attempted. ${emergencyStopMessage(latch)}`);
@@ -493,11 +494,12 @@ export async function performSettlementCycle({ revenueEntity = null } = {}) {
     // Step 4: Process each rail batch. The grouped currency is passed on
     // rather than recomputed from the rows, so the batch is the currency the
     // grouping checked.
+    const base44 = base44Override ?? await buildBase44Client();
     for (const { rail, currency, events } of batches) {
       console.log(`\n💰 Processing ${rail} batch: ${events.length} events (${currency})`);
 
       try {
-        await processRailBatch(rail, events, currency);
+        await processRailBatch(rail, events, currency, base44);
       } catch (error) {
         failed = true;
         console.error(`❌ Failed to process ${rail} batch:`, error.message);
@@ -1080,7 +1082,7 @@ function holdBatchForApproval(batch, amount, detail) {
 /**
  * Processes a batch of events for a specific rail
  */
-async function processRailBatch(rail, events, currency) {
+async function processRailBatch(rail, events, currency, base44Client = null) {
   console.log(`⚡ Processing ${rail} batch: ${events.length} events`);
 
   // Step 1: Gate Check (Hard-Binding)
@@ -1089,8 +1091,20 @@ async function processRailBatch(rail, events, currency) {
   // row (a payout moving an amount or capture the row never carried) was paid
   // here while the webhook path refused it. This is the same gate the webhook
   // path runs, so the two cannot disagree about what may be settled.
-  const base44 = await buildBase44Client();
+  const base44 = base44Client ?? await buildBase44Client();
   const revenueConfig = getRevenueConfigFromEnv();
+
+  // The ledger's reversals are read once for the whole batch and handed to the
+  // gate per row. Reading them inside the gate made a hundred-row batch scan the
+  // whole ledger a hundred times each cycle. If this read fails the map stays
+  // unset and each row's own lookup refuses it rather than paying gross.
+  let reversalTotals;
+  try {
+    reversalTotals = (await readReversalTotals(base44, revenueConfig)).totals;
+  } catch (error) {
+    console.error(`⚠️ Reversal totals unreadable for this batch, checking rows individually: ${error.message}`);
+  }
+
   const validEvents = [];
   for (const event of events) {
     try {
@@ -1098,7 +1112,8 @@ async function processRailBatch(rail, events, currency) {
         throw new Error(`non-positive amount (${event.amount}); a reversal is not a payout`);
       }
       const authorization = await authorizeRevenueSettlement(base44, revenueConfig, {
-        revenueEventId: event.id
+        revenueEventId: event.id,
+        reversalTotals
       });
       if (!authorization.ok) {
         const detail = authorization.error || authorization.detail;

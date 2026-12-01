@@ -380,14 +380,8 @@ function roundMoney(value) {
 }
 
 /**
- * What has already come back from one capture.
- *
- * A refund, reversal or dispute is recorded as its own negative row that names
- * the capture (`metadata.reversal_of`), never as a status change on the
- * capture. The capture row therefore still reads `VERIFIED` and used to be paid
- * in full after the buyer had already been refunded. Only rows that name this
- * capture and are one of the reversal kinds count; anything else in the ledger
- * is not money that came back from this sale.
+ * One pass over the whole revenue ledger, newest first, calling `onRow` for each
+ * distinct row.
  *
  * `metadata.reversal_of` is not a column the entity can filter on, so the whole
  * ledger is paged to its end. Stopping at a fixed row cap would be worse than
@@ -396,13 +390,10 @@ function roundMoney(value) {
  * Rows are de-duplicated by id because new rows arriving during the scan shift
  * later pages down.
  */
-export async function readCaptureReversals(base44, cfg, captureId, { pageSize = 500 } = {}) {
-  const id = String(captureId ?? "").trim();
-  if (!id) return { total: 0, count: 0, scanned: 0 };
+async function scanRevenueLedger(base44, cfg, { pageSize = 500, onRow } = {}) {
   if (!base44) throw new Error("Base44 client not configured (missing BASE44_APP_ID / BASE44_SERVICE_TOKEN)");
 
   const entity = base44.asServiceRole.entities[cfg.entityName];
-  const metadataField = cfg.fieldMap.metadata;
   const fields = [
     "id",
     cfg.fieldMap.amount,
@@ -411,8 +402,6 @@ export async function readCaptureReversals(base44, cfg, captureId, { pageSize = 
     cfg.fieldMap.metadata
   ].filter(Boolean);
 
-  let total = 0;
-  let count = 0;
   let scanned = 0;
   let offset = 0;
   const seen = new Set();
@@ -432,13 +421,7 @@ export async function readCaptureReversals(base44, cfg, captureId, { pageSize = 
         fresh += 1;
       }
       scanned += 1;
-      const meta = (metadataField ? row?.[metadataField] : null) ?? {};
-      if (String(meta?.reversal_of ?? "").trim() !== id) continue;
-      if (!BASE44_REVERSAL_TYPES.has(String(meta?.reversal_type ?? "").trim().toLowerCase())) continue;
-      const amount = Math.abs(Number(row?.[cfg.fieldMap.amount]));
-      if (!Number.isFinite(amount) || amount <= 0) continue;
-      total += amount;
-      count += 1;
+      onRow?.(row);
     }
 
     offset += page.length;
@@ -448,7 +431,78 @@ export async function readCaptureReversals(base44, cfg, captureId, { pageSize = 
     if (fresh === 0) break;
   }
 
+  return { scanned };
+}
+
+/** The money one ledger row already returned from a capture, or null. */
+function reversalOf(row, cfg) {
+  const metadataField = cfg.fieldMap.metadata;
+  const meta = (metadataField ? row?.[metadataField] : null) ?? {};
+  const captureId = String(meta?.reversal_of ?? "").trim();
+  if (!captureId) return null;
+  if (!BASE44_REVERSAL_TYPES.has(String(meta?.reversal_type ?? "").trim().toLowerCase())) return null;
+  const amount = Math.abs(Number(row?.[cfg.fieldMap.amount]));
+  if (!Number.isFinite(amount) || amount <= 0) return null;
+  return { captureId, amount };
+}
+
+/**
+ * What has already come back from one capture.
+ *
+ * A refund, reversal or dispute is recorded as its own negative row that names
+ * the capture (`metadata.reversal_of`), never as a status change on the
+ * capture. The capture row therefore still reads `VERIFIED` and used to be paid
+ * in full after the buyer had already been refunded. Only rows that name this
+ * capture and are one of the reversal kinds count; anything else in the ledger
+ * is not money that came back from this sale.
+ *
+ * This is the single-capture read. A caller settling a batch should read
+ * `readReversalTotals` once and pass the map to the gate, so one cycle does not
+ * scan the whole ledger once per claim.
+ */
+export async function readCaptureReversals(base44, cfg, captureId, { pageSize = 500 } = {}) {
+  const id = String(captureId ?? "").trim();
+  if (!id) return { total: 0, count: 0, scanned: 0 };
+
+  let total = 0;
+  let count = 0;
+  const { scanned } = await scanRevenueLedger(base44, cfg, {
+    pageSize,
+    onRow(row) {
+      const reversal = reversalOf(row, cfg);
+      if (!reversal || reversal.captureId !== id) return;
+      total += reversal.amount;
+      count += 1;
+    }
+  });
+
   return { total: roundMoney(total), count, scanned };
+}
+
+/**
+ * Every capture's returned money, from one pass over the ledger.
+ *
+ * The settlement gate needs the reversal total for each capture it approves, and
+ * a batch of a hundred claims would otherwise read the whole ledger a hundred
+ * times per cycle. The gate falls back to its own single-capture read when it is
+ * given no map, so a caller that settles one row still works.
+ */
+export async function readReversalTotals(base44, cfg, { pageSize = 500 } = {}) {
+  const totals = new Map();
+  const { scanned } = await scanRevenueLedger(base44, cfg, {
+    pageSize,
+    onRow(row) {
+      const reversal = reversalOf(row, cfg);
+      if (!reversal) return;
+      const entry = totals.get(reversal.captureId) ?? { total: 0, count: 0 };
+      entry.total += reversal.amount;
+      entry.count += 1;
+      totals.set(reversal.captureId, entry);
+    }
+  });
+
+  for (const entry of totals.values()) entry.total = roundMoney(entry.total);
+  return { totals, scanned };
 }
 
 /**
@@ -699,7 +753,7 @@ export async function authorizeRevenueSettlement(base44, cfg, options = {}) {
 }
 
 /** The decision itself. The exported wrapper is what guarantees no throwing. */
-async function decideRevenueSettlement(base44, cfg, { revenueEventId } = {}) {
+async function decideRevenueSettlement(base44, cfg, { revenueEventId, reversalTotals } = {}) {
   const id = String(revenueEventId ?? "").trim();
   if (!id) return { ok: false, reason: "revenue_event_id_missing" };
   if (!base44) return { ok: false, reason: "base44_not_configured" };
@@ -771,18 +825,24 @@ async function decideRevenueSettlement(base44, cfg, { revenueEventId } = {}) {
   // owner holds: the buyer has it back, while the gross capture row still reads
   // VERIFIED because the reversal is a separate negative row. Paying that row
   // paid money nobody received, so what came back is subtracted before any
-  // payout is authorised. The scan pages the whole ledger; only a read that
-  // fails outright is treated as unprovable, never the ledger's size.
+  // payout is authorised. A batch passes the totals it read once for the whole
+  // cycle; on its own the gate reads this capture's reversals itself. Either
+  // way only a read that fails outright is unprovable, never the ledger's size.
   let reversals;
-  try {
-    reversals = await readCaptureReversals(base44, cfg, verification.psp_id);
-  } catch (err) {
-    return {
-      ok: false,
-      reason: "reversals_unreadable",
-      psp_id: verification.psp_id,
-      error: String(err?.message ?? err)
-    };
+  if (reversalTotals instanceof Map) {
+    const known = reversalTotals.get(verification.psp_id);
+    reversals = { total: roundMoney(known?.total ?? 0), count: Number(known?.count ?? 0) };
+  } else {
+    try {
+      reversals = await readCaptureReversals(base44, cfg, verification.psp_id);
+    } catch (err) {
+      return {
+        ok: false,
+        reason: "reversals_unreadable",
+        psp_id: verification.psp_id,
+        error: String(err?.message ?? err)
+      };
+    }
   }
   const netAmount = roundMoney(proof.amount - reversals.total);
   if (reversals.count > 0 && netAmount <= 0) {

@@ -6,6 +6,7 @@ import test from 'node:test';
 
 import {
     authorizeRevenueSettlement,
+    readReversalTotals,
     settlementEvidenceProof,
     verificationProofCurrency
 } from '../src/base44-revenue.mjs';
@@ -210,6 +211,72 @@ test('a capture refunded before settlement is refused instead of paid gross', as
     assert.equal(result.reason, 'refunded_before_settlement');
     assert.match(result.detail, /1 reversal row\(s\) already returned 19 USD of the 19 USD capture/);
     assert.deepEqual(updates, [], 'nothing is written for money the buyer already has back');
+});
+
+test('a supplied reversal map serves every row without reading the ledger', async t => {
+    stubChain(t, BOUND_EVIDENCE);
+    useRegistry(t, [CAPTURE]);
+    const { base44 } = fakeBase44(revenueRow({ metadata: { paypal_capture_id: CAPTURE } }));
+    // A batch reads the ledger once. If the gate reads it again per row, this
+    // fake fails the test instead of quietly scanning everything twice.
+    base44.asServiceRole.entities.RevenueEvent.list = async () => {
+        throw new Error('the ledger must not be re-read when totals are supplied');
+    };
+    const reversalTotals = new Map([[CAPTURE, { total: 7, count: 1 }]]);
+
+    const result = await authorizeRevenueSettlement(base44, CFG, {
+        revenueEventId: 'rev-1',
+        reversalTotals
+    });
+
+    assert.equal(result.ok, true);
+    assert.equal(result.amount, 12);
+    assert.equal(result.reversed_amount, 7);
+});
+
+test('a supplied reversal map still refuses a fully returned capture', async t => {
+    stubChain(t, BOUND_EVIDENCE);
+    useRegistry(t, [CAPTURE]);
+    const { base44, updates } = fakeBase44(revenueRow({ metadata: { paypal_capture_id: CAPTURE } }));
+
+    const result = await authorizeRevenueSettlement(base44, CFG, {
+        revenueEventId: 'rev-1',
+        reversalTotals: new Map([[CAPTURE, { total: 19, count: 1 }]])
+    });
+
+    assert.equal(result.ok, false);
+    assert.equal(result.reason, 'refunded_before_settlement');
+    assert.deepEqual(updates, []);
+});
+
+test('one ledger scan totals the reversals of every capture', async t => {
+    const rows = [
+        reversalRow({ amount: 7 }),
+        reversalRow({ amount: 3, type: 'reversed' }),
+        reversalRow({ amount: 5, capture: CAPTURE }),
+        reversalRow({ amount: 9, capture: OTHER_CAPTURE }),
+        revenueRow({ metadata: { paypal_capture_id: CAPTURE } })
+    ];
+    let listCalls = 0;
+    const base44 = {
+        asServiceRole: {
+            entities: {
+                RevenueEvent: {
+                    list: async (_sort, limit, offset) => {
+                        listCalls += 1;
+                        return rows.slice(offset, offset + limit);
+                    }
+                }
+            }
+        }
+    };
+
+    const { totals, scanned } = await readReversalTotals(base44, CFG);
+
+    assert.equal(listCalls, 1, 'the whole ledger is read in one pass');
+    assert.equal(scanned, rows.length);
+    assert.deepEqual(totals.get(CAPTURE), { total: 15, count: 3 });
+    assert.deepEqual(totals.get(OTHER_CAPTURE), { total: 9, count: 1 });
 });
 
 test('a reversal past the old row cap is still found instead of freezing every payout', async t => {

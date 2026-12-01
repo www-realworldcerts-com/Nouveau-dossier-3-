@@ -1358,6 +1358,69 @@ test('a batch waiting for manual approval is held instead of looking idle', asyn
     assert.equal(line.batch_id, held.batch_id);
 });
 
+test('a batch reads the reversal ledger once for all of its rows', async () => {
+    resetStop();
+    resetClaims();
+    fs.rmSync(exportsDir, { recursive: true, force: true });
+    fs.mkdirSync(exportsDir, { recursive: true });
+    const firstCapture = '5O190127TN364715T';
+    const secondCapture = '5O190127TN364715U';
+    const captureProof = (pspId, amount) => ({
+        verification_proof: {
+            type: 'paypal_capture',
+            psp_id: pspId,
+            amount,
+            currency: 'USD',
+            timestamp: hoursAgo(48)
+        }
+    });
+    const rows = [
+        revenueEvent('evt-scan-1', 19, captureProof(firstCapture, 19)),
+        revenueEvent('evt-scan-2', 25, captureProof(secondCapture, 25)),
+        {
+            id: 'rev-scan-refund-1',
+            amount: -7,
+            currency: 'USD',
+            status: 'VERIFIED',
+            settled: false,
+            paid_out: false,
+            created_at: hoursAgo(47),
+            created_date: hoursAgo(47),
+            occurred_at: hoursAgo(47),
+            metadata: { reversal_of: firstCapture, reversal_type: 'refunded' }
+        }
+    ];
+    writeStore({ revenueEvents: rows });
+
+    // The gate's own per-row read is what this test is about: with one map built
+    // for the cycle it must never be called, so this client is the only reader.
+    let listCalls = 0;
+    const client = {
+        asServiceRole: {
+            entities: {
+                RevenueEvent: {
+                    filter: async (predicate = {}) =>
+                        rows.filter(row => !predicate?.id || row.id === predicate.id),
+                    list: async (_sort, limit = 50, offset = 0) => {
+                        listCalls += 1;
+                        return rows.slice(offset, offset + limit);
+                    }
+                }
+            }
+        }
+    };
+
+    await daemon.performSettlementCycle({ base44: client });
+
+    assert.equal(listCalls, 1, 'two claims scan the ledger once, not once each');
+    assert.match(csvText(), /,12,USD,/, 'the refunded capture is paid net');
+    assert.match(csvText(), /,25,USD,/, 'the untouched capture is paid in full');
+    const settled = readEvents();
+    assert.equal(settled.find(row => row.id === 'evt-scan-1').settlement_details.net_amount, 12);
+    assert.equal(settled.find(row => row.id === 'evt-scan-2').settlement_details.net_amount, undefined,
+        'a row paid in full carries no net/gross rewrite');
+});
+
 test('a capture refunded before settlement is exported net of the refund', async () => {
     resetStop();
     resetClaims();

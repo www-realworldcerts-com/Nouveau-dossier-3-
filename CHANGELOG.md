@@ -1,6 +1,14 @@
 # Changelog
 
 ## 2026-11-25
+- A settlement cycle now reads the ledger's reversal totals once
+  (`readReversalTotals`) and passes the map to the gate for each row, instead of
+  the gate scanning the whole ledger once per approved claim — a hundred-row
+  batch used to read the ledger a hundred times every cycle. The gate keeps its
+  single-capture read as the fallback when no map is supplied, and a failed
+  batch read leaves the map unset so each row refuses rather than paying gross.
+  A daemon test settles two rows (one refunded) and asserts the ledger is read
+  exactly once.
 - The reversal scan behind net settlement now pages the ledger to its end
   instead of stopping at 5,000 rows. The old cap only counted as “unprovable”
   above its limit, which would have refused every settlement — freezing payouts

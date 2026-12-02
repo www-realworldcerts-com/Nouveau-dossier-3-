@@ -172,6 +172,38 @@ test('replaying the same refund does not reverse the capture twice', () => {
     assert.equal(fs.readdirSync(dir).filter((file) => file.startsWith('reversal_')).length, 1);
 });
 
+test('one refund written under two event ids is one negative ledger row', () => {
+    const dir = ledgerDir();
+    writeJsonAtomic(path.join(dir, 'revenue_paypal.json'), captureRecord());
+    const mapped = mapPayPalWebhookToRevenueReversal(refundEvent());
+
+    const first = applyRevenueReversal({
+        dir,
+        reversal: { ...mapped, externalId: 'REFUND_WH-REFUND-1' },
+        apply: true
+    });
+    const second = applyRevenueReversal({
+        dir,
+        reversal: { ...mapped, externalId: 'IMPORT_REFUND-1' },
+        apply: true
+    });
+
+    assert.equal(first.applied, true);
+    assert.equal(second.applied, false);
+    assert.equal(second.reason, 'already_reversed');
+    assert.equal(second.reversal_event_id, 'REFUND_WH-REFUND-1', 'the row that was kept is named');
+
+    const reversalFiles = fs.readdirSync(dir).filter((file) => file.startsWith('reversal_'));
+    assert.equal(reversalFiles.length, 1, 'one provider refund is one row, however many event ids named it');
+
+    const records = readLedgerRecords(dir).records.map(({ record }) => record);
+    assert.equal(
+        summarizeRevenueEvents(records).by_currency[0].verified,
+        0,
+        'the refund is subtracted once, not twice'
+    );
+});
+
 test('a partial refund reverses only the refunded amount, and a dispute defaults to the capture amount', () => {
     const dir = ledgerDir();
     writeJsonAtomic(path.join(dir, 'revenue_paypal.json'), captureRecord());

@@ -114,6 +114,34 @@ function reversalKey(reversal, captureId) {
     return String(reversal?.externalId || `${reversal?.type ?? 'reversal'}_${captureId}`);
 }
 
+/** The provider refund/dispute identity a reversal row carries, if any. */
+function reversalProviderKeys(record) {
+    const meta = record?.metadata ?? {};
+    const proof = record?.verification_proof ?? meta?.verification_proof ?? null;
+    const refundId = meta?.paypal_refund_id ?? proof?.refund_id ?? null;
+    const disputeId = meta?.paypal_dispute_id ?? proof?.dispute_id ?? null;
+    return [
+        refundId ? `refund:${String(refundId).trim()}` : null,
+        disputeId ? `dispute:${String(disputeId).trim()}` : null
+    ].filter(Boolean);
+}
+
+/**
+ * The reversal row already written for this provider refund or dispute.
+ *
+ * The event id is not a stable identity: the webhook, an import and a retry can
+ * each write the same refund under their own event id. The provider's refund or
+ * dispute id is, so a second write through another event id is refused instead
+ * of adding a second negative row that the reports would count twice.
+ */
+function findExistingReversal(records, providerKeys) {
+    if (providerKeys.length === 0) return null;
+    return records.find(({ record }) =>
+        (record?.reversal_of || record?.metadata?.reversal_of) &&
+        reversalProviderKeys(record).some((key) => providerKeys.includes(key))
+    ) ?? null;
+}
+
 function fileForReversal(dir, key) {
     const safe = key.replace(/[^A-Za-z0-9._-]/g, '_');
     return path.join(path.resolve(dir), `reversal_${safe}.json`);
@@ -178,6 +206,12 @@ export function applyRevenueReversal({ dir, reversal, apply = false, now = new D
     }
 
     const captureId = String(reversal?.original_capture_id ?? '').trim();
+    const refundId = reversal?.metadata?.paypal_refund_id ?? null;
+    const disputeId = reversal?.metadata?.paypal_dispute_id ?? null;
+    const providerKeys = [
+        refundId ? `refund:${String(refundId).trim()}` : null,
+        disputeId ? `dispute:${String(disputeId).trim()}` : null
+    ].filter(Boolean);
     const ledger = readLedgerRecords(dir);
     const key = reversalKey(reversal, captureId);
 
@@ -189,8 +223,18 @@ export function applyRevenueReversal({ dir, reversal, apply = false, now = new D
 
     if (!captureId) return unmatched('capture_id_missing');
 
-    if (ledger.records.some(({ record }) => record?.event_id === key)) {
-        return { applied: false, reason: 'already_reversed', reversal_event_id: key };
+    // A replay of the same event is refused by its event id; the same provider
+    // refund written under another event id is refused by its refund/dispute
+    // identity, so one refund is one negative row however many writers saw it.
+    const existing =
+        ledger.records.find(({ record }) => record?.event_id === key) ??
+        findExistingReversal(ledger.records, providerKeys);
+    if (existing) {
+        return {
+            applied: false,
+            reason: 'already_reversed',
+            reversal_event_id: existing.record?.event_id ?? key
+        };
     }
 
     const original = findCaptureRecord(ledger.records, captureId);
@@ -201,8 +245,6 @@ export function applyRevenueReversal({ dir, reversal, apply = false, now = new D
 
     const currency = String(reversal?.currency || original.record.currency || '').toUpperCase();
     const occurredAt = reversal?.occurredAt ?? now;
-    const refundId = reversal?.metadata?.paypal_refund_id ?? null;
-    const disputeId = reversal?.metadata?.paypal_dispute_id ?? null;
     const record = {
         event_id: key,
         amount: -amount,

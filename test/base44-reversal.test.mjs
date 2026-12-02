@@ -118,6 +118,34 @@ test('a replay does not write the reversal twice', async () => {
     assert.equal(created.length, 0);
 });
 
+test('one refund written under two event ids is written once by its refund id', async () => {
+    const { base44, created } = stubBase44({
+        rows: [
+            captureRow(),
+            {
+                id: 'row_import_reversal',
+                event_id: 'IMPORT_REFUND-1',
+                amount: -30,
+                currency: 'USD',
+                status: 'VERIFIED',
+                metadata: {
+                    reversal_of: CAPTURE_ID,
+                    reversal_type: 'refunded',
+                    paypal_refund_id: REFUND_ID
+                }
+            }
+        ]
+    });
+
+    const report = await createBase44RevenueReversal(base44, cfg, reversal());
+
+    assert.equal(report.applied, false);
+    assert.equal(report.reason, 'already_reversed');
+    assert.equal(report.reversal_event_id, 'IMPORT_REFUND-1', 'the row that was kept is named');
+    assert.equal(report.capture_event_id, 'WH-CAPTURE-1');
+    assert.equal(created.length, 0, 'a second negative row is never written');
+});
+
 test('a reversal whose capture row is missing from Base44 is a critical finding, not a write', async () => {
     const { base44, created } = stubBase44();
 

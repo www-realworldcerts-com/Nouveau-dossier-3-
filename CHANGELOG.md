@@ -1,6 +1,14 @@
 # Changelog
 
 ## 2026-11-25
+- The negative reversal write is now idempotent by the provider's refund or
+  dispute id, not only by the reversal event id. The webhook, an import and a
+  retry can each see one refund under their own event id; the local ledger and
+  the Base44 ledger now keep the first row and refuse the rest, naming the row
+  that was kept. Settlement already netted these copies once, but the ledger
+  itself, its reports and the reconciliation read were counting the same refund
+  twice. Tests write one refund under two event ids in both ledgers and assert a
+  single negative row remains.
 - Production refund and dispute rows are now netted only by the provider's
   refund or dispute id: the event id on a production row no longer merges two
   distinct returns that happen to share one, so two real refunds stay two

@@ -467,33 +467,56 @@ async function scanRevenueLedger(base44, cfg, { pageSize = 500, extraFields = []
   return { scanned };
 }
 
+/** The provider refund/dispute identity a Base44 row carries, if any. */
+function recordReversalProviderKeys(record, metadataField) {
+  const meta = (metadataField ? record?.[metadataField] : null) ?? {};
+  const proof = meta?.verification_proof ?? record?.verification_proof ?? null;
+  return reversalProviderKeys({
+    refundId: meta?.paypal_refund_id ?? proof?.refund_id ?? null,
+    disputeId: meta?.paypal_dispute_id ?? proof?.dispute_id ?? null
+  });
+}
+
 /**
- * The ledger row for one capture: the first row that names the capture and is
- * not itself a reversal.
+ * The ledger row for one capture and, beside it, any reversal already written
+ * for the provider refund/dispute identity a caller is about to record.
  *
- * The capture id lives in `metadata`, which the entity cannot filter on, so the
- * whole ledger is paged, exactly like the settlement scan — and for the same
- * reason. A fixed row cap here did not merely slow the lookup down: once the
- * ledger outgrew it, a real refund named a capture nobody could find and was
- * reported `capture_search_truncated` instead of being recorded, leaving the
- * capture it should reduce still payable.
+ * The capture id and the provider id live in `metadata`, which the entity
+ * cannot filter on, so the whole ledger is paged, exactly like the settlement
+ * scan — and for the same reason. A fixed row cap here did not merely slow the
+ * lookup down: once the ledger outgrew it, a real refund named a capture nobody
+ * could find and was reported `capture_search_truncated` instead of being
+ * recorded, leaving the capture it should reduce still payable.
+ *
+ * The scan cannot stop at the capture when a provider identity is being looked
+ * for: a duplicate row may be older than the capture by clock skew, so the walk
+ * continues until both rows have been seen.
  */
-async function findCaptureRow(base44, cfg, captureId, { pageSize } = {}) {
+async function findCaptureRow(base44, cfg, captureId, { pageSize, providerKeys = [] } = {}) {
   const metadataField = cfg.fieldMap.metadata;
   let capture = null;
+  let existingReversal = null;
 
   await scanRevenueLedger(base44, cfg, {
     pageSize,
     extraFields: [cfg.fieldMap.externalId],
     onRow(row) {
-      if (row?.[metadataField]?.reversal_of) return;
-      if (!captureIds(row, metadataField).includes(captureId)) return;
-      capture = row;
-      return false;
+      const meta = (metadataField ? row?.[metadataField] : null) ?? {};
+      if (meta.reversal_of) {
+        if (
+          !existingReversal &&
+          providerKeys.some((key) => recordReversalProviderKeys(row, metadataField).includes(key))
+        ) {
+          existingReversal = row;
+        }
+      } else if (!capture && captureIds(row, metadataField).includes(captureId)) {
+        capture = row;
+      }
+      if (capture && (providerKeys.length === 0 || existingReversal)) return false;
     }
   });
 
-  return capture;
+  return { capture, existingReversal };
 }
 
 /** The money one ledger row already returned from a capture, or null. */
@@ -717,8 +740,28 @@ export async function createBase44RevenueReversal(base44, cfg, reversal, { pageS
   if (!captureId) return unmatched("capture_id_missing");
   if (!base44) throw new Error("Base44 client not configured (missing BASE44_APP_ID / BASE44_SERVICE_TOKEN)");
 
-  const capture = await findCaptureRow(base44, cfg, captureId, { pageSize });
+  const reversalEventId = String(reversal?.externalId || `${type}_${captureId}`);
+  const refundId = reversal?.metadata?.paypal_refund_id ?? null;
+  const disputeId = reversal?.metadata?.paypal_dispute_id ?? null;
+  const providerKeys = [
+    refundId ? `refund:${String(refundId).trim()}` : null,
+    disputeId ? `dispute:${String(disputeId).trim()}` : null
+  ].filter(Boolean);
+
+  const { capture, existingReversal } = await findCaptureRow(base44, cfg, captureId, { pageSize, providerKeys });
   if (!capture) return unmatched("capture_not_found");
+
+  // One provider refund (or dispute) written under two event ids is one
+  // reversal. The provider identity is the stable key, so a write through an
+  // import or a replay does not add a second negative row.
+  if (existingReversal) {
+    return {
+      applied: false,
+      reason: "already_reversed",
+      reversal_event_id: existingReversal?.[cfg.fieldMap.externalId] ?? reversalEventId,
+      capture_event_id: capture?.[cfg.fieldMap.externalId] ?? null
+    };
+  }
 
   const declared = Number(reversal?.amount);
   const captured = Math.abs(Number(capture?.[cfg.fieldMap.amount]));
@@ -734,9 +777,6 @@ export async function createBase44RevenueReversal(base44, cfg, reversal, { pageS
     reversal?.currency || capture?.[cfg.fieldMap.currency] || cfg.defaultCurrency || ""
   ).toUpperCase();
   const occurredAt = reversal?.occurredAt ?? now;
-  const reversalEventId = String(reversal?.externalId || `${type}_${captureId}`);
-  const refundId = reversal?.metadata?.paypal_refund_id ?? null;
-  const disputeId = reversal?.metadata?.paypal_dispute_id ?? null;
 
   const event = {
     amount: -amount,

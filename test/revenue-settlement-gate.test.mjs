@@ -822,3 +822,40 @@ test('the batch totals include a refund only the local ledger recorded', async t
 
     assert.deepEqual(totals.get(CAPTURE), { total: 7, count: 1, currencies: ['USD'] });
 });
+
+test('the batch totals net one refund and one dispute written under two event ids', async t => {
+    // The same refund and the same dispute each reached the production ledger
+    // twice, under two event ids but one provider identity, so the batch a
+    // hundred claims read must net them once just as the gate does for one.
+    const { base44 } = fakeBase44(
+        revenueRow({ metadata: { paypal_capture_id: CAPTURE } }),
+        {
+            reversals: [
+                reversalRow({ amount: 7, refundId: 'REF-1', eventId: 'WH-REFUND-A' }),
+                reversalRow({ amount: 7, refundId: 'REF-1', eventId: 'WH-REFUND-B' }),
+                reversalRow({
+                    amount: 7,
+                    type: 'disputed',
+                    refundId: null,
+                    disputeId: 'PP-D-1',
+                    eventId: 'WH-DISPUTE-A'
+                }),
+                reversalRow({
+                    amount: 7,
+                    type: 'disputed',
+                    refundId: null,
+                    disputeId: 'PP-D-1',
+                    eventId: 'WH-DISPUTE-B'
+                })
+            ]
+        }
+    );
+
+    const { totals } = await readReversalTotals(base44, CFG);
+
+    assert.deepEqual(totals.get(CAPTURE), {
+        total: 14,
+        count: 2,
+        currencies: ['USD']
+    });
+});

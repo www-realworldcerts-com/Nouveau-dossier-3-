@@ -13,7 +13,8 @@
 +  of a legitimate payout. The settlement gate, its batch totals and the
 +  silent-failure merge all key the same way; a row with no provider identity
 +  still falls back to its event id. Tests write one refund and one dispute in
-+  both ledgers under different event ids and assert each is counted once.
++  both ledgers under different event ids and assert each is counted once, in
++  the settlement gate and in the one-scan batch totals read.
 - A revenue row settled by the PayPal batch sync now records when it became
   paid, in the same `settled_at` field the daemon and the payout webhook write,
   along with the batch that paid it. The sync was the last writer of `paid_out`

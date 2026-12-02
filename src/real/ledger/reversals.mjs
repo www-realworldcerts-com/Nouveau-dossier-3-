@@ -66,6 +66,33 @@ export function readLedgerRecords(dir, { fileFilter = null } = {}) {
     return { directory: resolved, records };
 }
 
+/**
+ * The reversal rows a local ledger holds, in the shape settlement nets.
+ *
+ * The webhook writes this copy before the production one, so it is the only
+ * record of a refund when the Base44 write fails. The reversal kind lives in
+ * `status` on rows this module writes; older rows may carry it only in
+ * metadata, so both are read. Only capture-keyed negative rows count.
+ */
+export function readLedgerReversalFacts(dir) {
+    const ledger = readLedgerRecords(dir, {
+        fileFilter: (file) => file.startsWith('reversal_')
+    });
+    return ledger.records.flatMap(({ record }) => {
+        const captureId = String(record?.reversal_of ?? record?.metadata?.reversal_of ?? '').trim();
+        const type = String(record?.status ?? record?.metadata?.reversal_type ?? '').trim().toLowerCase();
+        if (!captureId || !REVERSAL_TYPES.has(type)) return [];
+        const amount = Math.abs(Number(record?.amount));
+        if (!Number.isFinite(amount) || amount <= 0) return [];
+        return [{
+            event_id: record?.event_id == null ? null : String(record.event_id),
+            capture_id: captureId,
+            amount,
+            currency: String(record?.currency ?? '').toUpperCase()
+        }];
+    });
+}
+
 export function findCaptureRecord(records, captureId) {
     const id = String(captureId ?? '').trim();
     if (!id) return null;

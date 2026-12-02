@@ -1,6 +1,16 @@
 # Changelog
 
 ## 2026-11-25
+- Settlement now nets a refund the production ledger never received. The
+  webhook writes a reversal to the local ledger first and to Base44 second; when
+  the Base44 write failed, the settlement gate read only Base44, so the capture
+  still looked unrefunded and could be paid out gross. The gate and the batch
+  totals now read the local reversal rows as well, deduplicating by the reversal
+  event id so the normal case — the same refund present in both ledgers — is
+  still netted once. A local-only refund reduces what may be paid, and a fully
+  returned capture is refused exactly as a production reversal would be. Tests
+  cover a local-only refund through the gate, the same refund in both ledgers,
+  and the batch totals path.
 - A successful PayPal payout item can no longer settle a revenue row it does
   not prove. The webhook wrote `paid_out` whenever an item reported `success`,
   without comparing the item with the settlement the gate authorised: a partial

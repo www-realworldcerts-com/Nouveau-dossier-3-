@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import { demoteUnverifiedStatus, revenueVerificationProof, verifyRevenueEvent, RevenueNotProviderVerifiedError } from "./real/revenue-verification.mjs";
 import { EvidenceIntegrityChain } from "./real/evidence-integrity.mjs";
 import { MoneyMovedGate } from "./real/money-moved-gate.mjs";
-import { reversalWithoutCaptureFinding } from "./real/ledger/reversals.mjs";
+import { readLedgerReversalFacts, reversalWithoutCaptureFinding } from "./real/ledger/reversals.mjs";
 import { findVerifiedWebhook } from "./real/psp/webhook-registry.mjs";
 import { normalizeCurrency } from "./financial/currency.mjs";
 import { agreesWithVerifiedAmount } from "./real/psp/psp-webhooks.mjs";
@@ -360,6 +360,22 @@ function roundMoney(value) {
 }
 
 /**
+ * Where the webhook writes a reversal before it writes production.
+ *
+ * `dispatchVerifiedPayPalReversal` records the refund locally first, so a
+ * failed Base44 write leaves the local row as the only evidence money came
+ * back. Settlement reads that copy too rather than paying the capture gross.
+ */
+function localReversalLedgerDirectory(env = process.env) {
+  return env.REVENUE_LEDGER_DIR || env.LEDGER_DIR || "data/autonomous/ledger";
+}
+
+/** The local ledger's reversal facts, or none when it holds no reversal. */
+function readLocalReversalFacts() {
+  return readLedgerReversalFacts(localReversalLedgerDirectory());
+}
+
+/**
  * How far before a capture's own row a reversal naming it can still be written.
  *
  * A reversal cannot predate the capture it names, so a scan that looks for the
@@ -516,9 +532,12 @@ export async function readCaptureReversals(base44, cfg, captureId, { pageSize = 
   let count = 0;
   let settled = false;
   const currencies = new Set();
+  const reversalIds = new Set();
+  const eventField = cfg.fieldMap.externalId;
   const { scanned } = await scanRevenueLedger(base44, cfg, {
     pageSize,
     notBefore,
+    extraFields: eventField ? [eventField] : [],
     onRow(row) {
       const status = String(row?.[cfg.fieldMap.status] ?? "").trim().toLowerCase();
       // An export is committed money: the instruction may already be uploaded,
@@ -529,11 +548,24 @@ export async function readCaptureReversals(base44, cfg, captureId, { pageSize = 
       }
       const reversal = reversalOf(row, cfg);
       if (!reversal || reversal.captureId !== id) return;
+      if (eventField && row?.[eventField] != null) reversalIds.add(String(row[eventField]));
       total += reversal.amount;
       count += 1;
       if (reversal.currency) currencies.add(reversal.currency);
     }
   });
+
+  // The production ledger is not the only place a refund can be recorded: the
+  // webhook writes the local row first, and when the Base44 write fails that
+  // copy is the only proof the money came back. A reversal present in both is
+  // the same refund and is netted once, keyed by its reversal event id.
+  for (const fact of readLocalReversalFacts()) {
+    if (fact.capture_id !== id) continue;
+    if (fact.event_id && reversalIds.has(fact.event_id)) continue;
+    total += fact.amount;
+    count += 1;
+    if (fact.currency) currencies.add(fact.currency);
+  }
 
   return { total: roundMoney(total), count, currencies: [...currencies].sort(), settled, scanned };
 }
@@ -553,9 +585,19 @@ export async function readCaptureReversals(base44, cfg, captureId, { pageSize = 
 export async function readReversalTotals(base44, cfg, { pageSize = 500, notBefore = null } = {}) {
   const totals = new Map();
   const settledCaptures = new Set();
+  const reversalIds = new Set();
+  const eventField = cfg.fieldMap.externalId;
+  const addReversal = (captureId, amount, currency) => {
+    const entry = totals.get(captureId) ?? { total: 0, count: 0, currencies: new Set() };
+    entry.total += amount;
+    entry.count += 1;
+    if (currency) entry.currencies.add(currency);
+    totals.set(captureId, entry);
+  };
   const { scanned } = await scanRevenueLedger(base44, cfg, {
     pageSize,
     notBefore,
+    extraFields: eventField ? [eventField] : [],
     onRow(row) {
       const status = String(row?.[cfg.fieldMap.status] ?? "").trim().toLowerCase();
       // An export is committed money: the instruction may already be uploaded.
@@ -564,13 +606,17 @@ export async function readReversalTotals(base44, cfg, { pageSize = 500, notBefor
       }
       const reversal = reversalOf(row, cfg);
       if (!reversal) return;
-      const entry = totals.get(reversal.captureId) ?? { total: 0, count: 0, currencies: new Set() };
-      entry.total += reversal.amount;
-      entry.count += 1;
-      if (reversal.currency) entry.currencies.add(reversal.currency);
-      totals.set(reversal.captureId, entry);
+      if (eventField && row?.[eventField] != null) reversalIds.add(String(row[eventField]));
+      addReversal(reversal.captureId, reversal.amount, reversal.currency);
     }
   });
+
+  // A refund the production write never landed is still in the local ledger, so
+  // one cycle reads both sources and nets each reversal once by its event id.
+  for (const fact of readLocalReversalFacts()) {
+    if (fact.event_id && reversalIds.has(fact.event_id)) continue;
+    addReversal(fact.capture_id, fact.amount, fact.currency);
+  }
 
   for (const entry of totals.values()) {
     entry.total = roundMoney(entry.total);

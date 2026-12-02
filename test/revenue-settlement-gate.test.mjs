@@ -91,6 +91,39 @@ function reversalRow({ amount = 19, capture = CAPTURE, type = 'refunded', curren
 }
 
 /**
+ * A local reversal ledger, as the webhook writes it before the production one.
+ * `REVENUE_LEDGER_DIR` is the directory settlement reads, so the test points it
+ * at its own files instead of the repository's ledger.
+ */
+function useLocalReversals(t, records) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'revenue-ledger-'));
+    for (const [index, record] of records.entries()) {
+        fs.writeFileSync(path.join(dir, `reversal_${index}.json`), JSON.stringify(record), 'utf8');
+    }
+    const previous = process.env.REVENUE_LEDGER_DIR;
+    process.env.REVENUE_LEDGER_DIR = dir;
+    t.after(() => {
+        if (previous === undefined) delete process.env.REVENUE_LEDGER_DIR;
+        else process.env.REVENUE_LEDGER_DIR = previous;
+    });
+    return dir;
+}
+
+/** A reversal row as `applyRevenueReversal` writes it to the local ledger. */
+function localReversal({ amount = 7, capture = CAPTURE, type = 'refunded', eventId = `refund_${CAPTURE}` } = {}) {
+    return {
+        event_id: eventId,
+        amount: -amount,
+        currency: 'USD',
+        occurred_at: '2026-11-21T09:59:00.000Z',
+        source: 'paypal',
+        status: type,
+        reversal_of: capture,
+        created_at: '2026-11-21T10:00:00.000Z'
+    };
+}
+
+/**
  * The chain is a filesystem concern, tested where it lives. `bound` is what a
  * capture's ingest wrote: settlement reads that block, it never writes one.
  */
@@ -665,4 +698,45 @@ test('the gate refuses on the metadata proof even when the top-level proof agree
     assert.equal(result.reason, 'provider_currency_mismatch');
     assert.match(result.detail, /proof records EUR, the row records USD/);
     assert.deepEqual(updates, [], 'nothing may be written from the ignored proof');
+});
+
+test('a refund only the local ledger recorded still reduces what may be paid', async t => {
+    stubChain(t, BOUND_EVIDENCE);
+    useRegistry(t, [CAPTURE]);
+    // The webhook wrote the local reversal; its production write failed, so the
+    // Base44 ledger has no reversal at all.
+    useLocalReversals(t, [localReversal({ amount: 7 })]);
+    const { base44 } = fakeBase44(revenueRow({ metadata: { paypal_capture_id: CAPTURE } }));
+
+    const result = await authorizeRevenueSettlement(base44, CFG, { revenueEventId: 'rev-1' });
+
+    assert.equal(result.ok, true, result.detail);
+    assert.equal(result.reversed_amount, 7, 'the local refund is money that already came back');
+    assert.equal(result.amount, 12, 'only the unreturned remainder may be paid');
+});
+
+test('a refund recorded in both ledgers is netted once', async t => {
+    stubChain(t, BOUND_EVIDENCE);
+    useRegistry(t, [CAPTURE]);
+    // The normal path: the same reversal is in the local ledger and in Base44.
+    useLocalReversals(t, [localReversal({ amount: 7 })]);
+    const { base44 } = fakeBase44(
+        revenueRow({ metadata: { paypal_capture_id: CAPTURE } }),
+        { reversals: [reversalRow({ amount: 7 })] }
+    );
+
+    const result = await authorizeRevenueSettlement(base44, CFG, { revenueEventId: 'rev-1' });
+
+    assert.equal(result.ok, true, result.detail);
+    assert.equal(result.reversed_amount, 7, 'the same refund is one return, not two');
+    assert.equal(result.amount, 12);
+});
+
+test('the batch totals include a refund only the local ledger recorded', async t => {
+    useLocalReversals(t, [localReversal({ amount: 7 })]);
+    const { base44 } = fakeBase44(revenueRow({ metadata: { paypal_capture_id: CAPTURE } }));
+
+    const { totals } = await readReversalTotals(base44, CFG);
+
+    assert.deepEqual(totals.get(CAPTURE), { total: 7, count: 1, currencies: ['USD'] });
 });

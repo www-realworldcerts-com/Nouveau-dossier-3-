@@ -1,6 +1,18 @@
 # Changelog
 
 ## 2026-11-25
+- A revenue row settled by the PayPal batch sync now records when it became
+  paid, in the same `settled_at` field the daemon and the payout webhook write,
+  along with the batch that paid it. The sync was the last writer of `paid_out`
+  that stamped neither, so a refund arriving after it could not be ordered
+  against the payout and the after-settlement audit counted it as unplaceable
+  instead of raising `REVENUE_REVERSED_AFTER_SETTLEMENT`. The stamp is written
+  in the same update as the status and the proof metadata, and the sync's
+  reported `updates.revenues` carries both values. The sync also now uses the
+  parsed batch `paypalRequest` returns instead of calling `json()` on it again,
+  which made every sync end in `paypal_api_error` and left this write path
+  unreachable. Tests settle a batch through the real sync function with stubbed
+  PayPal and Base44 responses and assert the row and the report.
 - A reversal whose capture no ledger holds is no longer a stderr line that
   disappears. The webhook persists every unmatched refund, reversal or dispute
   to `data/resilience/unmatched-reversals.ndjson`, keyed by the reversal event

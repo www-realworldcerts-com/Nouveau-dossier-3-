@@ -39,6 +39,9 @@ export async function syncPayPalBatchToLedger(base44, { batchId, paypalBatchId, 
   }
 
   const internalId = internalBatch.id;
+  // The id every other settlement writer records on the revenue row: the
+  // daemon's batch id and the webhook's payout-item batch are both this value.
+  const batchRef = internalBatch[batchCfg.fieldMap.batchId] ?? internalId;
   const currentProviderId = internalBatch[batchCfg.fieldMap.providerBatchId];
   
   // 2. Resolve PayPal Batch ID
@@ -61,8 +64,9 @@ export async function syncPayPalBatchToLedger(base44, { batchId, paypalBatchId, 
   // 3. Fetch from PayPal
   let ppBatch;
   try {
-    const res = await getPayoutBatchDetails(targetPayPalId);
-    ppBatch = await res.json();
+    // `paypalRequest` returns the parsed body already, so reading it again as a
+    // Response made every sync fail with `res.json is not a function`.
+    ppBatch = await getPayoutBatchDetails(targetPayPalId);
   } catch (err) {
     return { ok: false, error: "paypal_api_error", details: err.message };
   }
@@ -206,9 +210,30 @@ export async function syncPayPalBatchToLedger(base44, { batchId, paypalBatchId, 
         if (revStatus) {
           const revRec = await findOneBy(revEntity, { id: revId });
           if (revRec && revRec[revCfg.fieldMap.status] !== revStatus) {
-             updates.revenues.push({ id: revId, status: revStatus });
+             // When this row became paid money, and which transfer paid it.
+             // The daemon and the webhook stamp the same field; without it the
+             // after-settlement audit cannot order a later refund and counts it
+             // as unplaceable instead of raising the finding.
+             const settledAt = revStatus === "paid_out" ? new Date().toISOString() : null;
+             updates.revenues.push({
+               id: revId,
+               status: revStatus,
+               ...(settledAt
+                 ? {
+                     settled_at: settledAt,
+                     ...(revCfg.fieldMap.payoutBatchId ? { [revCfg.fieldMap.payoutBatchId]: batchRef } : {})
+                   }
+                 : {})
+             });
              if (!dryRun) {
                const updatePayload = { [revCfg.fieldMap.status]: revStatus };
+
+               if (settledAt) {
+                 updatePayload.settled_at = settledAt;
+                 if (revCfg.fieldMap.payoutBatchId) {
+                   updatePayload[revCfg.fieldMap.payoutBatchId] = batchRef;
+                 }
+               }
                
                // Attach proof metadata if available and successful
                if (revStatus === "paid_out" && proofData) {

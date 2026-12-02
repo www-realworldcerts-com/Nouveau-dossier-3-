@@ -1,0 +1,160 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+
+// Applying a reversal binds settlement evidence; keep that chain out of the repo.
+process.env.EVIDENCE_CHAIN_PATH = path.join(
+    fs.mkdtempSync(path.join(os.tmpdir(), 'evidence-chain-')),
+    'evidence-chain.json'
+);
+
+import { detectSilentFailures } from '../src/resilience/silent-failure.mjs';
+import {
+    closeUnmatchedReversal,
+    openUnmatchedReversals,
+    readUnmatchedReversals,
+    recordUnmatchedReversal
+} from '../src/resilience/unmatched-reversals.mjs';
+import { retryOpenUnmatchedReversals } from '../src/real/ledger/retry-unmatched-reversals.mjs';
+import { getRevenueConfigFromEnv } from '../src/base44-revenue.mjs';
+
+const NOW = new Date('2026-11-22T10:00:00Z');
+const DAY = 86400000;
+const CAPTURE_ID = '3C679366HH908993F';
+const REFUND_ID = '8AB12345CD678901E';
+
+function tempRoot() {
+    return fs.mkdtempSync(path.join(os.tmpdir(), 'unmatched-reversal-'));
+}
+
+function unmatched(overrides = {}) {
+    return {
+        capture_id: CAPTURE_ID,
+        reversal_event_id: `REFUND_${REFUND_ID}`,
+        reversal_type: 'refunded',
+        amount: 7,
+        currency: 'USD',
+        occurred_at: '2026-11-21T09:00:00.000Z',
+        metadata: { paypal_refund_id: REFUND_ID },
+        ledger: 'local',
+        reason: 'capture_not_found',
+        ...overrides
+    };
+}
+
+function cleanOptions(root, env) {
+    return {
+        root,
+        env,
+        now: NOW,
+        heartbeat: { status: 'ok', at: new Date(NOW.getTime() - 60000).toISOString(), ok: true },
+        revenue: {
+            last_activity_at: new Date(NOW.getTime() - DAY).toISOString(),
+            sources: ['data/finance/events/x.json']
+        },
+        procurement: [],
+        fulfillment: [],
+        silentCatches: { count: 0, samples: [] },
+        auditLatest: new Date(NOW.getTime() - DAY).toISOString(),
+        tickMonotony: { samples: 0, duplicate_rate: 0 }
+    };
+}
+
+function captureRow(overrides = {}) {
+    return {
+        id: 'row_capture_1',
+        event_id: 'WH-CAPTURE-1',
+        amount: 30,
+        currency: 'USD',
+        occurred_at: '2026-02-01T10:00:00.000Z',
+        metadata: { paypal_capture_id: CAPTURE_ID },
+        ...overrides
+    };
+}
+
+function stubBase44(rows) {
+    const created = [];
+    return {
+        created,
+        base44: {
+            asServiceRole: {
+                entities: {
+                    RevenueEvent: {
+                        list: async (_sort, limit = 250, offset = 0) => rows.slice(offset, offset + limit),
+                        filter: async () => [],
+                        create: async data => {
+                            created.push(data);
+                            return { id: `row_reversal_${created.length}`, ...data };
+                        }
+                    }
+                }
+            }
+        }
+    };
+}
+
+test('an unmatched reversal is persisted once and raised until it is closed', () => {
+    const root = tempRoot();
+    const env = {};
+
+    assert.equal(recordUnmatchedReversal(root, unmatched(), env).recorded, true);
+    const duplicate = recordUnmatchedReversal(root, unmatched({ ledger: 'base44' }), env);
+    assert.equal(duplicate.recorded, false, 'the same reversal event is one open record');
+    assert.equal(duplicate.reason, 'already_open');
+
+    const read = readUnmatchedReversals(root, { env });
+    assert.equal(read.records.length, 1);
+    assert.equal(openUnmatchedReversals(read.records).length, 1);
+
+    const before = detectSilentFailures(cleanOptions(root, env));
+    const finding = before.findings.find(item => item.code === 'REVENUE_REVERSAL_WITHOUT_CAPTURE');
+    assert.ok(finding, 'the catalog finding must be raised from the durable log');
+    assert.equal(finding.evidence.count, 1);
+    assert.equal(finding.evidence.reversals[0].capture_id, CAPTURE_ID);
+    assert.equal(before.evidence.reversals.unmatched, 1);
+
+    assert.equal(closeUnmatchedReversal(root, unmatched(), env).recorded, true);
+    const after = detectSilentFailures(cleanOptions(root, env));
+    assert.equal(
+        after.findings.some(item => item.code === 'REVENUE_REVERSAL_WITHOUT_CAPTURE'),
+        false,
+        'an applied reversal is no longer an open finding'
+    );
+});
+
+test('an unmatched reversal is applied when the capture appears, and only then closed', async () => {
+    const root = tempRoot();
+    const ledgerDir = fs.mkdtempSync(path.join(os.tmpdir(), 'unmatched-ledger-'));
+    const env = {};
+    const cfg = getRevenueConfigFromEnv();
+    recordUnmatchedReversal(root, unmatched(), env);
+
+    const missing = stubBase44([]);
+    const first = await retryOpenUnmatchedReversals({
+        root,
+        env,
+        base44: missing.base44,
+        revenueCfg: cfg,
+        ledgerDir
+    });
+    assert.equal(first.applied, 0);
+    assert.equal(first.still_unmatched, 1);
+    assert.equal(openUnmatchedReversals(readUnmatchedReversals(root, { env }).records).length, 1);
+    assert.equal(missing.created.length, 0, 'nothing is written without the capture');
+
+    const present = stubBase44([captureRow()]);
+    const second = await retryOpenUnmatchedReversals({
+        root,
+        env,
+        base44: present.base44,
+        revenueCfg: cfg,
+        ledgerDir
+    });
+    assert.equal(second.applied, 1);
+    assert.equal(present.created.length, 1, 'the reversal is applied once the capture exists');
+    assert.equal(present.created[0].amount, -7);
+    assert.equal(present.created[0].metadata.reversal_of, CAPTURE_ID);
+    assert.equal(openUnmatchedReversals(readUnmatchedReversals(root, { env }).records).length, 0);
+});

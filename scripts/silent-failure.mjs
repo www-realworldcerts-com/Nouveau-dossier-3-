@@ -106,16 +106,22 @@ async function collectRevenueReversals(root) {
         });
     }
     try {
-        const [{ buildBase44ServiceClient }, { getRevenueConfigFromEnv, readBase44RevenueReversals }] = await Promise.all([
+        const [
+            { buildBase44ServiceClient },
+            { getRevenueConfigFromEnv, readBase44RevenueReversals },
+            { retryOpenUnmatchedReversals }
+        ] = await Promise.all([
             import('../src/base44-client.mjs'),
-            import('../src/base44-revenue.mjs')
+            import('../src/base44-revenue.mjs'),
+            import('../src/real/ledger/retry-unmatched-reversals.mjs')
         ]);
+        const client = buildBase44ServiceClient();
+        const revenueCfg = getRevenueConfigFromEnv();
+        // A refund whose capture arrived since the last audit can be applied
+        // now, before this pass reads the ledger it corrects.
+        await retryOpenUnmatchedReversals({ root, base44: client, revenueCfg }).catch(() => null);
         const since = new Date(Date.now() - DEFAULT_REVERSAL_WINDOW_DAYS * 86400000).toISOString();
-        const base44 = await readBase44RevenueReversals(
-            buildBase44ServiceClient(),
-            getRevenueConfigFromEnv(),
-            { since }
-        );
+        const base44 = await readBase44RevenueReversals(client, revenueCfg, { since });
         return mergeRevenueReversals([base44, local], {
             base44: {
                 status: 'ok',

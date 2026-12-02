@@ -1,6 +1,19 @@
 # Changelog
 
 ## 2026-11-25
+- A reversal whose capture no ledger holds is no longer a stderr line that
+  disappears. The webhook persists every unmatched refund, reversal or dispute
+  to `data/resilience/unmatched-reversals.ndjson`, keyed by the reversal event
+  so the local and production failures of one refund are one open record. The
+  audit now reads that log and raises `REVENUE_REVERSAL_WITHOUT_CAPTURE` for
+  each open reversal, naming the capture, amount, currency and how long it has
+  been unmatched; the audit retries the whole log whenever Base44
+  credentials exist, and the webhook retries it on each reversal notification,
+  applying the reversal to both ledgers once the capture appears and closing
+  the line only after production accepts it. A reversal that has still found no
+  capture stays open and stays a finding. Tests cover the durable record and its
+  deduplication, the audit finding opening and closing, the retry applying only
+  once the capture exists, and the live webhook persisting an unmatched refund.
 - Settlement now nets a refund the production ledger never received. The
   webhook writes a reversal to the local ledger first and to Base44 second; when
   the Base44 write failed, the settlement gate read only Base44, so the capture

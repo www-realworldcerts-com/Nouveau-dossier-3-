@@ -200,3 +200,71 @@ test('the PayPal webhook dispatches a verified refund to the ledger reversal', a
         globalThis.fetch = originalFetch;
     }
 });
+
+test('an unmatched verified refund is persisted, not only printed', async () => {
+    const { default: handler } = await import('../api/index.mjs');
+    const emptyLedger = tempLedger({ capture: false });
+    const logFile = path.join(emptyLedger, 'unmatched-reversals.ndjson');
+    const previousLedger = process.env.REVENUE_LEDGER_DIR;
+    const previousLog = process.env.UNMATCHED_REVERSAL_LOG;
+    process.env.REVENUE_LEDGER_DIR = emptyLedger;
+    process.env.UNMATCHED_REVERSAL_LOG = logFile;
+    const originalFetch = globalThis.fetch;
+
+    globalThis.fetch = async (url, init) => {
+        if (String(url).includes('/v1/oauth2/token')) {
+            return jsonResponse({ access_token: 'token', expires_in: 3600 });
+        }
+        if (String(url).includes('/verify-webhook-signature')) {
+            return jsonResponse({ verification_status: 'SUCCESS' });
+        }
+        throw new Error(`unexpected fetch: ${url}`);
+    };
+
+    try {
+        const event = refundEvent({ captureId: MISSING_CAPTURE_ID, eventId: 'WH-REFUND-UNMATCHED-1' });
+        const raw = JSON.stringify(event);
+        const req = Readable.from([Buffer.from(raw, 'utf8')]);
+        Object.assign(req, {
+            method: 'POST',
+            url: '/api/webhooks/paypal',
+            headers: {
+                host: 'localhost',
+                'user-agent': 'test',
+                accept: '*/*',
+                'content-type': 'application/json'
+            },
+            socket: { remoteAddress: '127.0.0.1' }
+        });
+        const res = {
+            statusCode: 200,
+            headers: {},
+            body: null,
+            setHeader(key, value) { this.headers[key] = value; },
+            getHeader(key) { return this.headers[key]; },
+            writeHead(status, headers) { this.statusCode = status; Object.assign(this.headers, headers || {}); return this; },
+            end(body) { this.body = String(body ?? ''); }
+        };
+
+        await handler(req, res);
+
+        assert.equal(res.statusCode, 200, res.body);
+        const payload = JSON.parse(res.body);
+        assert.equal(payload.reversal.finding.code, REVENUE_REVERSAL_WITHOUT_CAPTURE);
+
+        const lines = fs.readFileSync(logFile, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+        assert.equal(lines.length, 1, 'the unmatched reversal reaches the durable log');
+        assert.equal(lines[0].outcome, 'unmatched');
+        assert.equal(lines[0].key, `REFUND_${REFUND_ID}`);
+        assert.equal(lines[0].capture_id, MISSING_CAPTURE_ID);
+        assert.equal(lines[0].amount, 30);
+        assert.equal(lines[0].currency, 'USD');
+        assert.equal(lines[0].ledger, 'the local revenue ledger');
+    } finally {
+        globalThis.fetch = originalFetch;
+        if (previousLedger === undefined) delete process.env.REVENUE_LEDGER_DIR;
+        else process.env.REVENUE_LEDGER_DIR = previousLedger;
+        if (previousLog === undefined) delete process.env.UNMATCHED_REVERSAL_LOG;
+        else process.env.UNMATCHED_REVERSAL_LOG = previousLog;
+    }
+});

@@ -25,6 +25,8 @@ import {
 import { maybeSendAlert } from "./alerts.mjs";
 import { createDedupeStore } from "./dedupe-store.mjs";
 import { recordSettlementBlock, recordSettlementSettled } from "./resilience/settlement-blocks.mjs";
+import { closeUnmatchedReversal, recordUnmatchedReversal } from "./resilience/unmatched-reversals.mjs";
+import { retryOpenUnmatchedReversals } from "./real/ledger/retry-unmatched-reversals.mjs";
 import {
   identifiersFromPayPalEvent,
   recordVerifiedWebhook,
@@ -1333,6 +1335,24 @@ function payoutItemSettlementMismatch(item, fieldMap, itemBatchId, settlement) {
   }
 
   return null;
+}
+
+/**
+ * Persist a reversal no ledger could net, so the audit raises it and a later
+ * retry applies it once the capture it names exists.
+ */
+function rememberUnmatchedReversal(reversal, { evidence = null, reason = null, ledger = null } = {}) {
+  return recordUnmatchedReversal(process.cwd(), {
+    capture_id: reversal?.original_capture_id ?? evidence?.capture_id ?? null,
+    reversal_event_id: reversal?.externalId ?? evidence?.reversal_event_id ?? null,
+    reversal_type: reversal?.type ?? evidence?.reversal_type ?? null,
+    amount: reversal?.amount ?? evidence?.amount ?? null,
+    currency: reversal?.currency ?? evidence?.currency ?? null,
+    occurred_at: reversal?.occurredAt ?? null,
+    metadata: reversal?.metadata ?? null,
+    ledger: ledger ?? evidence?.ledger ?? null,
+    reason: evidence?.reason ?? reason ?? null
+  });
 }
 
 // Exported so the settlement-log wiring can be exercised without binding a
@@ -2959,12 +2979,14 @@ if (args.check === true || args["config-check"] === true) {
         `FINDING ${reversalResult.finding.code} [${reversalResult.finding.severity}] ` +
         `${reversalResult.finding.detail}\n`
       );
+      rememberUnmatchedReversal(reversalResult.reversal, { evidence: reversalResult.finding.evidence });
     } else if (reversalResult.reason === "reversal_failed") {
       process.stderr.write(
         `FINDING REVENUE_REVERSAL_NOT_RECORDED [critical] A verified ` +
         `${reversalResult.reversal?.type ?? "reversal"} could not be written to the ledger: ` +
         `${reversalResult.error}\n`
       );
+      rememberUnmatchedReversal(reversalResult.reversal, { reason: "reversal_failed", ledger: "local" });
     }
 
     const revenueCfg = getRevenueConfigFromEnv();
@@ -3070,13 +3092,31 @@ if (args.check === true || args["config-check"] === true) {
           `FINDING ${base44Reversal.finding.code} [${base44Reversal.finding.severity}] ` +
           `${base44Reversal.finding.detail}\n`
         );
+        rememberUnmatchedReversal(reversalResult.reversal, { evidence: base44Reversal.finding.evidence });
       } else if (base44Reversal.reason === "reversal_failed") {
         process.stderr.write(
           `FINDING REVENUE_REVERSAL_NOT_RECORDED [critical] A verified ` +
           `${reversalResult.reversal?.type ?? "reversal"} could not be written to the Base44 ` +
           `${revenueCfg.entityName} ledger: ${base44Reversal.error}\n`
         );
+        rememberUnmatchedReversal(reversalResult.reversal, { reason: "reversal_failed", ledger: "base44" });
+      } else if (base44Reversal.applied || base44Reversal.reason === "already_reversed") {
+        // The production row exists now, so any pending line for this reversal
+        // is satisfied even if the local copy was the one that failed first.
+        closeUnmatchedReversal(process.cwd(), {
+          capture_id: reversalResult.reversal?.original_capture_id ?? null,
+          reversal_event_id: base44Reversal.reversal_event_id ?? reversalResult.reversal?.externalId ?? null,
+          reversal_type: reversalResult.reversal?.type ?? null,
+          amount: reversalResult.reversal?.amount ?? null,
+          currency: reversalResult.reversal?.currency ?? null
+        });
       }
+    }
+
+    if (base44) {
+      // A reversal persisted by an earlier notification may now find its
+      // capture. Applying it here keeps the next settlement from paying gross.
+      await retryOpenUnmatchedReversals({ base44, revenueCfg }).catch(() => null);
     }
 
     let payoutStatusResult = null;

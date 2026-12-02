@@ -29,6 +29,10 @@ import {
     openSettlementBlocks,
     readSettlementBlocks
 } from './settlement-blocks.mjs';
+import {
+    openUnmatchedReversals,
+    readUnmatchedReversals
+} from './unmatched-reversals.mjs';
 
 /**
  * Silent-failure ("faillite silencieuse") protocol.
@@ -816,6 +820,7 @@ export function detectSilentFailures({
     checkoutGate,
     reversals,
     reversalWindowDays = DEFAULT_REVERSAL_WINDOW_DAYS,
+    unmatchedReversals,
     settlementBlocks,
     payoutClaims,
     exportConfirmDays = DEFAULT_EXPORT_CONFIRM_DAYS
@@ -1144,6 +1149,43 @@ export function detectSilentFailures({
             ledger: ledgerReversals.directory || null,
             base44: ledgerReversals.base44 || null,
             reversals: reversedAfterSettlement
+        });
+    }
+
+    // A verified refund whose capture no ledger holds used to be only a stderr
+    // line: the money PayPal returned stayed counted as revenue, and nothing
+    // retried it. The webhook persists every such reversal, so the owner sees
+    // the money that is unaccounted for until the capture is recorded.
+    const unmatchedLog = unmatchedReversals === undefined
+        ? readUnmatchedReversals(root, { env })
+        : unmatchedReversals;
+    const unmatchedReversalRecords = openUnmatchedReversals(
+        Array.isArray(unmatchedLog) ? unmatchedLog : unmatchedLog?.records ?? []
+    );
+    if (unmatchedReversalRecords.length) {
+        const listed = unmatchedReversalRecords.map(record =>
+            `${record.capture_id || 'no capture'} ` +
+            `(${record.reversal_type || 'reversal'}, ${record.amount ?? '?'} ${record.currency || '?'})`);
+        add('REVENUE_REVERSAL_WITHOUT_CAPTURE', `${unmatchedReversalRecords.length} verified reversal(s) name a capture neither ledger holds: ${listed.join(', ')}. The money came back and cannot be netted until the capture is recorded and the reversal applied.`, {
+            count: unmatchedReversalRecords.length,
+            path: unmatchedLog?.path ?? null,
+            reversals: unmatchedReversalRecords.map(record => {
+                const detectedMs = Date.parse(record.at || '');
+                return {
+                    capture_id: record.capture_id ?? null,
+                    reversal_event_id: record.reversal_event_id ?? null,
+                    reversal_type: record.reversal_type ?? null,
+                    amount: record.amount ?? null,
+                    currency: record.currency ?? null,
+                    occurred_at: record.occurred_at ?? null,
+                    detected_at: record.at ?? null,
+                    age_hours: Number.isFinite(detectedMs)
+                        ? round((at.getTime() - detectedMs) / 3600000)
+                        : null,
+                    reason: record.reason ?? null,
+                    ledger: record.ledger ?? null
+                };
+            })
         });
     }
 
@@ -1621,6 +1663,8 @@ export function detectSilentFailures({
                 scanned: (ledgerReversals.records || []).length,
                 settled_captures: settledByCapture.size,
                 reversed_after_settlement: reversedAfterSettlement.length,
+                unmatched: unmatchedReversalRecords.length,
+                unmatched_path: unmatchedLog?.path ?? null,
                 base44: ledgerReversals.base44 || null
             },
             settlement_blocks: {
@@ -1752,12 +1796,13 @@ export function runSilentFailureAudit({
     checkoutGate = null,
     reversals,
     reversalWindowDays = DEFAULT_REVERSAL_WINDOW_DAYS,
+    unmatchedReversals,
     settlementBlocks,
     payoutClaims,
     exportConfirmDays = DEFAULT_EXPORT_CONFIRM_DAYS
 } = {}) {
     const at = now instanceof Date ? now : new Date(now);
-    const detected = detectSilentFailures({ root, now: at, env, heartbeat, maxSilenceMin, stallDays, webhookProbes, paypalReconciliation, storefrontProbe, shopifyPriceDrift, checkoutGate, reversals, reversalWindowDays, settlementBlocks, payoutClaims, exportConfirmDays });
+    const detected = detectSilentFailures({ root, now: at, env, heartbeat, maxSilenceMin, stallDays, webhookProbes, paypalReconciliation, storefrontProbe, shopifyPriceDrift, checkoutGate, reversals, reversalWindowDays, unmatchedReversals, settlementBlocks, payoutClaims, exportConfirmDays });
     const stamp = iso(at);
     const stateFile = path.join(root, 'data', 'resilience', 'silent-state.json');
     const previous = readJson(stateFile) || { findings: {} };

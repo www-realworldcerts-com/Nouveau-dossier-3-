@@ -185,6 +185,19 @@ export const FINDING_CATALOG = {
         owner_action: 'Deliver or refund the listed orders and record the outcome in the fulfilment queue.',
         sla_hours: 4
     },
+    REVENUE_REVERSAL_SOURCE_MISMATCH: {
+        domain: 'revenue',
+        severity: 'critical',
+        title: 'The local and production copies of a reversal disagree on the money',
+        impact: 'One refund or dispute exists in both ledgers under one provider id but with different amounts or currencies. The merge keeps one copy, so whichever source is read first decides how much money the books say came back: a wrong amount is netted against a capture and every total, payout and reconciliation built on it is wrong, with no signal that the two writers disagreed.',
+        containment: 'Do not trust either copy or settle the affected capture until the provider amount is known. Do not hand-edit one copy to match the other without provider evidence.',
+        obligation: 'Reconcile the disagreed reversal against the provider refund or dispute and record the correct amount and currency in both ledgers.',
+        remedy: 'Look up the refund or dispute id at PayPal, compare its amount and currency with both recorded copies, then correct the wrong row through the idempotent reversal write (the provider id keeps one row) and confirm the duplicate write is refused.',
+        mitigation: 'mergeRevenueReversals compares every duplicate provider identity before keeping the first record and reports each disagreement, so an amount or currency conflict is an incident instead of a silent choice of source.',
+        verification: 'Both ledgers hold one row for the provider refund or dispute, with the provider\'s amount and currency, and the next audit reports no REVENUE_REVERSAL_SOURCE_MISMATCH finding.',
+        owner_action: 'Check each listed refund or dispute at PayPal and correct the ledger copy that disagrees.',
+        sla_hours: 4
+    },
     REVENUE_REVERSED_AFTER_FULFILLMENT: {
         domain: 'revenue',
         severity: 'high',
@@ -636,14 +649,64 @@ export function readRevenueReversals(root = process.cwd(), { ledgerDir } = {}) {
  *
  * Production reversals land in Base44; the loop's own reversals land in the
  * local ledger. The same refund can be in both (a local run and a deployed
- * webhook), so records are deduplicated by their event id, falling back to
- * the capture the reversal names. Sources are merged in the order given, and
+ * webhook), so records are deduplicated by the provider refund/dispute id,
+ * falling back to the event id. Sources are merged in the order given, and
  * the first record for an id wins, so a caller that passes the production
- * ledger first gets its row rather than the local copy.
+ * ledger first gets its row rather than the local copy. A duplicate that
+ * states a different amount or currency is reported in `conflicts`: keeping
+ * one copy silently would let whichever source came first decide the money.
  */
+/** The signed amount and currency of a reversal row, normalised to compare. */
+function reversalMoney(record) {
+    const amount = Math.abs(Number(record?.amount));
+    return {
+        amount: Number.isFinite(amount) ? Number(amount.toFixed(6)) : null,
+        currency: String(record?.currency ?? '').trim().toUpperCase() || null
+    };
+}
+
+/**
+ * How two copies of one provider refund or dispute disagree, or null.
+ *
+ * A missing amount or currency on one copy is unknown, not a disagreement:
+ * older rows can lack a field without contradicting the other ledger. Only two
+ * stated values that differ raise the incident.
+ */
+function reversalSourceConflict(identity, kept, ignored) {
+    const keptMoney = reversalMoney(kept?.record);
+    const ignoredMoney = reversalMoney(ignored?.record);
+    const amountDisagrees =
+        keptMoney.amount != null && ignoredMoney.amount != null && keptMoney.amount !== ignoredMoney.amount;
+    const currencyDisagrees =
+        Boolean(keptMoney.currency && ignoredMoney.currency) && keptMoney.currency !== ignoredMoney.currency;
+    if (!amountDisagrees && !currencyDisagrees) return null;
+
+    const [providerType, ...providerRest] = identity.split(':');
+    const row = (entry, money) => ({
+        file: entry?.file ?? null,
+        source: entry?.source ?? null,
+        event_id: entry?.record?.event_id ?? null,
+        ...money
+    });
+    return {
+        identity,
+        provider_type: providerType,
+        provider_id: providerRest.join(':') || null,
+        capture_id: kept?.record?.reversal_of ?? ignored?.record?.reversal_of ?? null,
+        disagreement: [
+            ...(amountDisagrees ? ['amount'] : []),
+            ...(currencyDisagrees ? ['currency'] : [])
+        ],
+        kept: row(kept, keptMoney),
+        ignored: row(ignored, ignoredMoney)
+    };
+}
+
 export function mergeRevenueReversals(sources = [], { base44 = null } = {}) {
     const records = [];
-    const seen = new Set();
+    const seen = new Map();
+    const conflicts = [];
+    const seenConflicts = new Set();
     const settledCaptures = [];
     const seenSettled = new Set();
     const parts = [];
@@ -674,8 +737,18 @@ export function mergeRevenueReversals(sources = [], { base44 = null } = {}) {
                             ? `capture:${record.reversal_of}|${record.status || ''}|${record.amount ?? ''}`
                             : null));
             if (identity) {
-                if (seen.has(identity)) continue;
-                seen.add(identity);
+                const kept = seen.get(identity);
+                if (kept) {
+                    // One provider identity, two values: the first copy is still
+                    // kept, but the disagreement is reported, not swallowed.
+                    const conflict = reversalSourceConflict(identity, kept, entry);
+                    if (conflict && !seenConflicts.has(identity)) {
+                        seenConflicts.add(identity);
+                        conflicts.push(conflict);
+                    }
+                    continue;
+                }
+                seen.set(identity, entry);
             }
             records.push(entry);
         }
@@ -683,6 +756,8 @@ export function mergeRevenueReversals(sources = [], { base44 = null } = {}) {
     return {
         directory: parts.join(' + ') || null,
         records,
+        // Copies of one provider refund/dispute that state different money.
+        conflicts,
         settled_captures: settledCaptures,
         ...(base44 ? { base44 } : {})
     };
@@ -1052,6 +1127,25 @@ export function detectSilentFailures({
     // revenue number. The join key is the capture id the fulfilment path now
     // records on the queue line of a delivered order.
     const ledgerReversals = reversals === undefined ? readRevenueReversals(root) : reversals;
+    // The merge keeps the production copy of a reversal seen in both ledgers.
+    // That is only safe while the copies agree: if they state different amounts
+    // or currencies, silently trusting the first one would make a wrong figure
+    // the ledger total. The merge reports the disagreement instead.
+    const reversalSourceConflicts = Array.isArray(ledgerReversals.conflicts)
+        ? ledgerReversals.conflicts
+        : [];
+    if (reversalSourceConflicts.length) {
+        const listed = reversalSourceConflicts.map(conflict =>
+            `${conflict.provider_type} ${conflict.provider_id || 'unknown'} ` +
+            `(${conflict.kept.amount ?? '?'} ${conflict.kept.currency || '?'} vs ` +
+            `${conflict.ignored.amount ?? '?'} ${conflict.ignored.currency || '?'})`);
+        add('REVENUE_REVERSAL_SOURCE_MISMATCH', `${reversalSourceConflicts.length} provider reversal(s) are recorded differently in the local and production ledgers: ${listed.join(', ')}. One of the two copies is wrong, so no total that uses it can be trusted until the provider amount is confirmed.`, {
+            count: reversalSourceConflicts.length,
+            ledger: ledgerReversals.directory || null,
+            base44: ledgerReversals.base44 || null,
+            conflicts: reversalSourceConflicts
+        });
+    }
     const deliveredByCapture = new Map();
     for (const entry of latest) {
         const captureId = String(entry.capture_id || '').trim();

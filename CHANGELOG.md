@@ -1,6 +1,15 @@
 # Changelog
 
 ## 2026-11-25
+- When the local and production ledgers hold the same provider refund or dispute
+  with different amounts or currencies, the audit now raises
+  `REVENUE_REVERSAL_SOURCE_MISMATCH` (critical) instead of silently keeping
+  whichever copy was read first. The merge still keeps one row so a reversal is
+  not counted twice, but it compares every duplicate's amount and currency and
+  reports the difference, naming both copies and the provider id. A field that
+  only one copy states is unknown, not a disagreement. An offline test merges a
+  refund with two amounts and a dispute with two currencies and asserts both
+  conflicts and the finding.
 - The negative reversal write is now idempotent by the provider's refund or
   dispute id, not only by the reversal event id. The webhook, an import and a
   retry can each see one refund under their own event id; the local ledger and

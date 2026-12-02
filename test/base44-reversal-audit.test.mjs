@@ -264,6 +264,88 @@ test('the same reversal seen in both ledgers is counted once, production first',
     assert.equal(merged.base44.status, 'ok');
 });
 
+test('the same refund disagreeing across ledgers is a critical finding, not a silent first copy', () => {
+    const production = {
+        directory: 'base44:RevenueEvent',
+        records: [{
+            file: 'base44:rev-row-1',
+            source: 'base44',
+            record: {
+                event_id: 'REFUND_A',
+                reversal_of: CAPTURE,
+                status: 'refunded',
+                amount: -19,
+                currency: 'USD',
+                paypal_refund_id: 'REF-1'
+            }
+        }]
+    };
+    const local = {
+        directory: '/tmp/ledger',
+        records: [
+            // One provider refund, a different amount from the production row.
+            {
+                file: 'reversal_refund_1.json',
+                record: {
+                    event_id: 'REFUND_B',
+                    reversal_of: CAPTURE,
+                    status: 'refunded',
+                    amount: -7,
+                    currency: 'USD',
+                    metadata: { paypal_refund_id: 'REF-1' }
+                }
+            },
+            // One provider dispute, a different currency.
+            {
+                file: 'reversal_dispute_1.json',
+                record: {
+                    event_id: 'DISPUTE_A',
+                    reversal_of: CAPTURE,
+                    status: 'disputed',
+                    amount: -19,
+                    currency: 'EUR',
+                    metadata: { paypal_dispute_id: 'PP-D-1' }
+                }
+            },
+            {
+                file: 'reversal_dispute_2.json',
+                record: {
+                    event_id: 'DISPUTE_B',
+                    reversal_of: CAPTURE,
+                    status: 'disputed',
+                    amount: -19,
+                    currency: 'USD',
+                    metadata: { paypal_dispute_id: 'PP-D-1' }
+                }
+            }
+        ]
+    };
+
+    const merged = mergeRevenueReversals([production, local], { base44: { status: 'ok' } });
+
+    assert.equal(merged.records.length, 2, 'one row per provider identity is still kept');
+    assert.equal(merged.conflicts.length, 2, 'each disagreement is reported');
+    const [refund, dispute] = merged.conflicts;
+    assert.equal(refund.provider_type, 'refund');
+    assert.equal(refund.provider_id, 'REF-1');
+    assert.deepEqual(refund.disagreement, ['amount']);
+    assert.equal(refund.kept.amount, 19, 'the production copy is the one kept');
+    assert.equal(refund.ignored.amount, 7);
+    assert.equal(dispute.provider_id, 'PP-D-1');
+    assert.deepEqual(dispute.disagreement, ['currency']);
+    assert.equal(dispute.kept.currency, 'EUR');
+    assert.equal(dispute.ignored.currency, 'USD');
+
+    const { findings } = detectSilentFailures(cleanOptions({ reversals: merged }));
+    const finding = findings.find(item => item.code === 'REVENUE_REVERSAL_SOURCE_MISMATCH');
+
+    assert.ok(finding, 'a disagreement between two ledger copies must be an incident');
+    assert.equal(finding.severity, 'critical');
+    assert.equal(finding.evidence.count, 2);
+    assert.match(finding.detail, /refund REF-1 \(19 USD vs 7 USD\)/);
+    assert.match(finding.detail, /dispute PP-D-1 \(19 EUR vs 19 USD\)/);
+});
+
 test('a Base44-only reversal on a delivered order is the finding', async () => {
     const { base44 } = fakeBase44([base44Reversal()]);
     const read = await readBase44RevenueReversals(base44, CFG);

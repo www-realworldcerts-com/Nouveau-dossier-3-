@@ -1,6 +1,13 @@
 # Changelog
 
 ## 2026-11-25
+- A refund or a dispute the PayPal ledgers recorded under two event ids is now
++  netted once, by the provider's refund or dispute id, so one returned payment
++  can no longer be subtracted twice and make the settlement gate refuse the rest
++  of a legitimate payout. The settlement gate, its batch totals and the
++  silent-failure merge all key the same way; a row with no provider identity
++  still falls back to its event id. Tests write one refund and one dispute in
++  both ledgers under different event ids and assert each is counted once.
 - A revenue row settled by the PayPal batch sync now records when it became
   paid, in the same `settled_at` field the daemon and the payout webhook write,
   along with the batch that paid it. The sync was the last writer of `paid_out`

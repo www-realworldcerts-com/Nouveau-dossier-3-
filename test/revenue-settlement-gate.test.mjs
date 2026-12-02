@@ -77,16 +77,29 @@ function fakeBase44(row, { reversals = [] } = {}) {
 }
 
 /** A refund/reversal row as the webhook writes it: negative, naming the capture. */
-function reversalRow({ amount = 19, capture = CAPTURE, type = 'refunded', currency = 'USD' } = {}) {
+function reversalRow({
+    amount = 19,
+    capture = CAPTURE,
+    type = 'refunded',
+    currency = 'USD',
+    eventId = `refund_${capture}`,
+    refundId = 'REF-1',
+    disputeId = null
+} = {}) {
     return {
         id: `rev-${type}-${amount}`,
         created_date: '2026-11-21T10:00:00.000Z',
         amount: -amount,
         currency,
         occurred_at: '2026-11-21T09:59:00.000Z',
-        event_id: `refund_${capture}`,
+        event_id: eventId,
         status: 'VERIFIED',
-        metadata: { reversal_of: capture, reversal_type: type, paypal_refund_id: 'REF-1' }
+        metadata: {
+            reversal_of: capture,
+            reversal_type: type,
+            ...(refundId ? { paypal_refund_id: refundId } : {}),
+            ...(disputeId ? { paypal_dispute_id: disputeId } : {})
+        }
     };
 }
 
@@ -110,7 +123,14 @@ function useLocalReversals(t, records) {
 }
 
 /** A reversal row as `applyRevenueReversal` writes it to the local ledger. */
-function localReversal({ amount = 7, capture = CAPTURE, type = 'refunded', eventId = `refund_${CAPTURE}` } = {}) {
+function localReversal({
+    amount = 7,
+    capture = CAPTURE,
+    type = 'refunded',
+    eventId = `refund_${CAPTURE}`,
+    refundId = 'REF-1',
+    disputeId = null
+} = {}) {
     return {
         event_id: eventId,
         amount: -amount,
@@ -119,6 +139,12 @@ function localReversal({ amount = 7, capture = CAPTURE, type = 'refunded', event
         source: 'paypal',
         status: type,
         reversal_of: capture,
+        metadata: {
+            reversal_of: capture,
+            reversal_type: type,
+            ...(refundId ? { paypal_refund_id: refundId } : {}),
+            ...(disputeId ? { paypal_dispute_id: disputeId } : {})
+        },
         created_at: '2026-11-21T10:00:00.000Z'
     };
 }
@@ -323,10 +349,10 @@ test('a row whose capture another ledger row already paid is refused', async t =
 
 test('one ledger scan totals the reversals of every capture', async t => {
     const rows = [
-        reversalRow({ amount: 7 }),
-        reversalRow({ amount: 3, type: 'reversed' }),
-        reversalRow({ amount: 5, capture: CAPTURE }),
-        reversalRow({ amount: 9, capture: OTHER_CAPTURE }),
+        reversalRow({ amount: 7, eventId: 'REFUND-7', refundId: 'REF-7' }),
+        reversalRow({ amount: 3, type: 'reversed', eventId: 'REVERSAL-3', refundId: null }),
+        reversalRow({ amount: 5, eventId: 'REFUND-5', refundId: 'REF-5' }),
+        reversalRow({ amount: 9, capture: OTHER_CAPTURE, eventId: 'REFUND-OTHER', refundId: 'REF-9' }),
         revenueRow({ metadata: { paypal_capture_id: CAPTURE } })
     ];
     let listCalls = 0;
@@ -729,6 +755,62 @@ test('a refund recorded in both ledgers is netted once', async t => {
 
     assert.equal(result.ok, true, result.detail);
     assert.equal(result.reversed_amount, 7, 'the same refund is one return, not two');
+    assert.equal(result.amount, 12);
+});
+
+test('the same refund under two event ids is netted once by its refund id', async t => {
+    stubChain(t, BOUND_EVIDENCE);
+    useRegistry(t, [CAPTURE]);
+    // The local copy and the production row name the same provider refund, but
+    // each was written under its own event id.
+    useLocalReversals(t, [
+        localReversal({ amount: 7, eventId: 'REFUND-local-copy', refundId: 'REF-1' })
+    ]);
+    const production = reversalRow({
+        amount: 7,
+        eventId: 'WH-REFUND-copy',
+        refundId: 'REF-1'
+    });
+    const { base44 } = fakeBase44(
+        revenueRow({ metadata: { paypal_capture_id: CAPTURE } }),
+        { reversals: [production] }
+    );
+
+    const result = await authorizeRevenueSettlement(base44, CFG, { revenueEventId: 'rev-1' });
+
+    assert.equal(result.ok, true, result.detail);
+    assert.equal(result.reversed_amount, 7, 'one provider refund is one return, not two');
+    assert.equal(result.amount, 12);
+});
+
+test('the same dispute under two event ids is netted once by its dispute id', async t => {
+    stubChain(t, BOUND_EVIDENCE);
+    useRegistry(t, [CAPTURE]);
+    useLocalReversals(t, [
+        localReversal({
+            amount: 7,
+            type: 'disputed',
+            eventId: 'DISPUTE-local-copy',
+            refundId: null,
+            disputeId: 'PP-D-1'
+        })
+    ]);
+    const production = reversalRow({
+        amount: 7,
+        type: 'disputed',
+        eventId: 'WH-DISPUTE-copy',
+        refundId: null,
+        disputeId: 'PP-D-1'
+    });
+    const { base44 } = fakeBase44(
+        revenueRow({ metadata: { paypal_capture_id: CAPTURE } }),
+        { reversals: [production] }
+    );
+
+    const result = await authorizeRevenueSettlement(base44, CFG, { revenueEventId: 'rev-1' });
+
+    assert.equal(result.ok, true, result.detail);
+    assert.equal(result.reversed_amount, 7, 'one provider dispute is one return, not two');
     assert.equal(result.amount, 12);
 });
 

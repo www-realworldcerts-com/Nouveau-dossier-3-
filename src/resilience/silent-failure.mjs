@@ -658,11 +658,21 @@ export function mergeRevenueReversals(sources = [], { base44 = null } = {}) {
         }
         for (const entry of source.records || []) {
             const record = entry?.record ?? {};
-            const identity = record.event_id
-                ? `event:${record.event_id}`
-                : (record.reversal_of
-                    ? `capture:${record.reversal_of}|${record.status || ''}|${record.amount ?? ''}`
-                    : null);
+            const meta = record.metadata ?? {};
+            const proof = record.verification_proof ?? meta.verification_proof ?? null;
+            const refundId = record.paypal_refund_id ?? meta.paypal_refund_id ?? proof?.refund_id ?? null;
+            const disputeId = record.paypal_dispute_id ?? meta.paypal_dispute_id ?? proof?.dispute_id ?? null;
+            // One provider refund (or dispute) can be written under two event
+            // ids, so the provider identity is what keeps the record single.
+            const identity = refundId
+                ? `refund:${String(refundId).trim()}`
+                : disputeId
+                    ? `dispute:${String(disputeId).trim()}`
+                    : (record.event_id
+                        ? `event:${record.event_id}`
+                        : (record.reversal_of
+                            ? `capture:${record.reversal_of}|${record.status || ''}|${record.amount ?? ''}`
+                            : null));
             if (identity) {
                 if (seen.has(identity)) continue;
                 seen.add(identity);

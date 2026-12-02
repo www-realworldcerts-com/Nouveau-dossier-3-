@@ -505,9 +505,32 @@ function reversalOf(row, cfg) {
   if (!BASE44_REVERSAL_TYPES.has(String(meta?.reversal_type ?? "").trim().toLowerCase())) return null;
   const amount = Math.abs(Number(row?.[cfg.fieldMap.amount]));
   if (!Number.isFinite(amount) || amount <= 0) return null;
+  const proof = meta?.verification_proof ?? row?.verification_proof ?? null;
   // The currency travels with the reversal: an amount netted against a capture
   // in another currency is not the money that came back from that sale.
-  return { captureId, amount, currency: normalizeCurrency(row?.[cfg.fieldMap.currency]) };
+  return {
+    captureId,
+    amount,
+    currency: normalizeCurrency(row?.[cfg.fieldMap.currency]),
+    refundId: meta?.paypal_refund_id ?? proof?.refund_id ?? null,
+    disputeId: meta?.paypal_dispute_id ?? proof?.dispute_id ?? null
+  };
+}
+
+/**
+ * The provider's own identity for a reversal: a refund id or a dispute id.
+ *
+ * The same refund can reach the ledger twice under different event ids (a
+ * webhook replay beside an import, or the local write beside the production
+ * one). Keying settlement on the provider id keeps that one refund, or one
+ * dispute, subtracted once; the event id is only a fallback for rows that
+ * carry no provider identity.
+ */
+function reversalProviderKeys({ refundId = null, disputeId = null } = {}) {
+  return [
+    refundId ? `refund:${String(refundId).trim()}` : null,
+    disputeId ? `dispute:${String(disputeId).trim()}` : null
+  ].filter(Boolean);
 }
 
 /**
@@ -533,6 +556,7 @@ export async function readCaptureReversals(base44, cfg, captureId, { pageSize = 
   let settled = false;
   const currencies = new Set();
   const reversalIds = new Set();
+  const providerIds = new Set();
   const eventField = cfg.fieldMap.externalId;
   const { scanned } = await scanRevenueLedger(base44, cfg, {
     pageSize,
@@ -548,7 +572,14 @@ export async function readCaptureReversals(base44, cfg, captureId, { pageSize = 
       }
       const reversal = reversalOf(row, cfg);
       if (!reversal || reversal.captureId !== id) return;
-      if (eventField && row?.[eventField] != null) reversalIds.add(String(row[eventField]));
+      const eventId = eventField && row?.[eventField] != null ? String(row[eventField]) : null;
+      const providerKeys = reversalProviderKeys(reversal);
+      if (
+        (eventId != null && reversalIds.has(eventId)) ||
+        providerKeys.some((key) => providerIds.has(key))
+      ) return;
+      if (eventId != null) reversalIds.add(eventId);
+      for (const key of providerKeys) providerIds.add(key);
       total += reversal.amount;
       count += 1;
       if (reversal.currency) currencies.add(reversal.currency);
@@ -558,10 +589,20 @@ export async function readCaptureReversals(base44, cfg, captureId, { pageSize = 
   // The production ledger is not the only place a refund can be recorded: the
   // webhook writes the local row first, and when the Base44 write fails that
   // copy is the only proof the money came back. A reversal present in both is
-  // the same refund and is netted once, keyed by its reversal event id.
+  // the same refund and is netted once, keyed by its provider refund/dispute
+  // identity; only a row that carries neither is keyed by its event id.
   for (const fact of readLocalReversalFacts()) {
     if (fact.capture_id !== id) continue;
-    if (fact.event_id && reversalIds.has(fact.event_id)) continue;
+    const providerKeys = reversalProviderKeys({
+      refundId: fact.refund_id,
+      disputeId: fact.dispute_id
+    });
+    if (
+      (fact.event_id && reversalIds.has(fact.event_id)) ||
+      providerKeys.some((key) => providerIds.has(key))
+    ) continue;
+    if (fact.event_id) reversalIds.add(fact.event_id);
+    for (const key of providerKeys) providerIds.add(key);
     total += fact.amount;
     count += 1;
     if (fact.currency) currencies.add(fact.currency);
@@ -586,6 +627,7 @@ export async function readReversalTotals(base44, cfg, { pageSize = 500, notBefor
   const totals = new Map();
   const settledCaptures = new Set();
   const reversalIds = new Set();
+  const providerIds = new Set();
   const eventField = cfg.fieldMap.externalId;
   const addReversal = (captureId, amount, currency) => {
     const entry = totals.get(captureId) ?? { total: 0, count: 0, currencies: new Set() };
@@ -606,15 +648,32 @@ export async function readReversalTotals(base44, cfg, { pageSize = 500, notBefor
       }
       const reversal = reversalOf(row, cfg);
       if (!reversal) return;
-      if (eventField && row?.[eventField] != null) reversalIds.add(String(row[eventField]));
+      const eventId = eventField && row?.[eventField] != null ? String(row[eventField]) : null;
+      const providerKeys = reversalProviderKeys(reversal);
+      if (
+        (eventId != null && reversalIds.has(eventId)) ||
+        providerKeys.some((key) => providerIds.has(key))
+      ) return;
+      if (eventId != null) reversalIds.add(eventId);
+      for (const key of providerKeys) providerIds.add(key);
       addReversal(reversal.captureId, reversal.amount, reversal.currency);
     }
   });
 
   // A refund the production write never landed is still in the local ledger, so
-  // one cycle reads both sources and nets each reversal once by its event id.
+  // one cycle reads both sources and nets each reversal once by its provider
+  // refund/dispute identity, falling back to its event id.
   for (const fact of readLocalReversalFacts()) {
-    if (fact.event_id && reversalIds.has(fact.event_id)) continue;
+    const providerKeys = reversalProviderKeys({
+      refundId: fact.refund_id,
+      disputeId: fact.dispute_id
+    });
+    if (
+      (fact.event_id && reversalIds.has(fact.event_id)) ||
+      providerKeys.some((key) => providerIds.has(key))
+    ) continue;
+    if (fact.event_id) reversalIds.add(fact.event_id);
+    for (const key of providerKeys) providerIds.add(key);
     addReversal(fact.capture_id, fact.amount, fact.currency);
   }
 

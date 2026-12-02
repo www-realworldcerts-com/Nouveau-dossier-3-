@@ -84,11 +84,17 @@ export function readLedgerReversalFacts(dir) {
         if (!captureId || !REVERSAL_TYPES.has(type)) return [];
         const amount = Math.abs(Number(record?.amount));
         if (!Number.isFinite(amount) || amount <= 0) return [];
+        const proof = record?.verification_proof ?? record?.metadata?.verification_proof ?? null;
         return [{
             event_id: record?.event_id == null ? null : String(record.event_id),
             capture_id: captureId,
             amount,
-            currency: String(record?.currency ?? '').toUpperCase()
+            currency: String(record?.currency ?? '').toUpperCase(),
+            // The provider's own identity for this reversal, so a refund or a
+            // dispute written under two event ids (local beside production) is
+            // netted once.
+            refund_id: record?.metadata?.paypal_refund_id ?? proof?.refund_id ?? null,
+            dispute_id: record?.metadata?.paypal_dispute_id ?? proof?.dispute_id ?? null
         }];
     });
 }

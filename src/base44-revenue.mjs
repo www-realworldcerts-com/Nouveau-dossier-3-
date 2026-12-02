@@ -1081,6 +1081,11 @@ async function decideRevenueSettlement(base44, cfg, { revenueEventId, reversalTo
     amount: netAmount,
     gross_amount: proof.amount,
     reversed_amount: reversals.total,
-    currency: normalizeCurrency(proof.currency)
+    currency: normalizeCurrency(proof.currency),
+    // The batch the row already records, so the caller can require the payout
+    // item completing it to belong to that same transfer. A row with no batch
+    // is not contradicted by any item: the item's batch is what the webhook
+    // records on it.
+    payout_batch_id: cfg.fieldMap.payoutBatchId ? row[cfg.fieldMap.payoutBatchId] ?? null : null
   };
 }

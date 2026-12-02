@@ -22,12 +22,13 @@ function payoutItem() {
     batch_id: null,
     recipient: '007810000448500030594182',
     amount: 19,
+    currency: 'USD',
     revenue_event_id: 'rev-1',
     status: 'processing'
   };
 }
 
-function revenueRow(metadata) {
+function revenueRow(metadata, overrides = {}) {
   return {
     id: 'rev-1',
     created_date: '2026-11-20T10:00:00.000Z',
@@ -36,7 +37,8 @@ function revenueRow(metadata) {
     occurred_at: '2026-11-20T09:59:00.000Z',
     event_id: 'CAPTURE-EVENT-1',
     status: 'VERIFIED',
-    metadata
+    metadata,
+    ...overrides
   };
 }
 
@@ -52,10 +54,10 @@ function payoutUpdate() {
   };
 }
 
-function fakeBase44(row) {
+function fakeBase44(row, itemOverrides = {}) {
   const itemUpdates = [];
   const revenueUpdates = [];
-  const item = payoutItem();
+  const item = { ...payoutItem(), ...itemOverrides };
   return {
     itemUpdates,
     revenueUpdates,
@@ -261,4 +263,66 @@ test('a block followed by a successful settlement is closed, not left open', asy
   assert.equal(log.records[1].outcome, 'settled');
   assert.equal(log.records[1].revenue_event_id, 'rev-1');
   assert.deepEqual(openSettlementBlocks(log.records), []);
+});
+
+test('a successful payout item must match the amount, currency and batch the gate authorised', async t => {
+  stubGateDependencies(t);
+  const logFile = useBlockLog(t);
+  useRegistry(t, [CAPTURE]);
+
+  const scenarios = [
+    {
+      name: 'a partial amount',
+      item: { amount: 1 },
+      row: {},
+      reason: 'payout_amount_mismatch'
+    },
+    {
+      name: 'another currency',
+      item: { currency: 'EUR' },
+      row: {},
+      reason: 'payout_currency_mismatch'
+    },
+    {
+      name: 'another batch',
+      item: { batch_id: 'BATCH-2' },
+      row: { payout_batch_id: 'BATCH-1' },
+      reason: 'payout_batch_mismatch'
+    },
+    {
+      name: 'the same transfer',
+      item: { batch_id: 'BATCH-1' },
+      row: { payout_batch_id: 'BATCH-1' },
+      reason: null
+    }
+  ];
+
+  for (const scenario of scenarios) {
+    const { base44, revenueUpdates } = fakeBase44(
+      revenueRow({ paypal_capture_id: CAPTURE }, scenario.row),
+      scenario.item
+    );
+
+    const result = await applyPayoutItemUpdate(base44, payoutUpdate());
+
+    if (scenario.reason) {
+      assert.equal(result.revenueUpdated, false, `${scenario.name} must not settle the row`);
+      assert.equal(result.revenueSettlement.reason, scenario.reason, scenario.name);
+      assert.deepEqual(revenueUpdates, [], `${scenario.name} must write nothing to the revenue row`);
+    } else {
+      assert.equal(result.revenueUpdated, true, `${scenario.name} settles the row`);
+      assert.equal(revenueUpdates.length, 1);
+      assert.equal(revenueUpdates[0].patch.status, 'paid_out');
+      assert.equal(revenueUpdates[0].patch.payout_batch_id, 'BATCH-1');
+    }
+  }
+
+  const log = readSettlementBlocks(process.cwd(), { env: process.env });
+  assert.equal(log.path, logFile);
+  assert.deepEqual(
+    log.records.filter(record => record.outcome === 'blocked').map(record => record.reason),
+    ['payout_amount_mismatch', 'payout_currency_mismatch', 'payout_batch_mismatch'],
+    'every mismatch is recorded where the audit reads it'
+  );
+  assert.equal(log.records.at(-1).outcome, 'settled', 'the matching item closes the last block');
 });

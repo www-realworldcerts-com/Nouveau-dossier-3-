@@ -1290,6 +1290,51 @@ async function applyPayoutBatchUpdate(base44, update) {
   return { ok: true, updated: true, batchId: batch?.[payoutBatchCfg.fieldMap.batchId] ?? null, id: updated?.id ?? batch.id };
 }
 
+/**
+ * The difference between the payout item PayPal reports as successful and the
+ * settlement the gate authorised, or null when the two are the same transfer.
+ *
+ * The gate proves the buyer's capture, not that this payout moved what it
+ * authorised. A partial item, an item in another currency, or an item from a
+ * different batch would otherwise mark the whole revenue row paid_out, so every
+ * field that identifies the transfer must agree before that write. A row that
+ * records no batch is not contradicted by the item's: the item's batch is what
+ * the webhook records on the row.
+ */
+function payoutItemSettlementMismatch(item, fieldMap, itemBatchId, settlement) {
+  const itemAmount = fieldMap.amount ? Number(item?.[fieldMap.amount]) : NaN;
+  const authorisedAmount = Number(settlement?.amount);
+  if (!Number.isFinite(itemAmount) || !Number.isFinite(authorisedAmount) || itemAmount !== authorisedAmount) {
+    return {
+      reason: "payout_amount_mismatch",
+      detail: `the payout item records ${Number.isFinite(itemAmount) ? itemAmount : "no amount"}, ` +
+        `the settlement authorised ${Number.isFinite(authorisedAmount) ? authorisedAmount : "no amount"}`
+    };
+  }
+
+  const itemCurrency = normalizeCurrency(fieldMap.currency ? item?.[fieldMap.currency] : null);
+  const authorisedCurrency = normalizeCurrency(settlement?.currency);
+  if (itemCurrency !== authorisedCurrency) {
+    return {
+      reason: "payout_currency_mismatch",
+      detail: `the payout item records ${itemCurrency || "no currency"}, ` +
+        `the settlement authorised ${authorisedCurrency || "no currency"}`
+    };
+  }
+
+  const rowBatchId = String(settlement?.payout_batch_id ?? "").trim();
+  const itemBatch = String(itemBatchId ?? "").trim();
+  if (rowBatchId && rowBatchId !== itemBatch) {
+    return {
+      reason: "payout_batch_mismatch",
+      detail: `the payout item belongs to batch ${itemBatch || "(none)"}, ` +
+        `the revenue row records batch ${rowBatchId}`
+    };
+  }
+
+  return null;
+}
+
 // Exported so the settlement-log wiring can be exercised without binding a
 // port or verifying a webhook signature.
 export async function applyPayoutItemUpdate(base44, update) {
@@ -1386,6 +1431,21 @@ export async function applyPayoutItemUpdate(base44, update) {
     // `ledger-sync.mjs` runs it on the script path: a paid_out row is money the
     // ledger says left the account, so it may not be written on an unproven row.
     revenueSettlement = await authorizeRevenueSettlement(base44, revenueCfg, { revenueEventId });
+
+    // The settlement is only this transfer if the item moving the money is the
+    // one the gate priced. A mismatch is a refusal like any other, written to
+    // the block log so the audit sees money that moved but did not settle.
+    if (revenueSettlement.ok) {
+      const mismatch = payoutItemSettlementMismatch(item, payoutItemCfg.fieldMap, batchId, revenueSettlement);
+      if (mismatch) {
+        revenueSettlement = {
+          ...revenueSettlement,
+          ok: false,
+          reason: mismatch.reason,
+          error: mismatch.detail
+        };
+      }
+    }
 
     if (revenueSettlement.ok) {
       const revPatch = { [revenueCfg.fieldMap.status]: "paid_out" };

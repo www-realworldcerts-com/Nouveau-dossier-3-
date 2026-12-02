@@ -1,6 +1,18 @@
 # Changelog
 
 ## 2026-11-25
+- A successful PayPal payout item can no longer settle a revenue row it does
+  not prove. The webhook wrote `paid_out` whenever an item reported `success`,
+  without comparing the item with the settlement the gate authorised: a partial
+  item, one in another currency, or one from a different batch still settled the
+  full row. The gate now returns the batch the row records, and the webhook
+  refuses with `payout_amount_mismatch`, `payout_currency_mismatch` or
+  `payout_batch_mismatch` — recorded in the settlement block log like every
+  other refusal — unless the item's amount equals the net the gate authorised,
+  its currency is the authorised one, and a row that records a batch is
+  completed by that batch. A row with no batch is not contradicted; the item's
+  batch is what the webhook records on it. Tests cover each mismatch and the
+  matching transfer.
 - A revenue row the PayPal payout webhook marks `paid_out` now records when,
   in the same `settled_at` field the daemon writes. The after-settlement audit
   orders a refund against that stamp, so a row settled by the webhook used to

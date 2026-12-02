@@ -1,6 +1,12 @@
 # Changelog
 
 ## 2026-11-25
+- Production refund and dispute rows are now netted only by the provider's
+  refund or dispute id: the event id on a production row no longer merges two
+  distinct returns that happen to share one, so two real refunds stay two
+  subtractions. A local copy is still matched against the production event ids,
+  so one refund read from both ledgers is still counted once, and the batch
+  totals fixture again records three separate refunds and asserts they total 15.
 - A refund or a dispute the PayPal ledgers recorded under two event ids is now
 +  netted once, by the provider's refund or dispute id, so one returned payment
 +  can no longer be subtracted twice and make the settlement gate refuse the rest

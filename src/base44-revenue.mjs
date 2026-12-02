@@ -523,8 +523,9 @@ function reversalOf(row, cfg) {
  * The same refund can reach the ledger twice under different event ids (a
  * webhook replay beside an import, or the local write beside the production
  * one). Keying settlement on the provider id keeps that one refund, or one
- * dispute, subtracted once; the event id is only a fallback for rows that
- * carry no provider identity.
+ * dispute, subtracted once. Two production rows are never merged by their event
+ * id: only a local copy is checked against the event ids the production ledger
+ * already recorded.
  */
 function reversalProviderKeys({ refundId = null, disputeId = null } = {}) {
   return [
@@ -572,14 +573,15 @@ export async function readCaptureReversals(base44, cfg, captureId, { pageSize = 
       }
       const reversal = reversalOf(row, cfg);
       if (!reversal || reversal.captureId !== id) return;
+      // Production rows are keyed by the provider's refund/dispute identity
+      // only: two event ids can name one refund, and two refunds with their
+      // own ids are two separate returns. The event id is recorded solely so a
+      // local copy of this row is not netted again below.
       const eventId = eventField && row?.[eventField] != null ? String(row[eventField]) : null;
       const providerKeys = reversalProviderKeys(reversal);
-      if (
-        (eventId != null && reversalIds.has(eventId)) ||
-        providerKeys.some((key) => providerIds.has(key))
-      ) return;
-      if (eventId != null) reversalIds.add(eventId);
+      if (providerKeys.some((key) => providerIds.has(key))) return;
       for (const key of providerKeys) providerIds.add(key);
+      if (eventId != null) reversalIds.add(eventId);
       total += reversal.amount;
       count += 1;
       if (reversal.currency) currencies.add(reversal.currency);
@@ -648,14 +650,14 @@ export async function readReversalTotals(base44, cfg, { pageSize = 500, notBefor
       }
       const reversal = reversalOf(row, cfg);
       if (!reversal) return;
+      // Production rows are merged by the provider's refund/dispute identity
+      // only; the event id below only keeps a local copy from being counted
+      // beside the production row that already covers it.
       const eventId = eventField && row?.[eventField] != null ? String(row[eventField]) : null;
       const providerKeys = reversalProviderKeys(reversal);
-      if (
-        (eventId != null && reversalIds.has(eventId)) ||
-        providerKeys.some((key) => providerIds.has(key))
-      ) return;
-      if (eventId != null) reversalIds.add(eventId);
+      if (providerKeys.some((key) => providerIds.has(key))) return;
       for (const key of providerKeys) providerIds.add(key);
+      if (eventId != null) reversalIds.add(eventId);
       addReversal(reversal.captureId, reversal.amount, reversal.currency);
     }
   });

@@ -83,7 +83,7 @@ function reversalRow({
     type = 'refunded',
     currency = 'USD',
     eventId = `refund_${capture}`,
-    refundId = 'REF-1',
+    refundId = null,
     disputeId = null
 } = {}) {
     return {
@@ -128,7 +128,7 @@ function localReversal({
     capture = CAPTURE,
     type = 'refunded',
     eventId = `refund_${CAPTURE}`,
-    refundId = 'REF-1',
+    refundId = null,
     disputeId = null
 } = {}) {
     return {
@@ -349,10 +349,10 @@ test('a row whose capture another ledger row already paid is refused', async t =
 
 test('one ledger scan totals the reversals of every capture', async t => {
     const rows = [
-        reversalRow({ amount: 7, eventId: 'REFUND-7', refundId: 'REF-7' }),
-        reversalRow({ amount: 3, type: 'reversed', eventId: 'REVERSAL-3', refundId: null }),
-        reversalRow({ amount: 5, eventId: 'REFUND-5', refundId: 'REF-5' }),
-        reversalRow({ amount: 9, capture: OTHER_CAPTURE, eventId: 'REFUND-OTHER', refundId: 'REF-9' }),
+        reversalRow({ amount: 7 }),
+        reversalRow({ amount: 3, type: 'reversed' }),
+        reversalRow({ amount: 5, capture: CAPTURE }),
+        reversalRow({ amount: 9, capture: OTHER_CAPTURE }),
         revenueRow({ metadata: { paypal_capture_id: CAPTURE } })
     ];
     let listCalls = 0;

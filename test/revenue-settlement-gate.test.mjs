@@ -294,6 +294,28 @@ test('a supplied reversal map serves every row without reading the ledger', asyn
     assert.equal(result.reversed_amount, 7);
 });
 
+test('reversals that exceed the capture are refused and raised, never paid negative', async t => {
+    stubChain(t, BOUND_EVIDENCE);
+    useRegistry(t, [CAPTURE]);
+    const { base44, updates } = fakeBase44(
+        revenueRow({ metadata: { paypal_capture_id: CAPTURE } }),
+        { reversals: [reversalRow({ amount: 25 })] }
+    );
+
+    const result = await authorizeRevenueSettlement(base44, CFG, { revenueEventId: 'rev-1' });
+
+    assert.equal(result.ok, false);
+    assert.equal(result.reason, 'reversals_exceed_capture');
+    assert.match(result.detail, /returned 25 USD of the 19 USD capture/);
+    assert.ok(result.finding, 'the broken reversal total is raised, not only refused');
+    assert.equal(result.finding.code, 'REVENUE_REVERSALS_EXCEED_CAPTURE');
+    assert.equal(result.finding.severity, 'critical');
+    assert.equal(result.finding.evidence.capture_id, CAPTURE);
+    assert.equal(result.finding.evidence.gross_amount, 19);
+    assert.equal(result.finding.evidence.reversed_amount, 25);
+    assert.deepEqual(updates, [], 'no negative payout is written');
+});
+
 test('a supplied reversal map still refuses a fully returned capture', async t => {
     stubChain(t, BOUND_EVIDENCE);
     useRegistry(t, [CAPTURE]);

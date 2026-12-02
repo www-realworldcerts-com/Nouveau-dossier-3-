@@ -1,6 +1,15 @@
 # Changelog
 
 ## 2026-11-25
+- A capture whose reversal rows return more than the capture itself is now
+  refused with `reversals_exceed_capture` and raised as a critical
+  `REVENUE_REVERSALS_EXCEED_CAPTURE` finding, instead of being netted into a
+  negative payout that paid money in the wrong direction. This is a broken
+  record (one refund written twice, or a partial refund larger than the sale),
+  not a fully refunded capture: that still reads `refunded_before_settlement`.
+  The finding names the capture, its gross and reversed amounts and nothing is
+  written. An offline test over-refunds a 19 USD capture by 25 USD and asserts
+  the refusal, the finding and an empty ledger.
 - When the local and production ledgers hold the same provider refund or dispute
   with different amounts or currencies, the audit now raises
   `REVENUE_REVERSAL_SOURCE_MISMATCH` (critical) instead of silently keeping

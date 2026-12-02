@@ -1000,6 +1000,8 @@ async function findRevenueRowById(entity, revenueEventId) {
  * Never throws. The caller must write nothing when `ok` is false and report
  * `reason` instead of letting the settlement disappear.
  */
+export const REVENUE_REVERSALS_EXCEED_CAPTURE = "REVENUE_REVERSALS_EXCEED_CAPTURE";
+
 export async function authorizeRevenueSettlement(base44, cfg, options = {}) {
   try {
     return await decideRevenueSettlement(base44, cfg, options);
@@ -1157,6 +1159,42 @@ async function decideRevenueSettlement(base44, cfg, { revenueEventId, reversalTo
   }
 
   const netAmount = roundMoney(proof.amount - reversals.total);
+  // Reversals that together return more than the capture are not a smaller
+  // payout: either one refund was recorded twice, or a partial refund exceeds
+  // the sale. A negative payout would move money in the wrong direction, so it
+  // is refused here and raised as its own finding instead of netted.
+  if (reversals.count > 0 && reversals.total > proof.amount) {
+    const detail =
+      `${reversals.count} reversal row(s) returned ${reversals.total} ${proof.currency} of ` +
+      `the ${proof.amount} ${proof.currency} capture; more came back than the sale, ` +
+      "so nothing is paid and the reversal rows must be reconciled";
+    return {
+      ok: false,
+      reason: "reversals_exceed_capture",
+      psp_id: verification.psp_id,
+      detail,
+      finding: {
+        code: REVENUE_REVERSALS_EXCEED_CAPTURE,
+        domain: "revenue",
+        severity: "critical",
+        title: "The reversals of a capture return more than the capture itself",
+        detail:
+          `A capture of ${proof.amount} ${proof.currency} carries reversals totalling ` +
+          `${reversals.total} ${proof.currency}, so the return exceeds the sale. ` +
+          "A payout would be negative: the same refund may be recorded twice, or not all " +
+          "of it is a real return of this capture.",
+        evidence: {
+          capture_id: verification.psp_id,
+          gross_amount: proof.amount,
+          reversed_amount: reversals.total,
+          reversal_count: reversals.count,
+          currencies: Array.isArray(reversals.currencies) ? reversals.currencies : [],
+          captured_at: row.created_date ?? null
+        },
+        detected_at: new Date().toISOString()
+      }
+    };
+  }
   if (reversals.count > 0 && netAmount <= 0) {
     return {
       ok: false,

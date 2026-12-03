@@ -3,11 +3,18 @@ import { ProofValidator } from './proof-validator.mjs';
 import { EvidenceIntegrityChain } from './evidence-integrity.mjs';
 import { classifyRevenueProof, revenueVerificationProof } from './revenue-verification.mjs';
 import { RedressEngine } from '../resilience/redress.mjs';
+import { verifyPayPalCapture } from './psp/paypal-capture-verifier.mjs';
 
 /** The only statuses that can mean money moved. */
 const MOVED_STATUSES = ['VERIFIED', 'settled', 'paid_out'];
 
 export class MoneyMovedGate {
+  /**
+   * PSP-backed capture verifier. Reassignable in tests (stubbed provider).
+   * Production uses verifyPayPalCapture, which contacts PayPal when creds exist.
+   */
+  static verifyCapture = verifyPayPalCapture;
+
   /**
    * HARD GATE:
    * This must be called before:
@@ -64,6 +71,33 @@ export class MoneyMovedGate {
     //    and this gate is not the place to confirm it.
     if (!MOVED_STATUSES.includes(event.status)) {
       throw new Error(`MONEY_GATE_FAIL: invalid_status (${event.status})`);
+    }
+
+    // 6. PSP-backed confirmation. The registry and evidence chain are records
+    //    we hold; before money moves, ask the provider itself whether the
+    //    capture exists with the recorded amount and currency, so a row can
+    //    never be marked paid_out on a capture PayPal never confirmed.
+    const pspProof = revenueVerificationProof({
+      metadata: event.metadata,
+      verification_proof: event.verification_proof
+    });
+    if (pspProof?.psp_id) {
+      let pspResult;
+      try {
+        pspResult = await MoneyMovedGate.verifyCapture(pspProof.psp_id, {
+          amount: pspProof.amount,
+          currency: pspProof.currency
+        });
+      } catch (err) {
+        throw new Error(`MONEY_GATE_FAIL: psp_capture_unreachable (${err?.message ?? err})`);
+      }
+      if (!pspResult || pspResult.ok !== true) {
+        const reason = pspResult?.reason ? `: ${pspResult.reason}` : '';
+        const providerAmount = pspResult?.amount != null
+          ? ` (provider: ${pspResult.amount} ${pspResult.currency ?? ''})`
+          : '';
+        throw new Error(`MONEY_GATE_FAIL: psp_capture_not_confirmed${reason}${providerAmount}`);
+      }
     }
 
     // If this returns, money is REAL

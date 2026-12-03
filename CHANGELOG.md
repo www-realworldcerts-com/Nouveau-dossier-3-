@@ -1,6 +1,18 @@
 # Changelog
 
 ## 2026-11-25
+- The money-moved gate now confirms a capture against PayPal before it can be
+  marked `paid_out`. `MoneyMovedGate.assertMoneyMoved` calls a PSP-backed
+  verifier (`MoneyMovedGate.verifyCapture`, overridable for tests) that asks
+  the provider whether the capture exists with the recorded amount and currency;
+  a capture PayPal does not confirm (missing, non-completed, amount or currency
+  mismatch, or unreachable provider) is refused as
+  `MONEY_GATE_FAIL: psp_capture_not_confirmed` / `psp_capture_unreachable`
+  instead of being approved on stored proof alone. The default verifier
+  (`src/real/psp/paypal-capture-verifier.mjs`) contacts PayPal only when
+  credentials are present and skips otherwise, so offline and unconfigured
+  hosts keep working; `test/money-moved-gate.test.mjs` covers the pass and
+  refusal paths with a stubbed provider.
 - A capture whose refunds exceed it is now reported as its own finding. The
   money-moved gate already refused such a capture (`reversals_exceed_capture`)
   and returned it as `REVENUE_REVERSALS_EXCEED_CAPTURE`, but nothing persisted

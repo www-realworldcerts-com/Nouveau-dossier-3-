@@ -32,21 +32,25 @@ function revenueEvent(overrides = {}) {
  * evidence chain are stubbed: each is tested where it lives. `failProof` proves
  * the gate refuses before it ever asks a downstream check.
  */
-function stubDownstream(t, { failProof = null } = {}) {
+function stubDownstream(t, { failProof = null, pspOk = true, pspResult = null } = {}) {
     const saved = {
         proof: ProofValidator.assertValid,
         chain: EvidenceIntegrityChain.assertEventBound,
-        allowed: RedressEngine.prototype.isSettlementAllowed
+        allowed: RedressEngine.prototype.isSettlementAllowed,
+        verifyCapture: MoneyMovedGate.verifyCapture
     };
     ProofValidator.assertValid = async () => {
         if (failProof) throw new Error(failProof);
     };
     EvidenceIntegrityChain.assertEventBound = async () => true;
     RedressEngine.prototype.isSettlementAllowed = () => true;
+    MoneyMovedGate.verifyCapture = async () =>
+        pspResult ?? (pspOk ? { ok: true } : { ok: false, reason: 'psp_capture_not_confirmed' });
     t.after(() => {
         ProofValidator.assertValid = saved.proof;
         EvidenceIntegrityChain.assertEventBound = saved.chain;
         RedressEngine.prototype.isSettlementAllowed = saved.allowed;
+        MoneyMovedGate.verifyCapture = saved.verifyCapture;
     });
 }
 
@@ -135,4 +139,34 @@ test('a provider-backed event with a moved status passes', async t => {
     assert.equal(await MoneyMovedGate.assertMoneyMoved(revenueEvent()), true);
     assert.equal(await MoneyMovedGate.assertMoneyMoved(revenueEvent({ status: 'settled' })), true);
     assert.equal(await MoneyMovedGate.assertMoneyMoved(revenueEvent({ status: 'paid_out' })), true);
+});
+
+test('a capture the provider does not confirm is refused before money moves', async t => {
+    stubDownstream(t, { pspOk: false, pspResult: { ok: false, reason: 'capture_not_found (HTTP 404)' } });
+    await assert.rejects(
+        MoneyMovedGate.assertMoneyMoved(revenueEvent()),
+        /MONEY_GATE_FAIL: psp_capture_not_confirmed: capture_not_found \(HTTP 404\)/
+    );
+});
+
+test('a capture whose provider amount disagrees is refused', async t => {
+    stubDownstream(t, { pspResult: { ok: false, reason: 'amount_mismatch', amount: 42, currency: 'USD' } });
+    await assert.rejects(
+        MoneyMovedGate.assertMoneyMoved(revenueEvent()),
+        /MONEY_GATE_FAIL: psp_capture_not_confirmed: amount_mismatch \(provider: 42 USD\)/
+    );
+});
+
+test('a capture the provider confirms is allowed through the gate', async t => {
+    stubDownstream(t, { pspResult: { ok: true, amount: 19, currency: 'USD', status: 'COMPLETED' } });
+    assert.equal(await MoneyMovedGate.assertMoneyMoved(revenueEvent()), true);
+});
+
+test('a provider that cannot be reached refuses rather than passing', async t => {
+    stubDownstream(t);
+    MoneyMovedGate.verifyCapture = async () => { throw new Error('network_down'); };
+    await assert.rejects(
+        MoneyMovedGate.assertMoneyMoved(revenueEvent()),
+        /MONEY_GATE_FAIL: psp_capture_unreachable \(network_down\)/
+    );
 });

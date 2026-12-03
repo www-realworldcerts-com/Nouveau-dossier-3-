@@ -1,6 +1,16 @@
 # Changelog
 
 ## 2026-11-25
+- A reversal no ledger could net is now one durable open line keyed by the
+  provider's refund or dispute id, not by the notification's event id. A retried
+  webhook and a later import carry two event ids for one refund, so the second
+  record no longer opens a second line and the retry now closes the line the
+  webhook opened instead of applying the return again; a line written before
+  this change, under its event id, is still found and closed. Records with no
+  provider identity still fall back to their event id. An offline test records
+  one refund under two event ids and asserts a single line, a single open
+  record and a close that leaves nothing open, and keys a dispute by its
+  dispute id.
 - A capture whose reversal rows return more than the capture itself is now
   refused with `reversals_exceed_capture` and raised as a critical
   `REVENUE_REVERSALS_EXCEED_CAPTURE` finding, instead of being netted into a

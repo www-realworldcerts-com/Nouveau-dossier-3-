@@ -15,7 +15,8 @@ import {
     closeUnmatchedReversal,
     openUnmatchedReversals,
     readUnmatchedReversals,
-    recordUnmatchedReversal
+    recordUnmatchedReversal,
+    unmatchedReversalKey
 } from '../src/resilience/unmatched-reversals.mjs';
 import { retryOpenUnmatchedReversals } from '../src/real/ledger/retry-unmatched-reversals.mjs';
 import { getRevenueConfigFromEnv } from '../src/base44-revenue.mjs';
@@ -157,4 +158,39 @@ test('an unmatched reversal is applied when the capture appears, and only then c
     assert.equal(present.created[0].amount, -7);
     assert.equal(present.created[0].metadata.reversal_of, CAPTURE_ID);
     assert.equal(openUnmatchedReversals(readUnmatchedReversals(root, { env }).records).length, 0);
+});
+
+test('one refund under two event ids is one open line, keyed by its provider refund id', () => {
+    const root = tempRoot();
+    const env = {};
+
+    assert.equal(recordUnmatchedReversal(root, unmatched(), env).recorded, true);
+
+    // The same refund arrives from an import under its own event id.
+    const second = recordUnmatchedReversal(
+        root,
+        unmatched({ reversal_event_id: 'IMPORT-REFUND-1', ledger: 'base44' }),
+        env
+    );
+    assert.equal(second.recorded, false, 'the provider refund id keeps one open record');
+    assert.equal(second.reason, 'already_open');
+    assert.equal(second.key, `refund:${REFUND_ID}`);
+    assert.equal(readUnmatchedReversals(root, { env }).records.length, 1);
+
+    // The retry closes the line the webhook opened, even under another event id.
+    assert.equal(
+        closeUnmatchedReversal(root, unmatched({ reversal_event_id: 'IMPORT-REFUND-1' }), env).recorded,
+        true
+    );
+    assert.equal(openUnmatchedReversals(readUnmatchedReversals(root, { env }).records).length, 0);
+
+    // A dispute without a refund id is keyed by its dispute id instead.
+    assert.equal(
+        unmatchedReversalKey({
+            capture_id: CAPTURE_ID,
+            reversal_event_id: 'DISPUTE-WEBHOOK-1',
+            metadata: { paypal_dispute_id: 'PP-D-27803' }
+        }),
+        'dispute:PP-D-27803'
+    );
 });

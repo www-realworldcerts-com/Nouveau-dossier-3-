@@ -24,12 +24,19 @@ export function unmatchedReversalLogPath(root = process.cwd(), { env = process.e
 /**
  * One reversal event is one line, whatever failed to record it.
  *
- * The local write and the production write can both report the same reversal;
- * keying on the provider refund/dispute identity keeps one open record instead
- * of two. A record with no event id falls back to the capture and its amount so
- * an older writer still produces a stable key.
+ * The local write and the production write can both report the same reversal,
+ * and so can a webhook replay beside an import: each can carry its own event
+ * id for one refund. The provider refund/dispute id is the stable identity, so
+ * it is keyed first and a retry closes the line the webhook opened instead of
+ * opening a second one and applying the return twice. A record with no
+ * provider identity falls back to its event id, then to the capture and its
+ * amount so an older writer still produces a stable key.
  */
 export function unmatchedReversalKey(record = {}) {
+    const refundId = String(record?.metadata?.paypal_refund_id ?? '').trim();
+    if (refundId) return `refund:${refundId}`;
+    const disputeId = String(record?.metadata?.paypal_dispute_id ?? '').trim();
+    if (disputeId) return `dispute:${disputeId}`;
     const eventId = String(record?.reversal_event_id ?? '').trim();
     if (eventId) return eventId;
     const captureId = String(record?.capture_id ?? '').trim();
@@ -42,8 +49,20 @@ export function unmatchedReversalKey(record = {}) {
     ].join('|');
 }
 
+/**
+ * The keys a line can still be found by, including the event id a line
+ * written before provider-id keying was stored under. A retry must close that
+ * older line rather than leaving it open beside a new one.
+ */
+function unmatchedReversalIdentities(record = {}) {
+    const keys = [unmatchedReversalKey(record)];
+    const eventId = String(record?.reversal_event_id ?? '').trim();
+    if (eventId && !keys.includes(eventId)) keys.push(eventId);
+    return keys.filter(Boolean);
+}
+
 function append(root, record, env) {
-    const key = unmatchedReversalKey(record);
+    const key = String(record?.key ?? '').trim() || unmatchedReversalKey(record);
     if (!key) return { recorded: false, reason: 'no_key' };
     const file = unmatchedReversalLogPath(root, { env });
     const line = { ...record, key, at: record?.at || new Date().toISOString() };
@@ -98,20 +117,24 @@ export function openUnmatchedReversals(records = []) {
 export function recordUnmatchedReversal(root = process.cwd(), record = {}, env = process.env) {
     const key = unmatchedReversalKey(record);
     if (!key) return { recorded: false, reason: 'no_key' };
+    const identities = new Set(unmatchedReversalIdentities(record));
     const existing = openUnmatchedReversals(readUnmatchedReversals(root, { env }).records)
-        .find(open => open.key === key);
+        .find(open => identities.has(open.key));
     if (existing && existing.reason === record.reason) {
         return { recorded: false, reason: 'already_open', key };
     }
-    return append(root, { ...record, outcome: UNMATCHED_REVERSAL }, env);
+    return append(root, { ...record, key, outcome: UNMATCHED_REVERSAL }, env);
 }
 
 /** Close a pending reversal after it has been applied to the production ledger. */
 export function closeUnmatchedReversal(root = process.cwd(), record = {}, env = process.env) {
     const key = unmatchedReversalKey(record);
     if (!key) return { recorded: false, reason: 'no_key' };
+    const identities = new Set(unmatchedReversalIdentities(record));
     const open = openUnmatchedReversals(readUnmatchedReversals(root, { env }).records)
-        .some(line => line.key === key);
+        .find(line => identities.has(line.key));
     if (!open) return { recorded: false, reason: 'not_open', key };
-    return append(root, { ...record, outcome: UNMATCHED_REVERSAL_APPLIED }, env);
+    // The closing line reuses the open line's key, so a line written under its
+    // event id is the one this closes and the audit stops raising it.
+    return append(root, { ...record, key: open.key, outcome: UNMATCHED_REVERSAL_APPLIED }, env);
 }

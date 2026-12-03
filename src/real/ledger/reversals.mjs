@@ -171,12 +171,15 @@ function reversalProviderKeys(record) {
  * dispute id is, so a second write through another event id is refused instead
  * of adding a second negative row that the reports would count twice.
  */
-function findExistingReversal(records, providerKeys) {
+function findExistingReversal(records, providerKeys, captureId) {
     if (providerKeys.length === 0) return null;
-    return records.find(({ record }) =>
-        (record?.reversal_of || record?.metadata?.reversal_of) &&
-        reversalProviderKeys(record).some((key) => providerKeys.includes(key))
-    ) ?? null;
+    return records.find(({ record }) => {
+        const reversed = String(record?.reversal_of ?? record?.metadata?.reversal_of ?? '').trim();
+        // One dispute id covers every transaction the dispute names, so the
+        // provider identity only names this return alongside its capture.
+        return reversed === captureId &&
+            reversalProviderKeys(record).some((key) => providerKeys.includes(key));
+    }) ?? null;
 }
 
 function fileForReversal(dir, key) {
@@ -439,7 +442,7 @@ export function applyRevenueReversal({ dir, reversal, apply = false, now = new D
     // identity, so one refund is one negative row however many writers saw it.
     const existing =
         ledger.records.find(({ record }) => record?.event_id === key) ??
-        findExistingReversal(ledger.records, providerKeys);
+        findExistingReversal(ledger.records, providerKeys, captureId);
     if (existing) {
         return {
             applied: false,

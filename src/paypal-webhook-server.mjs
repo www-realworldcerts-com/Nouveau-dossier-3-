@@ -15,7 +15,7 @@ import {
 } from "./paypal-api.mjs";
 import { OwnerSettlementEnforcer } from "./policy/owner-settlement.mjs";
 import { mapPayPalWebhookToRevenueEvent } from "./paypal-event-mapper.mjs";
-import { dispatchVerifiedPayPalReversal } from "./real/ledger/reversal-dispatch.mjs";
+import { dispatchVerifiedPayPalReversals } from "./real/ledger/reversal-dispatch.mjs";
 import {
   authorizeRevenueSettlement,
   createBase44RevenueEventIdempotent,
@@ -1353,6 +1353,29 @@ function rememberUnmatchedReversal(reversal, { evidence = null, reason = null, l
     ledger: ledger ?? evidence?.ledger ?? null,
     reason: evidence?.reason ?? reason ?? null
   });
+}
+
+/** The reversal report a webhook response shows, with its production write. */
+function reversalResponsePayload(result, base44Result) {
+  return {
+    applied: result?.applied === true,
+    reason: result?.reason,
+    reversal_event_id: result?.reversal_event_id ?? null,
+    capture_event_id: result?.capture_event_id ?? null,
+    finding: result?.finding ?? null,
+    error: result?.error ?? null,
+    base44: base44Result
+      ? {
+          applied: base44Result.applied === true,
+          reason: base44Result.reason,
+          revenue_event_id: base44Result.revenue_event_id ?? null,
+          reversal_event_id: base44Result.reversal_event_id ?? null,
+          capture_event_id: base44Result.capture_event_id ?? null,
+          finding: base44Result.finding ?? null,
+          error: base44Result.error ?? null
+        }
+      : null
+  };
 }
 
 // Exported so the settlement-log wiring can be exercised without binding a
@@ -2973,20 +2996,23 @@ if (args.check === true || args["config-check"] === true) {
     // A refund, capture reversal or dispute is money leaving: write the
     // negative, capture-keyed event now instead of leaving it to an operator
     // running `npm run ledger:reverse` after the totals were already read.
-    const reversalResult = dispatchVerifiedPayPalReversal(evt);
-    if (reversalResult.finding) {
-      process.stderr.write(
-        `FINDING ${reversalResult.finding.code} [${reversalResult.finding.severity}] ` +
-        `${reversalResult.finding.detail}\n`
-      );
-      rememberUnmatchedReversal(reversalResult.reversal, { evidence: reversalResult.finding.evidence });
-    } else if (reversalResult.reason === "reversal_failed") {
-      process.stderr.write(
-        `FINDING REVENUE_REVERSAL_NOT_RECORDED [critical] A verified ` +
-        `${reversalResult.reversal?.type ?? "reversal"} could not be written to the ledger: ` +
-        `${reversalResult.error}\n`
-      );
-      rememberUnmatchedReversal(reversalResult.reversal, { reason: "reversal_failed", ledger: "local" });
+    // A dispute can cover several transactions, so every reversal is written.
+    const paypalReversals = dispatchVerifiedPayPalReversals(evt);
+    for (const reversalResult of paypalReversals.results) {
+      if (reversalResult.finding) {
+        process.stderr.write(
+          `FINDING ${reversalResult.finding.code} [${reversalResult.finding.severity}] ` +
+          `${reversalResult.finding.detail}\n`
+        );
+        rememberUnmatchedReversal(reversalResult.reversal, { evidence: reversalResult.finding.evidence });
+      } else if (reversalResult.reason === "reversal_failed") {
+        process.stderr.write(
+          `FINDING REVENUE_REVERSAL_NOT_RECORDED [critical] A verified ` +
+          `${reversalResult.reversal?.type ?? "reversal"} could not be written to the ledger: ` +
+          `${reversalResult.error}\n`
+        );
+        rememberUnmatchedReversal(reversalResult.reversal, { reason: "reversal_failed", ledger: "local" });
+      }
     }
 
     const revenueCfg = getRevenueConfigFromEnv();
@@ -2999,7 +3025,7 @@ if (args.check === true || args["config-check"] === true) {
     const wantRevenueWrite = shouldWriteRevenueFromPayPal() && !!revenueEvent;
     // The production ledger is Base44: a refund must reverse the capture row
     // there, not only the local files, or reported revenue stays overstated.
-    const wantBase44Reversal = shouldWriteRevenueFromPayPal() && reversalResult.dispatched;
+    const wantBase44Reversal = shouldWriteRevenueFromPayPal() && paypalReversals.dispatched;
     const payoutUpdate = mapPayPalWebhookToPayoutItemUpdate(evt);
     const wantPayoutStatusWrite = shouldWritePayoutStatusFromPayPal() && !!payoutUpdate;
     const payoutBatchUpdate = mapPayPalWebhookToPayoutBatchUpdate(evt);
@@ -3075,41 +3101,45 @@ if (args.check === true || args["config-check"] === true) {
       }
     }
 
-    let base44Reversal = null;
+    const base44ReversalResults = [];
     if (wantBase44Reversal && base44) {
-      try {
-        base44Reversal = await createBase44RevenueReversal(base44, revenueCfg, reversalResult.reversal);
-      } catch (err) {
-        base44Reversal = {
-          applied: false,
-          reason: "reversal_failed",
-          error: truncate(err?.message ?? String(err), 500)
-        };
-      }
+      for (const reversalResult of paypalReversals.results) {
+        let base44Reversal = null;
+        try {
+          base44Reversal = await createBase44RevenueReversal(base44, revenueCfg, reversalResult.reversal);
+        } catch (err) {
+          base44Reversal = {
+            applied: false,
+            reason: "reversal_failed",
+            error: truncate(err?.message ?? String(err), 500)
+          };
+        }
+        base44ReversalResults.push(base44Reversal);
 
-      if (base44Reversal.finding) {
-        process.stderr.write(
-          `FINDING ${base44Reversal.finding.code} [${base44Reversal.finding.severity}] ` +
-          `${base44Reversal.finding.detail}\n`
-        );
-        rememberUnmatchedReversal(reversalResult.reversal, { evidence: base44Reversal.finding.evidence });
-      } else if (base44Reversal.reason === "reversal_failed") {
-        process.stderr.write(
-          `FINDING REVENUE_REVERSAL_NOT_RECORDED [critical] A verified ` +
-          `${reversalResult.reversal?.type ?? "reversal"} could not be written to the Base44 ` +
-          `${revenueCfg.entityName} ledger: ${base44Reversal.error}\n`
-        );
-        rememberUnmatchedReversal(reversalResult.reversal, { reason: "reversal_failed", ledger: "base44" });
-      } else if (base44Reversal.applied || base44Reversal.reason === "already_reversed") {
-        // The production row exists now, so any pending line for this reversal
-        // is satisfied even if the local copy was the one that failed first.
-        // The close carries the provider refund or dispute id: the line was
-        // keyed by it, and an event-id-only close never finds it, so the audit
-        // keeps raising a refund the production ledger already netted.
-        closeAppliedUnmatchedReversal(process.cwd(), {
-          reversal: reversalResult.reversal,
-          applied: base44Reversal
-        });
+        if (base44Reversal.finding) {
+          process.stderr.write(
+            `FINDING ${base44Reversal.finding.code} [${base44Reversal.finding.severity}] ` +
+            `${base44Reversal.finding.detail}\n`
+          );
+          rememberUnmatchedReversal(reversalResult.reversal, { evidence: base44Reversal.finding.evidence });
+        } else if (base44Reversal.reason === "reversal_failed") {
+          process.stderr.write(
+            `FINDING REVENUE_REVERSAL_NOT_RECORDED [critical] A verified ` +
+            `${reversalResult.reversal?.type ?? "reversal"} could not be written to the Base44 ` +
+            `${revenueCfg.entityName} ledger: ${base44Reversal.error}\n`
+          );
+          rememberUnmatchedReversal(reversalResult.reversal, { reason: "reversal_failed", ledger: "base44" });
+        } else if (base44Reversal.applied || base44Reversal.reason === "already_reversed") {
+          // The production row exists now, so any pending line for this reversal
+          // is satisfied even if the local copy was the one that failed first.
+          // The close carries the provider refund or dispute id: the line was
+          // keyed by it, and an event-id-only close never finds it, so the audit
+          // keeps raising a refund the production ledger already netted.
+          closeAppliedUnmatchedReversal(process.cwd(), {
+            reversal: reversalResult.reversal,
+            applied: base44Reversal
+          });
+        }
       }
     }
 
@@ -3240,28 +3270,21 @@ if (args.check === true || args["config-check"] === true) {
       revenueStored: wantRevenueWrite,
       revenueCreatedId,
       revenueDeduped,
-      reversal: reversalResult.dispatched
+      reversal: paypalReversals.dispatched && paypalReversals.results[0]
         ? {
             dispatched: true,
-            applied: reversalResult.applied === true,
-            reason: reversalResult.reason,
-            reversal_event_id: reversalResult.reversal_event_id ?? null,
-            capture_event_id: reversalResult.capture_event_id ?? null,
-            finding: reversalResult.finding ?? null,
-            error: reversalResult.error ?? null,
-            base44: base44Reversal
-              ? {
-                  applied: base44Reversal.applied === true,
-                  reason: base44Reversal.reason,
-                  revenue_event_id: base44Reversal.revenue_event_id ?? null,
-                  reversal_event_id: base44Reversal.reversal_event_id ?? null,
-                  capture_event_id: base44Reversal.capture_event_id ?? null,
-                  finding: base44Reversal.finding ?? null,
-                  error: base44Reversal.error ?? null
-                }
-              : null
+            ...reversalResponsePayload(
+              paypalReversals.results[0],
+              base44ReversalResults[0]
+            )
           }
-        : { dispatched: false, reason: reversalResult.reason },
+        : { dispatched: false, reason: paypalReversals.reason },
+      // A dispute can cover several transactions: every reversal is reported,
+      // with `reversal` above still the first for a caller that expects one.
+      reversals: paypalReversals.results.map((result, index) => ({
+        dispatched: true,
+        ...reversalResponsePayload(result, base44ReversalResults[index])
+      })),
       payoutStatusUpdated: payoutStatusResult?.updated === true,
       payoutStatusResult,
       payoutBatchStatusUpdated: payoutBatchStatusResult?.updated === true,

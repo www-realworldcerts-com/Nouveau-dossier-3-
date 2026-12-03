@@ -9,7 +9,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-import { mapPayPalWebhookToRevenueReversal } from '../src/paypal-event-mapper.mjs';
+import { mapPayPalWebhookToRevenueReversals } from '../src/paypal-event-mapper.mjs';
 import { applyRevenueReversal } from '../src/real/ledger/reversals.mjs';
 
 const args = process.argv.slice(2);
@@ -54,20 +54,26 @@ try {
     process.exit(2);
 }
 
-const reversal = mapPayPalWebhookToRevenueReversal(raw);
-if (!reversal) {
+// A dispute can cover several transactions, so every capture it names is
+// reversed; only the first was, leaving the rest counted as revenue.
+const reversals = mapPayPalWebhookToRevenueReversals(raw);
+if (!reversals.length) {
     console.error(`Not a refund, capture reversal or dispute event: ${raw?.event_type ?? '(no event_type)'}`);
     process.exit(2);
 }
 
-let report;
-try {
-    report = applyRevenueReversal({ dir, reversal, apply });
-} catch (error) {
-    console.error(error.message);
-    process.exit(2);
-}
+let refused = false;
+for (const reversal of reversals) {
+    let report;
+    try {
+        report = applyRevenueReversal({ dir, reversal, apply });
+    } catch (error) {
+        console.error(error.message);
+        process.exit(2);
+    }
 
-emit(report);
-if (report.finding) process.exit(2);
+    emit(report);
+    if (report.finding) refused = true;
+}
+if (refused) process.exit(2);
 if (!apply) console.log('Dry run: pass --apply to write the reversal.');

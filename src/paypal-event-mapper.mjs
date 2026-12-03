@@ -22,6 +22,63 @@ function captureFromLinks(links) {
   return String(up?.href ?? "").split("/").filter(Boolean).pop() || null;
 }
 
+/**
+ * The transactions a dispute names, each with its own capture.
+ *
+ * A fresh dispute may not list them yet and falls back to the single
+ * transaction id on the dispute itself. Two entries naming one capture are one
+ * reversal, not two.
+ */
+function disputedTransactions(resource) {
+  const listed = Array.isArray(resource?.disputed_transactions) ? resource.disputed_transactions : [];
+  const transactions = [];
+  const seen = new Set();
+  for (const transaction of listed) {
+    const captureId = String(transaction?.seller_transaction_id ?? "").trim();
+    if (!captureId || seen.has(captureId)) continue;
+    seen.add(captureId);
+    transactions.push({ captureId, transaction });
+  }
+  if (transactions.length) return transactions;
+  const captureId = String(resource?.seller_transaction_id ?? "").trim();
+  return captureId ? [{ captureId, transaction: null }] : [];
+}
+
+/**
+ * One reversal per transaction a dispute covers, never only the first.
+ *
+ * The dispute total cannot be split across several captures, so with more than
+ * one transaction each reversal is keyed and named by its own capture, and the
+ * amount comes from the transaction itself (or the ledger's whole capture when
+ * it states none). A single-transaction dispute keeps its old event id and the
+ * dispute's own amount, so a replay still finds the row it already wrote.
+ */
+function disputeReversals(resource, { type, externalPrefix, eventId = null }) {
+  const transactions = disputedTransactions(resource);
+  const multi = transactions.length > 1;
+  const disputeId = resource?.dispute_id ?? null;
+  return transactions.map(({ captureId, transaction }) => {
+    const amount = multi
+      ? readAmount(transaction?.seller_amount)
+      : readAmount(resource?.dispute_amount ?? transaction?.seller_amount);
+    return {
+      type,
+      captureId,
+      externalId: multi
+        ? `${externalPrefix}_${disputeId ?? eventId ?? ""}_${captureId}`
+        : `${externalPrefix}_${disputeId ?? eventId ?? ""}`,
+      ...amount,
+      metadata: {
+        paypal_dispute_id: disputeId,
+        // The dispute id alone is one key for every transaction it covers, so
+        // a multi-transaction dispute also names the transaction its line is
+        // about and the unmatched log keeps one line per capture.
+        ...(multi ? { paypal_dispute_transaction_id: captureId } : {})
+      }
+    };
+  });
+}
+
 /** What a reversal event takes money back from, or null for other events. */
 function reversalSubject(evt) {
   const resource = evt?.resource ?? null;
@@ -65,17 +122,14 @@ function reversalSubject(evt) {
   }
 
   if (evt?.event_type === "CUSTOMER.DISPUTE.CREATED") {
-    const transaction = resource?.disputed_transactions?.[0] ?? null;
-    const disputeId = resource?.dispute_id ?? null;
-    return {
+    // A dispute can cover several transactions, and each one is money taken
+    // back from its own capture: only the first was reversed, so the rest
+    // stayed counted as revenue the buyer took back.
+    return disputeReversals(resource, {
       type: "disputed",
-      captureId: transaction?.seller_transaction_id ?? resource?.seller_transaction_id ?? null,
-      externalId: `DISPUTE_${disputeId ?? evt.id ?? ""}`,
-      // A dispute may not state an amount yet; the ledger then reverses the
-      // whole capture.
-      ...readAmount(resource?.dispute_amount ?? transaction?.seller_amount),
-      metadata: { paypal_dispute_id: disputeId }
-    };
+      externalPrefix: "DISPUTE",
+      eventId: evt.id
+    });
   }
 
   // A dispute resolved in the seller's favour means the money stayed with us:
@@ -84,43 +138,52 @@ function reversalSubject(evt) {
   if (evt?.event_type === "CUSTOMER.DISPUTE.RESOLVED") {
     const outcome = String(resource?.dispute_outcome?.outcome_code ?? "").toUpperCase();
     if (outcome !== "RESOLVED_SELLER_FAVOURS") return null;
-    const transaction = resource?.disputed_transactions?.[0] ?? null;
-    const disputeId = resource?.dispute_id ?? null;
-    return {
+    // A won dispute restores every return it had subtracted, one per
+    // transaction, not only the first.
+    return disputeReversals(resource, {
       type: "dispute_won",
-      captureId: transaction?.seller_transaction_id ?? resource?.seller_transaction_id ?? null,
-      externalId: `DISPUTE_WON_${disputeId ?? evt.id ?? ""}`,
-      ...readAmount(resource?.dispute_amount ?? transaction?.seller_amount),
-      metadata: { paypal_dispute_id: disputeId }
-    };
+      externalPrefix: "DISPUTE_WON",
+      eventId: evt.id
+    });
   }
 
   return null;
 }
 
 /**
- * Map a refund, reversal or dispute to the capture it takes money back from.
- * Returns null for every other event. `amount` is null when the provider did not
+ * Map a refund, reversal or dispute to every capture it takes money back from.
+ * Returns an empty list for every other event, and one entry per transaction
+ * when a dispute covers several. `amount` is null when the provider did not
  * state one, so the ledger can reverse the original capture amount instead.
  */
-export function mapPayPalWebhookToRevenueReversal(evt, { defaultCurrency = "USD" } = {}) {
+export function mapPayPalWebhookToRevenueReversals(evt, { defaultCurrency = "USD" } = {}) {
   const subject = evt && typeof evt === "object" ? reversalSubject(evt) : null;
-  if (!subject?.captureId) return null;
+  const subjects = Array.isArray(subject) ? subject : subject ? [subject] : [];
 
-  return {
-    type: subject.type,
-    amount: subject.value,
-    currency: String(subject.currency || defaultCurrency).toUpperCase(),
+  return subjects.filter(one => one?.captureId).map(one => ({
+    type: one.type,
+    amount: one.value,
+    currency: String(one.currency || defaultCurrency).toUpperCase(),
     occurredAt: evt.create_time ?? new Date().toISOString(),
     source: "paypal",
-    externalId: subject.externalId,
-    original_capture_id: String(subject.captureId),
+    externalId: one.externalId,
+    original_capture_id: String(one.captureId),
     metadata: {
       paypal_event_type: evt.event_type ?? null,
       paypal_event_id: evt.id ?? null,
-      ...subject.metadata
+      ...one.metadata
     }
-  };
+  }));
+}
+
+/**
+ * The first reversal of an event that covers several transactions.
+ *
+ * The ledger path uses the plural so no transaction is left counted as
+ * revenue; this stays for a caller that handles one reversal.
+ */
+export function mapPayPalWebhookToRevenueReversal(evt, options = {}) {
+  return mapPayPalWebhookToRevenueReversals(evt, options)[0] ?? null;
 }
 
 export function mapPayPalWebhookToRevenueEvent(evt, { defaultCurrency = "USD" } = {}) {

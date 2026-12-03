@@ -1,6 +1,19 @@
 # Changelog
 
 ## 2026-11-25
+- A dispute covering several transactions now reverses every one of them, not
+  only the first. The mapper read `disputed_transactions[0]` and produced a
+  single capture-keyed reversal, so the other transactions stayed counted as
+  revenue the buyer had taken back, and a won dispute restored only the first
+  return. Each disputed transaction now gets its own reversal, keyed and named
+  by its own capture, with the transaction's own amount (the dispute total is
+  not one transaction's); a multi-transaction dispute also keys its unmatched
+  line and production dedupe by capture, since one dispute id covers them all.
+  A single-transaction dispute keeps its old event id and amount, so a replay
+  still finds the row it wrote. An offline test opens a three-transaction
+  dispute against three captures and asserts three negative rows net revenue
+  to zero, then resolves it in the seller's favour and asserts all three
+  captures are whole again.
 - A refund the production ledger applies now closes its pending unmatched line
   instead of leaving it open forever. The webhook's close passed the capture,
   event id, type and amount but not the provider refund or dispute id, while

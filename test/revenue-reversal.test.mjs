@@ -11,7 +11,11 @@ process.env.EVIDENCE_CHAIN_PATH = path.join(
     'evidence-chain.json'
 );
 
-import { mapPayPalWebhookToRevenueReversal } from '../src/paypal-event-mapper.mjs';
+import {
+    mapPayPalWebhookToRevenueReversal,
+    mapPayPalWebhookToRevenueReversals
+} from '../src/paypal-event-mapper.mjs';
+import { dispatchVerifiedPayPalReversals } from '../src/real/ledger/reversal-dispatch.mjs';
 import {
     REVENUE_REVERSAL_AMOUNT_INVALID,
     REVENUE_REVERSAL_WITHOUT_CAPTURE,
@@ -351,6 +355,95 @@ test('one refund written under two event ids is one negative ledger row', () => 
         summarizeRevenueEvents(records).by_currency[0].verified,
         0,
         'the refund is subtracted once, not twice'
+    );
+});
+
+test('a dispute covering several transactions reverses every capture it names', () => {
+    const dir = ledgerDir();
+    // Provider-shaped ids: a capture no provider issued is not verified money.
+    const captureIds = ['3C679366HH908993F', '4D780477II019004G', '5E891588JJ120115H'];
+    const amounts = [75, 50, 25];
+
+    for (const [index, captureId] of captureIds.entries()) {
+        writeJsonAtomic(path.join(dir, `revenue_capture_${index}.json`), captureRecord({
+            event_id: `WH-CAPTURE-${index + 1}`,
+            amount: amounts[index],
+            verification_proof: { type: 'psp_transaction_id', psp_id: captureId },
+            metadata: { kind: 'client_to_owner', paypal_capture_id: captureId }
+        }));
+    }
+
+    const opened = {
+        id: 'WH-DISPUTE-MULTI-1',
+        event_type: 'CUSTOMER.DISPUTE.CREATED',
+        create_time: '2026-02-04T10:00:00Z',
+        resource: {
+            dispute_id: 'PP-D-112233',
+            status: 'OPEN',
+            // The dispute total is not one transaction's amount, so each
+            // transaction states its own and gets its own reversal.
+            dispute_amount: { value: '150.00', currency_code: 'USD' },
+            disputed_transactions: captureIds.map((captureId, index) => ({
+                seller_transaction_id: captureId,
+                seller_amount: { value: amounts[index].toFixed(2), currency_code: 'USD' }
+            }))
+        }
+    };
+
+    const reversals = mapPayPalWebhookToRevenueReversals(opened);
+    assert.equal(reversals.length, 3, 'every disputed transaction is reversed');
+    assert.deepEqual(reversals.map((reversal) => reversal.original_capture_id), captureIds);
+    assert.deepEqual(reversals.map((reversal) => reversal.amount), amounts);
+    assert.equal(
+        new Set(reversals.map((reversal) => reversal.externalId)).size,
+        3,
+        'each reversal has its own event id'
+    );
+
+    const batch = dispatchVerifiedPayPalReversals(opened, { dir });
+    assert.equal(batch.dispatched, true);
+    assert.equal(batch.results.filter((result) => result.applied).length, 3);
+
+    const reversed = readLedgerRecords(dir).records.map(({ record }) => record);
+    assert.equal(
+        reversed.filter((record) => record.reversal_of).length,
+        3,
+        'each capture has its own negative row'
+    );
+    assert.equal(
+        summarizeRevenueEvents(reversed).by_currency[0].verified,
+        0,
+        'nothing the buyer took back stays counted'
+    );
+
+    // A won dispute restores every transaction, not only the first.
+    const wonEvent = {
+        id: 'WH-DISPUTE-MULTI-2',
+        event_type: 'CUSTOMER.DISPUTE.RESOLVED',
+        create_time: '2026-02-11T10:00:00Z',
+        resource: {
+            dispute_id: 'PP-D-112233',
+            dispute_outcome: { outcome_code: 'RESOLVED_SELLER_FAVOURS' },
+            disputed_transactions: captureIds.map((captureId, index) => ({
+                seller_transaction_id: captureId,
+                seller_amount: { value: amounts[index].toFixed(2), currency_code: 'USD' }
+            }))
+        }
+    };
+    assert.equal(
+        mapPayPalWebhookToRevenueReversals(wonEvent).length,
+        3,
+        'every transaction is restored'
+    );
+
+    const restored = dispatchVerifiedPayPalReversals(wonEvent, { dir });
+    assert.equal(restored.results.filter((result) => result.applied).length, 3);
+
+    const credits = readLedgerRecords(dir).records.map(({ record }) => record);
+    assert.equal(
+        summarizeRevenueEvents(credits).by_currency[0].verified,
+        150,
+        'the captures are whole again after the dispute is won'
     );
 });
 

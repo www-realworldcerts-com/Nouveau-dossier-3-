@@ -514,8 +514,11 @@ async function findCaptureRow(base44, cfg, captureId, { pageSize, providerKeys =
     onRow(row) {
       const meta = (metadataField ? row?.[metadataField] : null) ?? {};
       if (meta.reversal_of) {
+        // One dispute id covers every transaction the dispute names, so the
+        // provider identity only names a return alongside its own capture.
         if (
           !existingReversal &&
+          String(meta.reversal_of).trim() === captureId &&
           providerKeys.some((key) => recordReversalProviderKeys(row, metadataField).includes(key))
         ) {
           existingReversal = row;
@@ -740,7 +743,10 @@ export async function readReversalTotals(base44, cfg, { pageSize = 500, notBefor
       // only; the event id below only keeps a local copy from being counted
       // beside the production row that already covers it.
       const eventId = eventField && row?.[eventField] != null ? String(row[eventField]) : null;
-      const providerKeys = reversalIdentity(reversalProviderKeys(reversal), reversal.compensation);
+      // One dispute id covers every transaction the dispute names, so the
+      // provider identity only merges two rows of the same capture.
+      const providerKeys = reversalIdentity(reversalProviderKeys(reversal), reversal.compensation)
+        .map((key) => `${reversal.captureId}|${key}`);
       if (providerKeys.some((key) => providerIds.has(key))) return;
       for (const key of providerKeys) providerIds.add(key);
       if (eventId != null) reversalIds.add(eventId);
@@ -755,7 +761,7 @@ export async function readReversalTotals(base44, cfg, { pageSize = 500, notBefor
     const providerKeys = reversalIdentity(
       reversalProviderKeys({ refundId: fact.refund_id, disputeId: fact.dispute_id }),
       fact.compensation
-    );
+    ).map((key) => `${fact.capture_id}|${key}`);
     if (
       (fact.event_id && reversalIds.has(fact.event_id)) ||
       providerKeys.some((key) => providerIds.has(key))

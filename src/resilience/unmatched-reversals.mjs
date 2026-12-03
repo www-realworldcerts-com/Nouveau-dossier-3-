@@ -36,7 +36,10 @@ export function unmatchedReversalKey(record = {}) {
     const refundId = String(record?.metadata?.paypal_refund_id ?? '').trim();
     if (refundId) return `refund:${refundId}`;
     const disputeId = String(record?.metadata?.paypal_dispute_id ?? '').trim();
-    if (disputeId) return `dispute:${disputeId}`;
+    // One dispute id covers every transaction the dispute names, and each is a
+    // line of its own: a multi-transaction dispute also keys the transaction.
+    const transactionId = String(record?.metadata?.paypal_dispute_transaction_id ?? '').trim();
+    if (disputeId) return transactionId ? `dispute:${disputeId}:${transactionId}` : `dispute:${disputeId}`;
     const eventId = String(record?.reversal_event_id ?? '').trim();
     if (eventId) return eventId;
     const captureId = String(record?.capture_id ?? '').trim();

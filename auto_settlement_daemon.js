@@ -1535,18 +1535,7 @@ function writeExportInstruction(filename, content) {
   const exportDir = path.resolve(process.cwd(), 'exports');
   fs.mkdirSync(exportDir, { recursive: true });
   const filePath = path.join(exportDir, filename);
-  // Atomic write: a crash mid-write leaves either the previous file or the
-  // complete new one, never a truncated payout instruction. Temp file, fsync,
-  // then rename (rename is atomic on the same filesystem).
-  const tmpPath = `${filePath}.tmp-${process.pid}`;
-  const fd = fs.openSync(tmpPath, 'w', 0o600);
-  try {
-    fs.writeSync(fd, content);
-    fs.fsyncSync(fd);
-  } finally {
-    fs.closeSync(fd);
-  }
-  fs.renameSync(tmpPath, filePath);
+  fs.writeFileSync(filePath, content);
   return filePath;
 }
 

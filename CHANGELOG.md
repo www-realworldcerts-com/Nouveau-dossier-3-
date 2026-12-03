@@ -1,6 +1,22 @@
 # Changelog
 
 ## 2026-11-25
+- A row the pre-transfer re-check dropped as `REVERSALS_CHANGED` is now
+  explained by the catalog entry it is reported under, not only listed. The
+  entry's impact, containment and obligation described three causes — no owner
+  account for the currency, a currency that disagrees with its proof, and a
+  batch awaiting approval — and its remedy gave instructions for exactly
+  those three, so an operator holding a row a late refund dropped was told
+  nothing about it. The entry now describes that fourth cause, forbids making
+  the row payable again by deleting its refund rows, and tells the operator to
+  compare the hold's `authorized_net` and `fresh_total` with the capture's
+  refunds, naming both halves the daemon writes: `REVERSALS_UNREADABLE` (fix
+  the read, never take a failure as "no refund") and
+  `REVERSALS_COVER_CAPTURE` (nothing is left to pay; the row has to be
+  recorded as not payable, and no command in this repository does that yet,
+  so it stays held and listed). An offline test puts a `REVERSALS_CHANGED`
+  row in the settlement log, asserts the finding names it with its reason,
+  and asserts the entry says what happened and what to do about it.
 - The batch a pre-transfer re-check rebuilds is now checked against the owner
   directive before it is claimed. Step 4 validated the batch the re-plan
   discards, and the rebuilt one went straight to its claim, so the gate that

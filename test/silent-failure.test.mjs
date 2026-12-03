@@ -1045,6 +1045,46 @@ test('held revenue is its own finding, not a blocked payout', () => {
     assert.equal(finding.evidence.holds[0].detail, 'no owner account can pay EUR');
 });
 
+test('a hold left by the late-refund re-check is explained by its catalog entry', () => {
+    const { findings } = detectSilentFailures({
+        now: NOW,
+        ...cleanOptions({
+            settlementBlocks: {
+                path: 'settlement-blocks.ndjson',
+                records: [{
+                    key: 'revenue:evt-reheld-1',
+                    outcome: 'held',
+                    reason: 'REVERSALS_CHANGED',
+                    revenue_event_id: 'evt-reheld-1',
+                    capture_id: '5O190127TN364715R',
+                    amount: 19,
+                    currency: 'USD',
+                    detail: 'its reversals now cover the capture (0)',
+                    at: new Date(NOW.getTime() - 2 * 3600000).toISOString()
+                }]
+            }
+        })
+    });
+
+    const finding = findings.find(item => item.code === 'REVENUE_SETTLEMENT_HELD');
+    assert.ok(finding, findings.map(item => item.code).join(', '));
+    assert.match(finding.detail, /REVERSALS_CHANGED/);
+    assert.equal(finding.evidence.holds[0].reason, 'REVERSALS_CHANGED');
+
+    // An operator reading the entry has to find an instruction for the reason
+    // the daemon writes, not only for the three it wrote first: what the entry
+    // says happened, and what to do about it.
+    const entry = FINDING_CATALOG.REVENUE_SETTLEMENT_HELD;
+    assert.match(entry.impact, /refunds changed/, 'the impact names a changed refund');
+    assert.match(entry.containment, /refund rows/, 'containment forbids deleting the refunds');
+    assert.match(entry.obligation, /refunds reconciled/, 'the obligation includes reconciling them');
+    assert.match(entry.remedy, /REVERSALS_CHANGED/, 'the remedy names the reason the daemon writes');
+    assert.match(entry.remedy, /REVERSALS_UNREADABLE/, 'the unreadable half is named');
+    assert.match(entry.remedy, /REVERSALS_COVER_CAPTURE/, 'the covered half is named');
+    assert.match(entry.remedy, /authorized_net/);
+    assert.match(entry.remedy, /fresh_total/);
+});
+
 test('a healthy webhook probe adds no finding', () => {
     const probes = [{ url: 'https://host/api/webhooks/paypal', status: 400, verdict: 'reachable', ok: true }];
     const { findings } = detectSilentFailures({ now: NOW, ...cleanOptions({ webhookProbes: probes }) });

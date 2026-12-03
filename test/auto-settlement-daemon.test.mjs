@@ -1412,7 +1412,9 @@ test('a batch reads the reversal ledger once for all of its rows', async () => {
 
     await daemon.performSettlementCycle({ base44: client });
 
-    assert.equal(listCalls, 1, 'two claims scan the ledger once, not once each');
+    // One read for the batch's totals and one re-check right before the
+    // transfer, never one read per claim.
+    assert.equal(listCalls, 2, 'two claims scan the ledger once per phase, not once each');
     assert.match(csvText(), /,12,USD,/, 'the refunded capture is paid net');
     assert.match(csvText(), /,25,USD,/, 'the untouched capture is paid in full');
     const settled = readEvents();
@@ -1486,7 +1488,9 @@ test('a batch only reads reversal rows back to its oldest capture', async () => 
 
     await daemon.performSettlementCycle({ base44: client });
 
-    assert.ok(listCalls <= 2, `the bounded scan read ${listCalls} pages of a 1,202-row ledger`);
+    // Both reads are bounded by the oldest capture, so the 1,202-row ledger
+    // costs at most two pages per phase, never a walk to its end.
+    assert.ok(listCalls <= 4, `the two bounded scans read ${listCalls} pages of a 1,202-row ledger`);
     assert.match(csvText(), /,12,USD,/, 'the late reversal is still subtracted');
 });
 

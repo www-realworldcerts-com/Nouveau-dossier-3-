@@ -18,6 +18,7 @@ import {
   verificationProofCurrency
 } from './src/base44-revenue.mjs';
 import { normalizeCurrency } from './src/financial/currency.mjs';
+import { changedCaptureReversals } from './src/financial/reversal-recheck.mjs';
 import { revenueVerificationProof } from './src/real/revenue-verification.mjs';
 import {
   flushSettlementHolds,
@@ -1101,19 +1102,17 @@ async function processRailBatch(rail, events, currency, base44Client = null) {
   // unset and each row's own lookup refuses it rather than paying gross.
   let reversalTotals;
   let settledCaptures;
+  // A reversal cannot predate the capture it names, so the batch's oldest row
+  // bounds this scan and the re-check before the transfer below.
+  const oldestCaptureMs = events.reduce((oldest, event) => {
+    const ms = Date.parse(event?.created_date ?? event?.[revenueConfig.fieldMap.occurredAt] ?? "");
+    return Number.isFinite(ms) && (oldest == null || ms < oldest) ? ms : oldest;
+  }, null);
+  const notBefore = oldestCaptureMs == null
+    ? null
+    : new Date(oldestCaptureMs - REVERSAL_SCAN_MARGIN_MS).toISOString();
   try {
-    // A reversal cannot predate the capture it names, so the batch's oldest
-    // row bounds the scan: everything older cannot hold one of these reversals
-    // and does not need reading every cycle.
-    const oldestCaptureMs = events.reduce((oldest, event) => {
-      const ms = Date.parse(event?.created_date ?? event?.[revenueConfig.fieldMap.occurredAt] ?? "");
-      return Number.isFinite(ms) && (oldest == null || ms < oldest) ? ms : oldest;
-    }, null);
-    const ledgerFacts = await readReversalTotals(base44, revenueConfig, {
-      notBefore: oldestCaptureMs == null
-        ? null
-        : new Date(oldestCaptureMs - REVERSAL_SCAN_MARGIN_MS).toISOString()
-    });
+    const ledgerFacts = await readReversalTotals(base44, revenueConfig, { notBefore });
     reversalTotals = ledgerFacts.totals;
     settledCaptures = ledgerFacts.settledCaptures;
   } catch (error) {
@@ -1125,6 +1124,9 @@ async function processRailBatch(rail, events, currency, base44Client = null) {
   // previous cycle paid; a second row for a capture this batch already took is
   // caught here, before it can be exported as a second payout.
   const capturesInBatch = new Map();
+  // What the gate approved for each capture, kept for the re-check that runs
+  // right before the rail is called.
+  const authorizedTerms = new Map();
   for (const event of events) {
     try {
       if (!isSettleableAmount(event)) {
@@ -1156,6 +1158,14 @@ async function processRailBatch(rail, events, currency, base44Client = null) {
       }
       const approvedNet = Number(authorization.amount);
       if (captureKey) capturesInBatch.set(captureKey, event.id);
+      if (captureKey) {
+        // The gross the gate verified and the net it approved: the re-check
+        // compares these with what the capture has returned by transfer time.
+        authorizedTerms.set(captureKey, {
+          gross: Number(authorization.gross_amount ?? event.amount),
+          net: approvedNet
+        });
+      }
       validEvents.push({
         ...event,
         // Pay what the gate authorised, which is the capture less reversals.
@@ -1228,6 +1238,32 @@ async function processRailBatch(rail, events, currency, base44Client = null) {
       ? `batch ${claim.existing?.batch_id ?? batch.batch_id} already claims these rows`
       : (claim.error ?? claim.reason);
     throw new Error(`PAYOUT_CLAIM_REFUSED: ${claim.reason}${detail ? ` (${detail})` : ''}`);
+  }
+
+  // Step 5.5: The batch read every capture's reversals once, before it claimed
+  // these rows. A refund can land between that read and the transfer, and the
+  // row would then be paid for money the buyer already has back. The totals are
+  // read again right before the rail is called, bounded like the first read,
+  // and the batch is refused when a claimed capture's returned money changed.
+  // The claim stays open with the error, so the next cycle does not pay gross
+  // either and an operator resolves it; a failed re-read changes nothing and
+  // is refused the same way, because unknown numbers are never paid.
+  let freshTotals = null;
+  try {
+    const fresh = await readReversalTotals(base44, revenueConfig, { notBefore });
+    freshTotals = fresh.totals;
+  } catch (error) {
+    console.error(`⚠️ Reversal re-read failed before the transfer: ${error.message}`);
+  }
+  const changedReversals = changedCaptureReversals(authorizedTerms, freshTotals);
+  if (changedReversals) {
+    const detail = changedReversals.map((entry) =>
+      entry.reason === 'reversals_unreadable'
+        ? `${entry.capture_id} could not be re-read`
+        : `${entry.capture_id} was authorised ${entry.authorized_net}, now ${entry.fresh_net}`
+    ).join('; ');
+    recordPayoutOutcome(process.cwd(), batch.batch_id, { error: `reversals_changed: ${detail}` });
+    throw new Error(`REVERSALS_CHANGED: ${detail}; nothing is paid`);
   }
 
   // Step 6: Execute settlement

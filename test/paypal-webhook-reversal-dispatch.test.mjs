@@ -255,7 +255,9 @@ test('an unmatched verified refund is persisted, not only printed', async () => 
         const lines = fs.readFileSync(logFile, 'utf8').trim().split('\n').map(line => JSON.parse(line));
         assert.equal(lines.length, 1, 'the unmatched reversal reaches the durable log');
         assert.equal(lines[0].outcome, 'unmatched');
-        assert.equal(lines[0].key, `REFUND_${REFUND_ID}`);
+        // The provider refund id is the durable key, not the event id: an
+        // import or a replay carries its own event id for the same refund.
+        assert.equal(lines[0].key, `refund:${REFUND_ID}`);
         assert.equal(lines[0].capture_id, MISSING_CAPTURE_ID);
         assert.equal(lines[0].amount, 30);
         assert.equal(lines[0].currency, 'USD');

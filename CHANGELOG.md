@@ -1,6 +1,16 @@
 # Changelog
 
 ## 2026-11-25
+- The settlement daemon now re-reads a claimed capture's reversals right
+  before the transfer and refuses the batch when they changed. It read every
+  capture's returned money once, before claiming the rows, so a refund that
+  landed between that scan and the rail was still paid out gross. The fresh
+  read is bounded like the first one; a capture whose approved net no longer
+  matches what it has returned refuses the whole batch, the claim stays open
+  with `reversals_changed`, and a re-read that fails is refused the same way
+  instead of paying an unknown amount. An offline test settles a capture with
+  no reversal, then with a full and a partial refund after the scan, and
+  asserts the refusal, the numbers and the failed-read case.
 - The silent-failure audit no longer reads a partly-seen ledger as clean. Its
   revenue evidence read stops at a 300-file budget and used to drop a file it
   could not parse, so a large or corrupt ledger produced "no findings". It now

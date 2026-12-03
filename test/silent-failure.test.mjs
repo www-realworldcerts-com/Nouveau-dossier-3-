@@ -1132,6 +1132,39 @@ test('a healthy webhook probe adds no finding', () => {
     assert.deepEqual(findings, []);
 });
 
+
+test('a capture whose refunds exceed it is reported with its exposure', () => {
+    const { findings } = detectSilentFailures({
+        now: NOW,
+        ...cleanOptions({
+            settlementBlocks: {
+                path: 'settlement-blocks.ndjson',
+                records: [{
+                    key: 'rev-exceed-1',
+                    outcome: 'blocked',
+                    reason: 'reversals_exceed_capture',
+                    revenue_event_id: 'rev-exceed-1',
+                    capture_id: 'cap-exceed-1',
+                    gross_amount: 19,
+                    reversed_amount: 25,
+                    currency: 'USD',
+                    at: new Date(NOW.getTime() - 2 * 3600000).toISOString()
+                }]
+            }
+        })
+    });
+
+    const finding = findings.find(item => item.code === 'REVENUE_REVERSALS_EXCEED_CAPTURE');
+    assert.ok(finding, findings.map(item => item.code).join(', '));
+    assert.match(finding.detail, /cap-exceed-1/);
+    assert.equal(finding.evidence.captures[0].capture_id, 'cap-exceed-1');
+    assert.equal(finding.evidence.captures[0].gross_amount, 19);
+    assert.equal(finding.evidence.captures[0].reversed_amount, 25);
+    assert.equal(finding.evidence.captures[0].exposure, 6);
+    assert.ok(!findings.some(item => item.code === 'REVENUE_SETTLEMENT_BLOCKED'),
+        'an exceeded capture is its own finding, not a generic blocked payout');
+});
+
 test('every catalog finding has a full remediation contract', () => {
     for (const [code, meta] of Object.entries(FINDING_CATALOG)) {
         for (const field of ['title', 'impact', 'containment', 'obligation', 'remedy', 'mitigation', 'verification', 'owner_action', 'sla_hours']) {

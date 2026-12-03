@@ -1,6 +1,14 @@
 # Changelog
 
 ## 2026-11-25
+- A capture whose refunds exceed it is now reported as its own finding. The
+  money-moved gate already refused such a capture (`reversals_exceed_capture`)
+  and returned it as `REVENUE_REVERSALS_EXCEED_CAPTURE`, but nothing persisted
+  or surfaced it, so the excess stayed unaccounted for. The webhook now records
+  the capture id, gross, reversed amount and exposure on the settlement block,
+  and `silent-failure.mjs` raises `REVENUE_REVERSALS_EXCEED_CAPTURE` from those
+  blocks instead of folding them into the generic blocked-payout finding.
+  `test/silent-failure.test.mjs` covers the new finding and its exposure.
 - `node auto_settlement_daemon.js --dry-run` now prints the rows, nets and rail
   each cycle would pay, without claiming, exporting or paying anything. It
   reuses the same ready-event scan and rail grouping as a real cycle, so the

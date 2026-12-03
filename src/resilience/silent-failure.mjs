@@ -237,6 +237,19 @@ export const FINDING_CATALOG = {
         owner_action: 'Reconcile each listed revenue row against the PayPal payout and settle or correct it.',
         sla_hours: 4
     },
+    REVENUE_REVERSALS_EXCEED_CAPTURE: {
+        domain: 'revenue',
+        severity: 'critical',
+        title: 'A capture carries refunds that exceed the capture itself',
+        impact: 'More came back than the sale: either a refund was recorded twice, or part of it is not a real return of this capture. The gate refuses to pay a negative amount, so the capture is stuck and its exposure is unaccounted for.',
+        containment: 'Do not net the excess into a negative payout and do not delete a refund row to make the capture payable again.',
+        obligation: 'Reconcile the capture and its refunds against the provider and correct the duplicated or misattributed refund.',
+        remedy: 'Read the capture id, gross amount, reversed amount and exposure on the finding, confirm them against the provider, then correct or remove the duplicated refund row; the capture settles normally once the refunds no longer exceed it.',
+        mitigation: 'The money-moved gate computes the capture\'s reversal total and returns the excess as its own finding, and the audit reads the settlement block log back so a refused capture is an incident until it is reconciled.',
+        verification: 'The capture\'s refunds no longer exceed it and the next audit reports no REVENUE_REVERSALS_EXCEED_CAPTURE finding.',
+        owner_action: 'Reconcile the capture and its refunds with the provider and remove or correct the duplicated refund.',
+        sla_hours: 4
+    },
     SETTLEMENT_DAEMON_ERROR: {
         domain: 'revenue',
         severity: 'high',
@@ -1406,6 +1419,9 @@ export function detectSilentFailures({
             detail: record.detail || null,
             amount: record.amount ?? null,
             currency: record.currency || null,
+            capture_id: record.capture_id || null,
+            gross_amount: record.gross_amount ?? null,
+            reversed_amount: record.reversed_amount ?? null,
             rows: Array.isArray(record.rows) ? record.rows : [],
             blocked_at: blockedAt,
             age_hours: Number.isFinite(blockedMs) ? round((at.getTime() - blockedMs) / 3600000) : null
@@ -1650,6 +1666,7 @@ export function detectSilentFailures({
             && row.outcome !== SETTLEMENT_EVIDENCE_AMOUNT_MISMATCH
             && row.outcome !== SETTLEMENT_DAEMON_ERROR
             && row.outcome !== SETTLEMENT_HELD
+            && row.reason !== 'reversals_exceed_capture'
     );
     if (blockedSettlements.length) {
         add(
@@ -1660,6 +1677,44 @@ export function detectSilentFailures({
                 count: blockedSettlements.length,
                 log: settlementBlockLog.path || null,
                 blocks: blockedSettlements
+            }
+        );
+    }
+
+    // A capture whose refunds exceed it is refused by the money-moved gate and
+    // left unpaid. The block names the capture and its exposure, so it is its
+    // own finding rather than a generic blocked settlement.
+    const exceededCaptures = openSettlements
+        .filter(row => row.reason === 'reversals_exceed_capture')
+        .map(row => {
+            const gross = Number(row.gross_amount ?? row.amount);
+            const reversed = Number(row.reversed_amount);
+            const exposure = Number.isFinite(gross) && Number.isFinite(reversed)
+                ? round(reversed - gross)
+                : null;
+            return {
+                capture_id: row.capture_id ?? row.psp_transaction_id ?? null,
+                revenue_event_id: row.revenue_event_id ?? null,
+                gross_amount: Number.isFinite(gross) ? gross : null,
+                reversed_amount: Number.isFinite(reversed) ? reversed : null,
+                currency: row.currency ?? null,
+                exposure,
+                blocked_at: row.blocked_at,
+                age_hours: row.age_hours
+            };
+        });
+    if (exceededCaptures.length) {
+        const listed = exceededCaptures.map(row =>
+            `${row.capture_id ?? 'unknown'} (${row.reversed_amount ?? '?'} of ${row.gross_amount ?? '?'} ${row.currency || ''})`.trim()
+        );
+        add(
+            'REVENUE_REVERSALS_EXCEED_CAPTURE',
+            `${exceededCaptures.length} capture(s) carry refunds that exceed the capture: ${listed.join(', ')}. ` +
+                'The gate refused to pay a negative amount, so the capture is stuck and its excess is unaccounted for.',
+            {
+                count: exceededCaptures.length,
+                log: settlementBlockLog.path || null,
+                captures: exceededCaptures
             }
         );
     }

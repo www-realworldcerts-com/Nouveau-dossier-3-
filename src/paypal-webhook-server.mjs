@@ -1526,7 +1526,11 @@ export async function applyPayoutItemUpdate(base44, update) {
         psp_transaction_id: update.paypalTxnId,
         reason: revenueSettlement.reason,
         error: revenueSettlement.error ?? null,
-        webhook_event_id: update.webhookEventId ?? null
+        webhook_event_id: update.webhookEventId ?? null,
+        capture_id: revenueSettlement.finding?.evidence?.capture_id ?? null,
+        gross_amount: revenueSettlement.finding?.evidence?.gross_amount ?? null,
+        reversed_amount: revenueSettlement.finding?.evidence?.reversed_amount ?? null,
+        currency: revenueSettlement.finding?.evidence?.currency ?? revenueSettlement.currency ?? null
       });
       // On a read-only filesystem the block cannot be recorded, and a finding
       // that is itself silent is the failure this log exists to end.

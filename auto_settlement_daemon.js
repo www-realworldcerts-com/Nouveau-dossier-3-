@@ -428,7 +428,8 @@ export async function startAutoSettlementDaemon() {
 export async function performSettlementCycle({
   revenueEntity = null,
   base44: base44Override = null,
-  ownerCheck = preExecutionOwnerCheck
+  ownerCheck = preExecutionOwnerCheck,
+  dryRun = false
 } = {}) {
   const latch = emergencyStopState();
   if (state.emergencyStopped || latch.stopped) {
@@ -440,6 +441,27 @@ export async function performSettlementCycle({
   console.log(`\n🔄 [${new Date().toISOString()}] Starting settlement cycle...`);
 
   let failed = false;
+
+  if (dryRun) {
+    console.log('DRY RUN: no claims, exports or payouts will be made.');
+    const readyEvents = await fetchReadyForSettlement({ entity: revenueEntity });
+    const batches = groupEventsByRail(readyEvents);
+    if (readyEvents.length === 0) {
+      console.log('No events ready for settlement');
+      return;
+    }
+    console.log(`📦 ${readyEvents.length} event(s) ready for settlement`);
+    for (const { rail, currency, events } of batches) {
+      console.log(`Rail: ${rail}, currency: ${currency}, events: ${events.length}`);
+      for (const event of events) {
+        const amount = Number(event.payout_amount ?? event.amount);
+        console.log(`  ${event.id}: ${amount.toFixed(2)} ${currency}`);
+      }
+      const total = events.reduce((sum, event) => sum + Number(event.payout_amount ?? event.amount), 0);
+      console.log(`  total: ${total.toFixed(2)} ${currency}`);
+    }
+    return;
+  }
 
   try {
     // Step 0: A payout the provider returned after it was recorded as paid left
@@ -2314,6 +2336,14 @@ if (import.meta.url === pathToFileURL(process.argv[1]).href) {
         : 'no row required reopening';
       const held = result.held.length ? `, ${result.held.length} held at payout_returned` : '';
       console.log(`↩️ Payout batch ${result.batch_id} return recorded; ${rows}${held}.`);
+      process.exit(0);
+    }).catch(error => {
+      console.error(`❌ ${error?.message ?? error}`);
+      process.exit(1);
+    });
+  } else if (process.argv.includes('--dry-run')) {
+    performSettlementCycle({ dryRun: true }).then(() => {
+      console.log('✅ Dry run complete.');
       process.exit(0);
     }).catch(error => {
       console.error(`❌ ${error?.message ?? error}`);

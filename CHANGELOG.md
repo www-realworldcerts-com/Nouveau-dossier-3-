@@ -1,6 +1,13 @@
 # Changelog
 
 ## 2026-11-25
+- `node auto_settlement_daemon.js --dry-run` now prints the rows, nets and rail
+  each cycle would pay, without claiming, exporting or paying anything. It
+  reuses the same ready-event scan and rail grouping as a real cycle, so the
+  preview matches what would be paid, but returns before any claim, transfer
+  or hold write. `test/auto-settlement-daemon.test.mjs` adds an offline case
+  asserting the row is listed with its net and that no claim or export file is
+  created.
 - The scheduled audit's findings now become tracked work instead of lines in a
   CI log. `scripts/raise-findings.mjs` runs `runSilentFailureAudit({ write: false })`,
   lists existing GitHub issues titled `[finding] <code>`, creates one issue per

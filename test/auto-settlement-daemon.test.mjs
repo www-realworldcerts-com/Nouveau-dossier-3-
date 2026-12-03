@@ -2174,3 +2174,19 @@ test('the emergency stop latches and refuses every later payout', async () => {
     assert.deepEqual(exportFiles(), [], 'the stopped daemon writes no payout instruction');
     assert.equal(stub.hits.length, 0);
 });
+
+test('dry run prints the rows it would pay without claiming or exporting', async () => {
+    resetStop();
+    resetClaims();
+    fs.rmSync(exportsDir, { recursive: true, force: true });
+    fs.mkdirSync(exportsDir, { recursive: true });
+    writeStore({ revenueEvents: [revenueEvent('evt-dry-run', 19)] });
+
+    const result = await runDaemon(['--dry-run']);
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /DRY RUN/);
+    assert.match(result.stdout, /evt-dry-run/);
+    assert.match(result.stdout, /19\.00/);
+    assert.equal(claims().length, 0, 'a dry run claims nothing');
+    assert.equal(fs.readdirSync(exportsDir).length, 0, 'a dry run exports nothing');
+});

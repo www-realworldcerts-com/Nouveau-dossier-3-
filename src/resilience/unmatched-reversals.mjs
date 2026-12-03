@@ -126,6 +126,30 @@ export function recordUnmatchedReversal(root = process.cwd(), record = {}, env =
     return append(root, { ...record, key, outcome: UNMATCHED_REVERSAL }, env);
 }
 
+/**
+ * Close the pending line a production reversal has satisfied.
+ *
+ * The close has to find the line by the identity it was keyed by — the provider
+ * refund or dispute id — and a caller that only knows the reversal and its
+ * applied result otherwise derives the event id. A `refund:<id>` line is then
+ * never found and the audit keeps raising a refund that was already netted, so
+ * the provider id travels with the closing record.
+ */
+export function closeAppliedUnmatchedReversal(root = process.cwd(), {
+    reversal = {},
+    applied = {},
+    env = process.env
+} = {}) {
+    return closeUnmatchedReversal(root, {
+        capture_id: reversal?.original_capture_id ?? null,
+        reversal_event_id: applied?.reversal_event_id ?? reversal?.externalId ?? null,
+        reversal_type: reversal?.type ?? null,
+        amount: reversal?.amount ?? null,
+        currency: reversal?.currency ?? null,
+        metadata: reversal?.metadata && typeof reversal.metadata === 'object' ? reversal.metadata : null
+    }, env);
+}
+
 /** Close a pending reversal after it has been applied to the production ledger. */
 export function closeUnmatchedReversal(root = process.cwd(), record = {}, env = process.env) {
     const key = unmatchedReversalKey(record);

@@ -25,7 +25,7 @@ import {
 import { maybeSendAlert } from "./alerts.mjs";
 import { createDedupeStore } from "./dedupe-store.mjs";
 import { recordSettlementBlock, recordSettlementSettled } from "./resilience/settlement-blocks.mjs";
-import { closeUnmatchedReversal, recordUnmatchedReversal } from "./resilience/unmatched-reversals.mjs";
+import { closeAppliedUnmatchedReversal, recordUnmatchedReversal } from "./resilience/unmatched-reversals.mjs";
 import { retryOpenUnmatchedReversals } from "./real/ledger/retry-unmatched-reversals.mjs";
 import {
   identifiersFromPayPalEvent,
@@ -3103,12 +3103,12 @@ if (args.check === true || args["config-check"] === true) {
       } else if (base44Reversal.applied || base44Reversal.reason === "already_reversed") {
         // The production row exists now, so any pending line for this reversal
         // is satisfied even if the local copy was the one that failed first.
-        closeUnmatchedReversal(process.cwd(), {
-          capture_id: reversalResult.reversal?.original_capture_id ?? null,
-          reversal_event_id: base44Reversal.reversal_event_id ?? reversalResult.reversal?.externalId ?? null,
-          reversal_type: reversalResult.reversal?.type ?? null,
-          amount: reversalResult.reversal?.amount ?? null,
-          currency: reversalResult.reversal?.currency ?? null
+        // The close carries the provider refund or dispute id: the line was
+        // keyed by it, and an event-id-only close never finds it, so the audit
+        // keeps raising a refund the production ledger already netted.
+        closeAppliedUnmatchedReversal(process.cwd(), {
+          reversal: reversalResult.reversal,
+          applied: base44Reversal
         });
       }
     }

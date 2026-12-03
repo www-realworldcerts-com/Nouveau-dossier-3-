@@ -12,6 +12,7 @@ process.env.EVIDENCE_CHAIN_PATH = path.join(
 
 import { detectSilentFailures } from '../src/resilience/silent-failure.mjs';
 import {
+    closeAppliedUnmatchedReversal,
     closeUnmatchedReversal,
     openUnmatchedReversals,
     readUnmatchedReversals,
@@ -157,6 +158,77 @@ test('an unmatched reversal is applied when the capture appears, and only then c
     assert.equal(present.created.length, 1, 'the reversal is applied once the capture exists');
     assert.equal(present.created[0].amount, -7);
     assert.equal(present.created[0].metadata.reversal_of, CAPTURE_ID);
+    assert.equal(openUnmatchedReversals(readUnmatchedReversals(root, { env }).records).length, 0);
+});
+
+test('a webhook-applied refund closes the line keyed by its provider refund id', () => {
+    const root = tempRoot();
+    const env = {};
+
+    // The webhook found no capture and stored the line under its provider refund
+    // id, not the event id.
+    recordUnmatchedReversal(root, unmatched(), env);
+    assert.equal(
+        openUnmatchedReversals(readUnmatchedReversals(root, { env }).records)[0].key,
+        `refund:${REFUND_ID}`
+    );
+
+    // The close knows the reversal and the production result, not the open
+    // line. The production row even carries its own event id for the same
+    // refund, so only the provider id can find the line.
+    const closed = closeAppliedUnmatchedReversal(root, {
+        reversal: {
+            type: 'refunded',
+            original_capture_id: CAPTURE_ID,
+            amount: 7,
+            currency: 'USD',
+            externalId: `REFUND_${REFUND_ID}`,
+            metadata: { paypal_refund_id: REFUND_ID }
+        },
+        applied: { applied: true, reversal_event_id: 'REFUND-PRODUCTION-ROW-1' },
+        env
+    });
+
+    assert.equal(closed.recorded, true);
+    assert.equal(closed.key, `refund:${REFUND_ID}`, 'the closing line reuses the open line key');
+    assert.equal(openUnmatchedReversals(readUnmatchedReversals(root, { env }).records).length, 0);
+    assert.equal(
+        detectSilentFailures(cleanOptions(root, env)).findings
+            .some(item => item.code === 'REVENUE_REVERSAL_WITHOUT_CAPTURE'),
+        false,
+        'a refund the production ledger applied is no longer raised'
+    );
+});
+
+test('a won dispute closes the line keyed by its provider dispute id', () => {
+    const root = tempRoot();
+    const env = {};
+
+    recordUnmatchedReversal(root, unmatched({
+        reversal_event_id: 'DISPUTE_WH-1',
+        reversal_type: 'disputed',
+        metadata: { paypal_dispute_id: 'PP-D-27803' }
+    }), env);
+    assert.equal(
+        openUnmatchedReversals(readUnmatchedReversals(root, { env }).records)[0].key,
+        'dispute:PP-D-27803'
+    );
+
+    const closed = closeAppliedUnmatchedReversal(root, {
+        reversal: {
+            type: 'dispute_won',
+            original_capture_id: CAPTURE_ID,
+            amount: 7,
+            currency: 'USD',
+            externalId: 'DISPUTE_WON_PP-D-27803',
+            metadata: { paypal_dispute_id: 'PP-D-27803' }
+        },
+        applied: { applied: true, reversal_event_id: 'DISPUTE_WON_PP-D-27803' },
+        env
+    });
+
+    assert.equal(closed.recorded, true);
+    assert.equal(closed.key, 'dispute:PP-D-27803');
     assert.equal(openUnmatchedReversals(readUnmatchedReversals(root, { env }).records).length, 0);
 });
 

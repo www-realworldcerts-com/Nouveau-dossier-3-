@@ -1,6 +1,16 @@
 # Changelog
 
 ## 2026-11-25
+- A refund the production ledger applies now closes its pending unmatched line
+  instead of leaving it open forever. The webhook's close passed the capture,
+  event id, type and amount but not the provider refund or dispute id, while
+  the line had been stored under `refund:<id>`/`dispute:<id>`; the close then
+  derived the event id, found no line, and `REVENUE_REVERSAL_WITHOUT_CAPTURE`
+  kept raising a refund that was already netted. The provider id now travels
+  with the closing record (a won dispute closes its dispute line the same way)
+  and the closing line reuses the open line's key. An offline test stores a
+  refund and a dispute line under their provider ids and closes each through
+  the production result, asserting the audit finding is gone.
 - A provider-stated zero or negative refund amount now reaches the ledger's
   refusal instead of being read as "no amount stated". The PayPal mapper
   converted any non-positive value to null, and null reverses the whole

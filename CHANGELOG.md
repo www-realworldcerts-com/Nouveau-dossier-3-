@@ -1,6 +1,20 @@
 # Changelog
 
 ## 2026-11-25
+- The batch a pre-transfer re-check rebuilds is now checked against the owner
+  directive before it is claimed. Step 4 validated the batch the re-plan
+  discards, and the rebuilt one went straight to its claim, so the gate that
+  carries the directive's rules — and the one a later change would follow —
+  never saw the batch that is paid. (`createPayoutBatch` re-applied the same
+  allowlist to the rebuilt batch, so no destination could slip through; what
+  was missing was the named gate on the batch that is actually sent.) The
+  rebuilt batch now goes through `preExecutionOwnerCheck` after its approval
+  and before its claim, and a refusal there throws while no claim and no
+  export exist, so a refused destination is never recorded as paid.
+  `performSettlementCycle` takes the check as `ownerCheck`, defaulting to the
+  real gate, so the path can be tested offline. The test fails the second
+  check and asserts two different batch ids were checked, that no claim was
+  written and that nothing was exported.
 - A dispute that covers two transactions now has an offline Base44 test on the
   production write path: it asserts one reversal row per capture, each with its
   own capture's amount and capture id rather than the dispute total, and that a

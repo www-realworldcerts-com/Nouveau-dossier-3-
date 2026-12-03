@@ -1549,6 +1549,62 @@ test('a capture its refunds now cover is dropped and the rest of the batch is pa
     assert.equal(claim.amount, 25);
 });
 
+test('the batch a re-plan rebuilt is checked against the owner directive before it is claimed', async () => {
+    resetStop();
+    resetClaims();
+    fs.rmSync(exportsDir, { recursive: true, force: true });
+    fs.mkdirSync(exportsDir, { recursive: true });
+    const refundedCapture = '5O190127TN364715G';
+    const otherCapture = '5O190127TN364715H';
+    const proof = (pspId, amount) => ({
+        verification_proof: {
+            type: 'paypal_capture',
+            psp_id: pspId,
+            amount,
+            currency: 'USD',
+            timestamp: hoursAgo(48)
+        }
+    });
+    const captured = [
+        revenueEvent('evt-owner-refunded', 19, proof(refundedCapture, 19)),
+        revenueEvent('evt-owner-untouched', 25, proof(otherCapture, 25))
+    ];
+    const refund = {
+        id: 'rev-owner-refund',
+        amount: -7,
+        currency: 'USD',
+        status: 'VERIFIED',
+        settled: false,
+        paid_out: false,
+        created_at: hoursAgo(1),
+        created_date: hoursAgo(1),
+        occurred_at: hoursAgo(1),
+        metadata: { reversal_of: refundedCapture, reversal_type: 'refunded' }
+    };
+    writeStore({ revenueEvents: captured });
+
+    // Step 4 checks the batch the scan built; this re-plan rebuilds it, so the
+    // check has to run on that batch too, before its claim.
+    const ledger = recheckClient(captured, [...captured, refund]);
+    const checked = [];
+    const violation = 'VIOLATION: Owner Revenue Directive. Unauthorized beneficiary: attacker@example.com';
+    await daemon.performSettlementCycle({
+        base44: ledger.client,
+        ownerCheck: async ({ batch }) => {
+            checked.push(batch.batch_id);
+            if (checked.length === 2) throw new Error(violation);
+        }
+    });
+
+    assert.equal(checked.length, 2, 'the scanned batch and the rebuilt one are both checked');
+    assert.notEqual(checked[1], checked[0], 'a re-plan rebuilds a different transfer');
+    assert.equal(claims().length, 0, 'a refused destination is never recorded as paid');
+    assert.equal(fs.readdirSync(exportsDir).length, 0, 'nothing is exported for a refused destination');
+    const settled = readEvents();
+    assert.equal(settled.find(row => row.id === 'evt-owner-refunded').settled, false);
+    assert.equal(settled.find(row => row.id === 'evt-owner-untouched').settled, false);
+});
+
 test('a batch only reads reversal rows back to its oldest capture', async () => {
     resetStop();
     resetClaims();

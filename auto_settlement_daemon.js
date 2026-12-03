@@ -425,7 +425,11 @@ export async function startAutoSettlementDaemon() {
 /**
  * Main settlement cycle - runs periodically
  */
-export async function performSettlementCycle({ revenueEntity = null, base44: base44Override = null } = {}) {
+export async function performSettlementCycle({
+  revenueEntity = null,
+  base44: base44Override = null,
+  ownerCheck = preExecutionOwnerCheck
+} = {}) {
   const latch = emergencyStopState();
   if (state.emergencyStopped || latch.stopped) {
     console.log(`⛔ Emergency stop is latched: no settlement will be attempted. ${emergencyStopMessage(latch)}`);
@@ -501,7 +505,7 @@ export async function performSettlementCycle({ revenueEntity = null, base44: bas
       console.log(`\n💰 Processing ${rail} batch: ${events.length} events (${currency})`);
 
       try {
-        await processRailBatch(rail, events, currency, base44);
+        await processRailBatch(rail, events, currency, base44, ownerCheck);
       } catch (error) {
         failed = true;
         console.error(`❌ Failed to process ${rail} batch:`, error.message);
@@ -1084,7 +1088,7 @@ function holdBatchForApproval(batch, amount, detail) {
 /**
  * Processes a batch of events for a specific rail
  */
-async function processRailBatch(rail, events, currency, base44Client = null) {
+async function processRailBatch(rail, events, currency, base44Client = null, ownerCheck = preExecutionOwnerCheck) {
   console.log(`⚡ Processing ${rail} batch: ${events.length} events`);
 
   // Step 1: Gate Check (Hard-Binding)
@@ -1214,7 +1218,7 @@ async function processRailBatch(rail, events, currency, base44Client = null) {
 
   // Step 4: Validate owner directive (CRITICAL)
   try {
-    await preExecutionOwnerCheck({ batch });
+    await ownerCheck({ batch });
     console.log('✅ Owner directive validated');
   } catch (error) {
     console.error('❌ Owner directive violation:', error.message);
@@ -1294,6 +1298,17 @@ async function processRailBatch(rail, events, currency, base44Client = null) {
     batch = await createPayoutBatch(rail, validEvents, { attempt: replannedAttempt, currency });
     totalAmount = validEvents.reduce((sum, event) => sum + payoutAmount(event), 0);
     await approveBatch(batch.batch_id);
+    // Step 4 validated the batch this re-plan discards, and the rebuilt one is
+    // a different transfer: it is checked against the owner directive again,
+    // after approval and before the claim, so a refused destination is never
+    // recorded as paid.
+    try {
+      await ownerCheck({ batch });
+      console.log('✅ Owner directive validated after the re-plan');
+    } catch (error) {
+      console.error('❌ Owner directive violation:', error.message);
+      throw error;
+    }
     console.log(`📦 Re-planned batch: ${batch.batch_id} (attempt ${replannedAttempt}, ${totalAmount.toFixed(2)} ${batch.currency})`);
   }
 

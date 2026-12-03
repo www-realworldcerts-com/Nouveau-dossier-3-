@@ -1,6 +1,11 @@
 # Changelog
 
 ## 2026-11-25
+- A dispute that covers two transactions now has an offline Base44 test on the
+  production write path: it asserts one reversal row per capture, each with its
+  own capture's amount and capture id rather than the dispute total, and that a
+  replay of each reversal is refused as `already_reversed` with no second
+  negative row — so the same money is never netted twice.
 - A refund that lands after a batch scanned the ledger no longer refuses the
   whole batch and leaves every other row unpaid. The re-check before the claim
   found one changed capture and threw (`REVERSALS_CHANGED`), so untouched rows

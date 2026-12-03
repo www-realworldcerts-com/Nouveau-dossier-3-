@@ -12,6 +12,7 @@ process.env.EVIDENCE_CHAIN_PATH = path.join(
 );
 
 import { createBase44RevenueReversal, getRevenueConfigFromEnv } from '../src/base44-revenue.mjs';
+import { mapPayPalWebhookToRevenueReversals } from '../src/paypal-event-mapper.mjs';
 import {
     REVENUE_REVERSAL_AMOUNT_INVALID,
     REVENUE_REVERSAL_WITHOUT_CAPTURE
@@ -184,6 +185,104 @@ test('a replay does not write the reversal twice', async () => {
     assert.equal(report.applied, false);
     assert.equal(report.reason, 'already_reversed');
     assert.equal(created.length, 0);
+});
+
+/**
+ * A Base44 stub whose ledger keeps what it wrote, so a replay reads the rows
+ * the first pass created exactly as production would.
+ */
+function liveLedgerBase44(rows) {
+    const created = [];
+    const base44 = {
+        asServiceRole: {
+            entities: {
+                RevenueEvent: {
+                    list: async (_sort, limit = 250, offset = 0) => rows.slice(offset, offset + limit),
+                    filter: async (predicate = {}) => rows.filter(row =>
+                        Object.entries(predicate).every(([key, value]) => row[key] === value)),
+                    create: async (data) => {
+                        const row = { id: `row_reversal_${created.length + 1}`, ...data };
+                        created.push(row);
+                        rows.unshift(row);
+                        return row;
+                    }
+                }
+            }
+        }
+    };
+    return { base44, created };
+}
+
+test('a dispute covering two transactions reverses each capture once, and a replay is refused as already reversed', async () => {
+    const captureIds = ['3C679366HH908993F', '4D780477II019004G'];
+    const amounts = [75, 50];
+    const rows = captureIds.map((captureId, index) => captureRow({
+        id: `row_capture_${index + 1}`,
+        event_id: `WH-CAPTURE-${index + 1}`,
+        amount: amounts[index],
+        metadata: { kind: 'client_to_owner', paypal_capture_id: captureId }
+    }));
+    const { base44, created } = liveLedgerBase44(rows);
+
+    // The dispute total is not either transaction's amount, so each reversal
+    // has to carry its own capture's.
+    const opened = {
+        id: 'WH-DISPUTE-2TX-1',
+        event_type: 'CUSTOMER.DISPUTE.CREATED',
+        create_time: '2026-02-04T10:00:00Z',
+        resource: {
+            dispute_id: 'PP-D-445566',
+            status: 'OPEN',
+            dispute_amount: { value: '125.00', currency_code: 'USD' },
+            disputed_transactions: captureIds.map((captureId, index) => ({
+                seller_transaction_id: captureId,
+                seller_amount: { value: amounts[index].toFixed(2), currency_code: 'USD' }
+            }))
+        }
+    };
+
+    const reversals = mapPayPalWebhookToRevenueReversals(opened);
+    assert.equal(reversals.length, 2, 'each disputed transaction is its own reversal');
+
+    const reports = [];
+    for (const reversal of reversals) {
+        reports.push(await createBase44RevenueReversal(base44, cfg, reversal));
+    }
+
+    assert.equal(created.length, 2, 'one production row per disputed capture');
+    assert.equal(reports.filter((report) => report.applied).length, 2);
+    for (const [index, captureId] of captureIds.entries()) {
+        const row = created[index];
+        assert.equal(row.amount, -amounts[index],
+            "the transaction's own amount is reversed, not the dispute total");
+        assert.equal(row.currency, 'USD');
+        assert.equal(row.status, 'VERIFIED');
+        assert.equal(row.event_id, `DISPUTE_PP-D-445566_${captureId}`);
+        assert.equal(row.metadata.reversal_of, captureId);
+        assert.equal(row.metadata.reversal_type, 'disputed');
+        assert.equal(row.metadata.paypal_dispute_id, 'PP-D-445566');
+        assert.equal(row.metadata.psp_transaction_id, captureId,
+            'each row names the capture it takes the money back from');
+    }
+    assert.deepEqual(created.map((row) => row.metadata.reversal_of), captureIds);
+    assert.equal(created.reduce((sum, row) => sum + row.amount, 0), -125);
+
+    // A replay of the same dispute finds the rows the first pass wrote and
+    // writes none: netting them again would subtract the same money twice.
+    const replayed = [];
+    for (const reversal of reversals) {
+        replayed.push(await createBase44RevenueReversal(base44, cfg, reversal));
+    }
+
+    assert.equal(created.length, 2, 'a replay never writes a second negative row');
+    for (const [index, report] of replayed.entries()) {
+        assert.equal(report.applied, false);
+        assert.equal(report.reason, 'already_reversed');
+        assert.equal(report.reversal_event_id, `DISPUTE_PP-D-445566_${captureIds[index]}`,
+            'the row that was kept is named');
+    }
+    assert.equal(created.reduce((sum, row) => sum + row.amount, 0), -125,
+        'the replay does not net the same money twice');
 });
 
 test('one refund written under two event ids is written once by its refund id', async () => {

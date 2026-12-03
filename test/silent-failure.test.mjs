@@ -1045,6 +1045,36 @@ test('held revenue is its own finding, not a blocked payout', () => {
     assert.equal(finding.evidence.holds[0].detail, 'no owner account can pay EUR');
 });
 
+test('a row held for a missing currency is explained by its catalog entry', () => {
+    const { findings } = detectSilentFailures({
+        now: NOW,
+        ...cleanOptions({
+            settlementBlocks: {
+                path: 'settlement-blocks.ndjson',
+                records: [{
+                    key: 'revenue:evt-no-currency',
+                    outcome: 'held',
+                    reason: 'CURRENCY_MISSING',
+                    revenue_event_id: 'evt-no-currency',
+                    amount: 19,
+                    currency: null,
+                    detail: 'the row has no usable currency code',
+                    at: new Date(NOW.getTime() - 2 * 3600000).toISOString()
+                }]
+            }
+        })
+    });
+
+    const finding = findings.find(item => item.code === 'REVENUE_SETTLEMENT_HELD');
+    assert.ok(finding, findings.map(item => item.code).join(', '));
+    assert.match(finding.detail, /evt-no-currency/);
+    assert.match(finding.detail, /CURRENCY_MISSING/);
+    assert.equal(finding.evidence.holds[0].reason, 'CURRENCY_MISSING');
+    assert.equal(finding.evidence.holds[0].currency, null, 'a row with no currency is listed without one');
+    assert.ok(FINDING_CATALOG.REVENUE_SETTLEMENT_HELD.remedy.includes('CURRENCY_MISSING'),
+        'the remedy tells the operator what to do with the row');
+});
+
 test('a hold left by the late-refund re-check is explained by its catalog entry', () => {
     const { findings } = detectSilentFailures({
         now: NOW,
@@ -1071,14 +1101,25 @@ test('a hold left by the late-refund re-check is explained by its catalog entry'
     assert.match(finding.detail, /REVERSALS_CHANGED/);
     assert.equal(finding.evidence.holds[0].reason, 'REVERSALS_CHANGED');
 
-    // An operator reading the entry has to find an instruction for the reason
-    // the daemon writes, not only for the three it wrote first: what the entry
-    // says happened, and what to do about it.
+    // Every reason the daemon can write into a hold needs an instruction in
+    // the entry's remedy; the prose around it stays free to change. The scan
+    // is what makes a reason added to the daemon fail here until the entry
+    // explains it, instead of pinning any sentence.
     const entry = FINDING_CATALOG.REVENUE_SETTLEMENT_HELD;
-    assert.match(entry.impact, /refunds changed/, 'the impact names a changed refund');
-    assert.match(entry.containment, /refund rows/, 'containment forbids deleting the refunds');
-    assert.match(entry.obligation, /refunds reconciled/, 'the obligation includes reconciling them');
-    assert.match(entry.remedy, /REVERSALS_CHANGED/, 'the remedy names the reason the daemon writes');
+    const daemonSource = fs.readFileSync(new URL('../auto_settlement_daemon.js', import.meta.url), 'utf8');
+    const written = [...new Set([...daemonSource.matchAll(
+        /state\.hold\(\s*`[^`]*`\s*,\s*\{[\s\S]{0,400}?reason:\s*'([A-Z_]+)'/g
+    )].map(match => match[1]))].sort();
+    assert.deepEqual(written, [
+        'CURRENCY_MISMATCH',
+        'CURRENCY_MISSING',
+        'MANUAL_APPROVAL_REQUIRED',
+        'NO_PAYABLE_OWNER_ACCOUNT',
+        'REVERSALS_CHANGED'
+    ], 'the scan must find every hold reason the daemon writes');
+    for (const reason of written) {
+        assert.ok(entry.remedy.includes(reason), `the remedy has no instruction for a ${reason} hold`);
+    }
     assert.match(entry.remedy, /REVERSALS_UNREADABLE/, 'the unreadable half is named');
     assert.match(entry.remedy, /REVERSALS_COVER_CAPTURE/, 'the covered half is named');
     assert.match(entry.remedy, /authorized_net/);

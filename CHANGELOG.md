@@ -1,6 +1,18 @@
 # Changelog
 
 ## 2026-11-25
+- `REVENUE_SETTLEMENT_HELD` now explains a row held for a missing currency.
+  `groupEventsByRail` holds a row with no usable currency code as
+  `CURRENCY_MISSING`, and the entry's impact, containment and obligation
+  named every other cause, so an operator was told the revenue was held and
+  nothing about this one. The entry now names it, forbids filling the
+  currency from another row, from the amount or from a default, and says to
+  re-record the row with the currency its provider capture states. Two
+  offline tests cover it: one holds a `CURRENCY_MISSING` row in the
+  settlement log and asserts the finding lists it with no currency and the
+  remedy names the reason, and the test that reads every hold reason out of
+  the daemon fails on a reason the remedy does not explain, so a reason
+  added there fails here until it is explained.
 - A row the pre-transfer re-check dropped as `REVERSALS_CHANGED` is now
   explained by the catalog entry it is reported under, not only listed. The
   entry's impact, containment and obligation described three causes — no owner

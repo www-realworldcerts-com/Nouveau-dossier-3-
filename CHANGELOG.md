@@ -1,6 +1,18 @@
 # Changelog
 
 ## 2026-11-25
+- The scheduled audit's findings now become tracked work instead of lines in a
+  CI log. `scripts/raise-findings.mjs` runs `runSilentFailureAudit({ write: false })`,
+  lists existing GitHub issues titled `[finding] <code>`, creates one issue per
+  current finding (title `[finding] <code>`, body carrying severity, domain,
+  detail, owner action, remedy and SLA), updates an issue in place when its
+  finding is still open, and closes the issue for any finding that has cleared.
+  It is idempotent: a second run updates rather than duplicates, and `--dry-run`
+  reports the plan without mutating. Flags `--root`, `--repo`, `--api-base`,
+  `--dry-run` and `--json` make it usable from CI and from a local stub.
+  `test/raise-findings.test.mjs` mocks the GitHub API and a held settlement
+  block, and asserts one issue is created, none on the rerun, and the issue is
+  closed once the hold is removed.
 - A row whose refunds cover its capture can now be recorded as returned, so it
   stops being dropped and held on every cycle. The pre-transfer re-check drops
   such a row (`REVERSALS_COVER_CAPTURE`) and leaves it `VERIFIED` for the next

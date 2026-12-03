@@ -1535,7 +1535,15 @@ function writeExportInstruction(filename, content) {
   const exportDir = path.resolve(process.cwd(), 'exports');
   fs.mkdirSync(exportDir, { recursive: true });
   const filePath = path.join(exportDir, filename);
-  fs.writeFileSync(filePath, content);
+  const tmpPath = `${filePath}.tmp-${process.pid}`;
+  const fd = fs.openSync(tmpPath, 'w', 0o600);
+  try {
+    fs.writeSync(fd, content);
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+  fs.renameSync(tmpPath, filePath);
   return filePath;
 }
 

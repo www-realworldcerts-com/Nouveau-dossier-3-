@@ -242,6 +242,22 @@ test('the Payoneer rail creates the exports directory when it is missing', async
     assert.match(csvText(), /evt-mkdir-1/);
 });
 
+test('a completed export leaves no temp file behind and is complete', async () => {
+    process.chdir(tmp);
+    resetClaims();
+    resetStop();
+    fs.rmSync(exportsDir, { recursive: true, force: true });
+    fs.mkdirSync(exportsDir, { recursive: true });
+
+    writeEvents([revenueEvent('evt-atomic-1', 19)]);
+    await daemon.performSettlementCycle();
+
+    const leftovers = fs.readdirSync(exportsDir).filter(n => n.includes('.tmp-'));
+    assert.equal(leftovers.length, 0, 'no temp file is left behind after a completed export');
+    assert.match(csvText(), /evt-atomic-1/, 'the exported file is complete');
+});
+
+
 test('a batch pays the destination the selection returned, not a registry constant', async () => {
     resetClaims();
     fs.rmSync(exportsDir, { recursive: true, force: true });

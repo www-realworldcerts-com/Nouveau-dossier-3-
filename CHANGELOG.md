@@ -1,6 +1,10 @@
 # Changelog
 
 ## 2026-11-25
+- The manual payout instruction (CSV export) is written through a temp file,
+  fsynced and renamed, so a crash mid-write leaves either the previous file
+  or the complete new one instead of a truncated instruction; an offline test
+  verifies a completed export leaves no temp file behind and is complete.
 - The money-moved gate now confirms a capture against PayPal before it can be
   marked `paid_out`. `MoneyMovedGate.assertMoneyMoved` calls a PSP-backed
   verifier (`MoneyMovedGate.verifyCapture`, overridable for tests) that asks

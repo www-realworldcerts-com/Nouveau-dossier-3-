@@ -12,7 +12,10 @@ process.env.EVIDENCE_CHAIN_PATH = path.join(
 );
 
 import { createBase44RevenueReversal, getRevenueConfigFromEnv } from '../src/base44-revenue.mjs';
-import { REVENUE_REVERSAL_WITHOUT_CAPTURE } from '../src/real/ledger/reversals.mjs';
+import {
+    REVENUE_REVERSAL_AMOUNT_INVALID,
+    REVENUE_REVERSAL_WITHOUT_CAPTURE
+} from '../src/real/ledger/reversals.mjs';
 
 const CAPTURE_ID = '3C679366HH908993F';
 const MISSING_CAPTURE_ID = '2GG279541U471931P';
@@ -106,6 +109,19 @@ test('a capture row in Base44 is found by its capture id, not only by event id',
     const report = await createBase44RevenueReversal(base44, cfg, reversal());
     assert.equal(report.applied, true);
     assert.equal(created.length, 1);
+});
+
+test('a zero or negative declared amount is refused instead of reversing the capture', async () => {
+    const { base44, created } = stubBase44();
+
+    const report = await createBase44RevenueReversal(base44, cfg, reversal({ amount: 0 }));
+
+    assert.equal(report.applied, false);
+    assert.equal(report.reason, 'invalid_amount');
+    assert.equal(report.finding.code, REVENUE_REVERSAL_AMOUNT_INVALID);
+    assert.equal(report.finding.severity, 'critical');
+    assert.equal(report.finding.evidence.declared_amount, 0);
+    assert.equal(created.length, 0, 'no negative row is written for a broken amount');
 });
 
 test('a replay does not write the reversal twice', async () => {

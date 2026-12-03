@@ -19,6 +19,7 @@ import { readJsonAtRest, writeJsonAtomic } from '../../security/data-at-rest.mjs
 import { revenueEventsIn } from './quarantine.mjs';
 
 export const REVENUE_REVERSAL_WITHOUT_CAPTURE = 'REVENUE_REVERSAL_WITHOUT_CAPTURE';
+export const REVENUE_REVERSAL_AMOUNT_INVALID = 'REVENUE_REVERSAL_AMOUNT_INVALID';
 
 /** Each accepted reversal type and how it reads in a finding. */
 const REVERSAL_TYPES = new Map([
@@ -147,12 +148,29 @@ function fileForReversal(dir, key) {
     return path.join(path.resolve(dir), `reversal_${safe}.json`);
 }
 
-/** The refunded amount, or the whole captured amount when none was stated. */
+/**
+ * The refunded amount, or the whole captured amount when none was stated.
+ *
+ * A missing amount is legitimate (a dispute may not state one yet) and means
+ * the whole capture came back. A declared zero or negative amount is not
+ * "none": it is a broken record, and falling back to the capture would net a
+ * refund nobody returned and cancel a payout. It is reported for refusal
+ * instead, never turned into a full refund.
+ */
 function amountOf(reversal, capture) {
-    const declared = Number(reversal?.amount);
-    if (Number.isFinite(declared) && declared > 0) return declared;
-    const captured = Math.abs(Number(capture?.record?.amount));
-    return Number.isFinite(captured) && captured > 0 ? captured : null;
+    const declared = reversal?.amount;
+    if (declared == null || String(declared).trim() === '') {
+        const captured = Math.abs(Number(capture?.record?.amount));
+        return {
+            amount: Number.isFinite(captured) && captured > 0 ? captured : null,
+            reason: 'capture_amount_missing'
+        };
+    }
+    const value = Number(declared);
+    if (!Number.isFinite(value) || value <= 0) {
+        return { amount: Number.isFinite(value) ? value : null, reason: 'invalid_amount' };
+    }
+    return { amount: value, reason: null };
 }
 
 /**
@@ -187,6 +205,45 @@ export function reversalWithoutCaptureFinding(reversal, {
             currency,
             ledger,
             reason
+        },
+        detected_at: now
+    };
+}
+
+/**
+ * The loud, actionable result for a reversal that declares a zero or negative
+ * amount.
+ *
+ * `amount` is the declared number when it is a number, otherwise null (a
+ * declared amount that is not numeric cannot be shown).
+ */
+export function reversalInvalidAmountFinding(reversal, {
+    captureId = null,
+    amount = null,
+    currency = null,
+    now = new Date().toISOString(),
+    ledger = 'the local revenue ledger'
+} = {}) {
+    const declared = amount == null || !Number.isFinite(Number(amount)) ? null : Number(amount);
+    const label = REVERSAL_TYPES.get(reversal?.type) ?? reversal?.type ?? 'reversal';
+    const code = String(currency || reversal?.currency || '').toUpperCase() || null;
+    return {
+        code: REVENUE_REVERSAL_AMOUNT_INVALID,
+        domain: 'revenue',
+        severity: 'critical',
+        title: 'A refund, reversal or dispute declares a zero or negative amount',
+        detail:
+            `A ${label} for ${captureId ? `capture ${captureId}` : 'no capture id'} in ${ledger} ` +
+            `declares ${declared == null ? 'an unusable amount' : `${code || '?'} ${declared}`}. ` +
+            'Nothing is netted: reversing the whole capture for it would cancel a payout nobody returned, ' +
+            'and a negative amount would move money in the wrong direction.',
+        evidence: {
+            reversal_event_id: reversal?.externalId ?? null,
+            reversal_type: reversal?.type ?? null,
+            capture_id: captureId,
+            declared_amount: declared,
+            currency: code,
+            ledger
         },
         detected_at: now
     };
@@ -240,7 +297,20 @@ export function applyRevenueReversal({ dir, reversal, apply = false, now = new D
     const original = findCaptureRecord(ledger.records, captureId);
     if (!original) return unmatched('capture_not_found');
 
-    const amount = amountOf(reversal, original);
+    const parsed = amountOf(reversal, original);
+    if (parsed.reason === 'invalid_amount') {
+        return {
+            applied: false,
+            reason: 'invalid_amount',
+            finding: reversalInvalidAmountFinding(reversal, {
+                captureId,
+                amount: parsed.amount,
+                currency: reversal?.currency ?? original.record.currency,
+                now
+            })
+        };
+    }
+    const amount = parsed.amount;
     if (amount == null) return unmatched('capture_amount_missing');
 
     const currency = String(reversal?.currency || original.record.currency || '').toUpperCase();

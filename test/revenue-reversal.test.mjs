@@ -13,6 +13,7 @@ process.env.EVIDENCE_CHAIN_PATH = path.join(
 
 import { mapPayPalWebhookToRevenueReversal } from '../src/paypal-event-mapper.mjs';
 import {
+    REVENUE_REVERSAL_AMOUNT_INVALID,
     REVENUE_REVERSAL_WITHOUT_CAPTURE,
     applyRevenueReversal,
     findCaptureRecord,
@@ -157,6 +158,39 @@ test('a reversal with no matching capture reports a loud finding and writes noth
     assert.equal(report.finding.evidence.capture_id, PAYPAL_CAPTURE);
     assert.equal(report.finding.evidence.reversal_event_id, 'REFUND_REFUND-1');
     assert.deepEqual(fs.readdirSync(dir), before, 'the unmatched reversal is never silently written');
+});
+
+test('a reversal declaring a zero or negative amount is refused, not taken as the whole capture', () => {
+    const dir = ledgerDir();
+    writeJsonAtomic(path.join(dir, 'revenue_paypal.json'), captureRecord());
+    const before = fs.readdirSync(dir);
+
+    for (const amount of [0, -75]) {
+        const report = applyRevenueReversal({
+            dir,
+            reversal: {
+                ...mapPayPalWebhookToRevenueReversal(refundEvent()),
+                amount,
+                externalId: `REFUND_INVALID_${amount}`
+            },
+            apply: true
+        });
+
+        assert.equal(report.applied, false, `amount ${amount} is never written`);
+        assert.equal(report.reason, 'invalid_amount');
+        assert.equal(report.finding.code, REVENUE_REVERSAL_AMOUNT_INVALID);
+        assert.equal(report.finding.severity, 'critical');
+        assert.equal(report.finding.evidence.declared_amount, amount);
+        assert.equal(report.finding.evidence.capture_id, PAYPAL_CAPTURE);
+    }
+
+    assert.deepEqual(fs.readdirSync(dir), before, 'a broken amount writes no reversal row');
+    const records = readLedgerRecords(dir).records.map(({ record }) => record);
+    assert.equal(
+        summarizeRevenueEvents(records).by_currency[0].verified,
+        75,
+        'the capture is still whole: nothing was netted'
+    );
 });
 
 test('replaying the same refund does not reverse the capture twice', () => {

@@ -1,6 +1,16 @@
 # Changelog
 
 ## 2026-11-25
+- A refund, reversal or dispute that declares a zero or negative amount is now
+  refused with `invalid_amount` and a critical `REVENUE_REVERSAL_AMOUNT_INVALID`
+  finding instead of being reversed for the whole capture. The amount fallback
+  was meant for a notification that states no amount (a fresh dispute), but it
+  also caught a stated zero or negative one: that netted a return nobody made
+  and cancelled the payout. Both the local ledger and the Base44 write refuse
+  it and write nothing, naming the capture, the declared amount and the ledger.
+  An offline test declares 0 and -75 against a 75 capture and asserts the
+  refusals, the findings and that the capture is still whole; the Base44 path
+  asserts no row is created.
 - The settlement daemon now re-reads a claimed capture's reversals right
   before the transfer and refuses the batch when they changed. It read every
   capture's returned money once, before claiming the rows, so a refund that

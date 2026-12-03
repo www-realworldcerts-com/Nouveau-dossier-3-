@@ -458,6 +458,19 @@ export const FINDING_CATALOG = {
         owner_action: 'Provide the PayPal capture id or replay the original capture webhook, then rerun the reversal.',
         sla_hours: 4
     },
+    REVENUE_REVERSAL_AMOUNT_INVALID: {
+        domain: 'revenue',
+        severity: 'critical',
+        title: 'A refund, reversal or dispute declares a zero or negative amount',
+        impact: 'A zero or negative return cannot be netted: treating it as the whole capture cancels a payout nobody returned, and a negative amount would move money in the wrong direction.',
+        containment: 'Do not net the reversal or reduce the capture; keep the affected payout blocked until the provider amount is known.',
+        obligation: 'Reconcile the reversal against the provider and record the amount PayPal actually returned.',
+        remedy: 'Fetch the refund or dispute from the provider, correct the notification or import, then replay the reversal with its stated amount.',
+        mitigation: 'A declared amount of zero or less is refused with this finding instead of falling back to the capture amount.',
+        verification: 'The reversal is recorded with a positive amount, or the provider confirms no refund, and the capture settles at its correct net.',
+        owner_action: 'Check the refund or dispute in PayPal and replay it with its real amount.',
+        sla_hours: 4
+    },
     PAYMENT_WEBHOOK_UNREACHABLE: {
         domain: 'revenue',
         severity: 'critical',

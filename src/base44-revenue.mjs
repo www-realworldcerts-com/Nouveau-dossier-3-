@@ -2,7 +2,11 @@ import crypto from "node:crypto";
 import { demoteUnverifiedStatus, revenueVerificationProof, verifyRevenueEvent, RevenueNotProviderVerifiedError } from "./real/revenue-verification.mjs";
 import { EvidenceIntegrityChain } from "./real/evidence-integrity.mjs";
 import { MoneyMovedGate } from "./real/money-moved-gate.mjs";
-import { readLedgerReversalFacts, reversalWithoutCaptureFinding } from "./real/ledger/reversals.mjs";
+import {
+  readLedgerReversalFacts,
+  reversalInvalidAmountFinding,
+  reversalWithoutCaptureFinding
+} from "./real/ledger/reversals.mjs";
 import { findVerifiedWebhook } from "./real/psp/webhook-registry.mjs";
 import { normalizeCurrency } from "./financial/currency.mjs";
 import { agreesWithVerifiedAmount } from "./real/psp/psp-webhooks.mjs";
@@ -763,14 +767,32 @@ export async function createBase44RevenueReversal(base44, cfg, reversal, { pageS
     };
   }
 
-  const declared = Number(reversal?.amount);
+  // A missing amount means the whole capture came back (a dispute may not state
+  // one yet). A declared zero or negative amount does not: it is a broken
+  // record, and writing the whole capture for it would net a refund nobody
+  // returned and cancel the payout. It is refused with its own finding.
+  const declared = reversal?.amount;
+  const stated = declared != null && String(declared).trim() !== "";
+  const declaredNumber = Number(declared);
+  if (stated && (!Number.isFinite(declaredNumber) || declaredNumber <= 0)) {
+    return {
+      applied: false,
+      reason: "invalid_amount",
+      finding: reversalInvalidAmountFinding(reversal, {
+        captureId,
+        amount: Number.isFinite(declaredNumber) ? declaredNumber : null,
+        currency: reversal?.currency || (capture?.[cfg.fieldMap.currency] ?? cfg.defaultCurrency) || null,
+        now,
+        ledger
+      })
+    };
+  }
   const captured = Math.abs(Number(capture?.[cfg.fieldMap.amount]));
-  const amount =
-    Number.isFinite(declared) && declared > 0
-      ? declared
-      : Number.isFinite(captured) && captured > 0
-        ? captured
-        : null;
+  const amount = stated
+    ? declaredNumber
+    : Number.isFinite(captured) && captured > 0
+      ? captured
+      : null;
   if (amount == null) return unmatched("capture_amount_missing");
 
   const currency = String(

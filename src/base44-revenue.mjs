@@ -3,6 +3,8 @@ import { demoteUnverifiedStatus, revenueVerificationProof, verifyRevenueEvent, R
 import { EvidenceIntegrityChain } from "./real/evidence-integrity.mjs";
 import { MoneyMovedGate } from "./real/money-moved-gate.mjs";
 import {
+  REVERSAL_COMPENSATION_TYPES,
+  isCompensationReversal,
   readLedgerReversalFacts,
   reversalInvalidAmountFinding,
   reversalWithoutCaptureFinding
@@ -356,7 +358,12 @@ function captureIds(row, metadataField) {
     .map((value) => String(value).trim());
 }
 
-const BASE44_REVERSAL_TYPES = new Set(["refunded", "reversed", "disputed"]);
+const BASE44_REVERSAL_TYPES = new Set([
+  "refunded",
+  "reversed",
+  "disputed",
+  ...REVERSAL_COMPENSATION_TYPES
+]);
 
 function roundMoney(value) {
   const amount = Number(value);
@@ -523,21 +530,60 @@ async function findCaptureRow(base44, cfg, captureId, { pageSize, providerKeys =
   return { capture, existingReversal };
 }
 
-/** The money one ledger row already returned from a capture, or null. */
+/**
+ * A compensation row already written for this capture and provider identity.
+ *
+ * `findCaptureRow` stops at the first row carrying the provider id, which for a
+ * won dispute is the negative return; the correction beside it would then be
+ * written again on every replay. This scan looks only at corrections.
+ */
+async function findCompensationRow(base44, cfg, captureId, { providerKeys = [], eventId = null, pageSize } = {}) {
+  const metadataField = cfg.fieldMap.metadata;
+  let found = null;
+  await scanRevenueLedger(base44, cfg, {
+    pageSize,
+    extraFields: [cfg.fieldMap.externalId],
+    onRow(row) {
+      if (!isCompensationReversal(row)) return;
+      const meta = (metadataField ? row?.[metadataField] : null) ?? {};
+      if (String(meta?.reversal_of ?? "").trim() !== captureId) return;
+      const rowEventId = cfg.fieldMap.externalId ? row?.[cfg.fieldMap.externalId] : null;
+      const same = providerKeys.length
+        ? recordReversalProviderKeys(row, metadataField).some((key) => providerKeys.includes(key))
+        : eventId != null && String(rowEventId ?? "") === String(eventId);
+      if (same) {
+        found = row;
+        return false;
+      }
+    }
+  });
+  return found;
+}
+
+/**
+ * The money one ledger row already moved against a capture, or null.
+ *
+ * A return is negative: it is money the buyer has back. A compensation (a
+ * denied or failed refund, a won dispute) is positive: it restores what a
+ * return took. `amount` is signed so every reader sums it directly.
+ */
 function reversalOf(row, cfg) {
   const metadataField = cfg.fieldMap.metadata;
   const meta = (metadataField ? row?.[metadataField] : null) ?? {};
   const captureId = String(meta?.reversal_of ?? "").trim();
   if (!captureId) return null;
-  if (!BASE44_REVERSAL_TYPES.has(String(meta?.reversal_type ?? "").trim().toLowerCase())) return null;
-  const amount = Math.abs(Number(row?.[cfg.fieldMap.amount]));
-  if (!Number.isFinite(amount) || amount <= 0) return null;
+  const type = String(meta?.reversal_type ?? "").trim().toLowerCase();
+  if (!BASE44_REVERSAL_TYPES.has(type)) return null;
+  const magnitude = Math.abs(Number(row?.[cfg.fieldMap.amount]));
+  if (!Number.isFinite(magnitude) || magnitude <= 0) return null;
+  const compensation = isCompensationReversal({ status: type });
   const proof = meta?.verification_proof ?? row?.verification_proof ?? null;
   // The currency travels with the reversal: an amount netted against a capture
   // in another currency is not the money that came back from that sale.
   return {
     captureId,
-    amount,
+    amount: compensation ? magnitude : -magnitude,
+    compensation,
     currency: normalizeCurrency(row?.[cfg.fieldMap.currency]),
     refundId: meta?.paypal_refund_id ?? proof?.refund_id ?? null,
     disputeId: meta?.paypal_dispute_id ?? proof?.dispute_id ?? null
@@ -559,6 +605,17 @@ function reversalProviderKeys({ refundId = null, disputeId = null } = {}) {
     refundId ? `refund:${String(refundId).trim()}` : null,
     disputeId ? `dispute:${String(disputeId).trim()}` : null
   ].filter(Boolean);
+}
+
+/**
+ * A provider identity with its direction.
+ *
+ * A return and the compensation that cancels it share the provider refund or
+ * dispute id, so the direction is part of the identity: without it one would
+ * be dropped as a duplicate of the other and the capture would stay netted.
+ */
+function reversalIdentity(keys, compensation) {
+  return keys.map((key) => `${key}|${compensation ? "compensation" : "return"}`);
 }
 
 /**
@@ -605,11 +662,13 @@ export async function readCaptureReversals(base44, cfg, captureId, { pageSize = 
       // own ids are two separate returns. The event id is recorded solely so a
       // local copy of this row is not netted again below.
       const eventId = eventField && row?.[eventField] != null ? String(row[eventField]) : null;
-      const providerKeys = reversalProviderKeys(reversal);
+      const providerKeys = reversalIdentity(reversalProviderKeys(reversal), reversal.compensation);
       if (providerKeys.some((key) => providerIds.has(key))) return;
       for (const key of providerKeys) providerIds.add(key);
       if (eventId != null) reversalIds.add(eventId);
-      total += reversal.amount;
+      // `amount` is signed (a return subtracts); `total` is how much the
+      // capture has returned, so a compensation reduces it.
+      total -= reversal.amount;
       count += 1;
       if (reversal.currency) currencies.add(reversal.currency);
     }
@@ -622,17 +681,17 @@ export async function readCaptureReversals(base44, cfg, captureId, { pageSize = 
   // identity; only a row that carries neither is keyed by its event id.
   for (const fact of readLocalReversalFacts()) {
     if (fact.capture_id !== id) continue;
-    const providerKeys = reversalProviderKeys({
-      refundId: fact.refund_id,
-      disputeId: fact.dispute_id
-    });
+    const providerKeys = reversalIdentity(
+      reversalProviderKeys({ refundId: fact.refund_id, disputeId: fact.dispute_id }),
+      fact.compensation
+    );
     if (
       (fact.event_id && reversalIds.has(fact.event_id)) ||
       providerKeys.some((key) => providerIds.has(key))
     ) continue;
     if (fact.event_id) reversalIds.add(fact.event_id);
     for (const key of providerKeys) providerIds.add(key);
-    total += fact.amount;
+    total -= fact.amount;
     count += 1;
     if (fact.currency) currencies.add(fact.currency);
   }
@@ -681,11 +740,11 @@ export async function readReversalTotals(base44, cfg, { pageSize = 500, notBefor
       // only; the event id below only keeps a local copy from being counted
       // beside the production row that already covers it.
       const eventId = eventField && row?.[eventField] != null ? String(row[eventField]) : null;
-      const providerKeys = reversalProviderKeys(reversal);
+      const providerKeys = reversalIdentity(reversalProviderKeys(reversal), reversal.compensation);
       if (providerKeys.some((key) => providerIds.has(key))) return;
       for (const key of providerKeys) providerIds.add(key);
       if (eventId != null) reversalIds.add(eventId);
-      addReversal(reversal.captureId, reversal.amount, reversal.currency);
+      addReversal(reversal.captureId, -reversal.amount, reversal.currency);
     }
   });
 
@@ -693,17 +752,17 @@ export async function readReversalTotals(base44, cfg, { pageSize = 500, notBefor
   // one cycle reads both sources and nets each reversal once by its provider
   // refund/dispute identity, falling back to its event id.
   for (const fact of readLocalReversalFacts()) {
-    const providerKeys = reversalProviderKeys({
-      refundId: fact.refund_id,
-      disputeId: fact.dispute_id
-    });
+    const providerKeys = reversalIdentity(
+      reversalProviderKeys({ refundId: fact.refund_id, disputeId: fact.dispute_id }),
+      fact.compensation
+    );
     if (
       (fact.event_id && reversalIds.has(fact.event_id)) ||
       providerKeys.some((key) => providerIds.has(key))
     ) continue;
     if (fact.event_id) reversalIds.add(fact.event_id);
     for (const key of providerKeys) providerIds.add(key);
-    addReversal(fact.capture_id, fact.amount, fact.currency);
+    addReversal(fact.capture_id, -fact.amount, fact.currency);
   }
 
   for (const entry of totals.values()) {
@@ -754,6 +813,83 @@ export async function createBase44RevenueReversal(base44, cfg, reversal, { pageS
 
   const { capture, existingReversal } = await findCaptureRow(base44, cfg, captureId, { pageSize, providerKeys });
   if (!capture) return unmatched("capture_not_found");
+
+  const compensation = isCompensationReversal({ status: type });
+  if (compensation) {
+    const captureEventId = capture?.[cfg.fieldMap.externalId] ?? null;
+    // A replay of the resolution is one correction, not a second credit. The
+    // first row carrying the provider id is the return, so the correction has
+    // to be looked for separately.
+    const already = await findCompensationRow(base44, cfg, captureId, {
+      providerKeys,
+      eventId: reversalEventId
+    });
+    if (already) {
+      return {
+        applied: false,
+        reason: "already_compensated",
+        reversal_event_id: already?.[cfg.fieldMap.externalId] ?? reversalEventId,
+        capture_event_id: captureEventId
+      };
+    }
+    // Nothing was subtracted, so nothing is restored: a denied refund for a
+    // return this ledger never recorded leaves the capture whole.
+    if (!existingReversal) return { applied: false, reason: "no_reversal_to_compensate" };
+
+    // The correction restores exactly what the cancelled return took, never the
+    // notification's amount: it can bring a capture back to whole, never above.
+    const restored = Math.abs(Number(existingReversal?.[cfg.fieldMap.amount]));
+    if (!Number.isFinite(restored) || restored <= 0) {
+      return { applied: false, reason: "reversal_amount_missing" };
+    }
+    const currency = String(
+      existingReversal?.[cfg.fieldMap.currency] ?? reversal?.currency ?? cfg.defaultCurrency ?? ""
+    ).toUpperCase();
+    const occurredAt = reversal?.occurredAt ?? now;
+    const event = {
+      amount: restored,
+      currency,
+      occurredAt,
+      source: "paypal",
+      externalId: reversalEventId,
+      status: "VERIFIED",
+      metadata: {
+        psp_transaction_id: captureId,
+        reversal_of: captureId,
+        reversal_type: type,
+        paypal_event_type: reversal?.metadata?.paypal_event_type ?? null,
+        paypal_event_id: reversal?.metadata?.paypal_event_id ?? null,
+        ...(refundId ? { paypal_refund_id: refundId } : {}),
+        ...(disputeId ? { paypal_dispute_id: disputeId } : {})
+      },
+      verification_proof: {
+        type: "paypal_capture_compensation",
+        psp_id: captureId,
+        amount: restored,
+        currency,
+        timestamp: occurredAt,
+        ...(refundId ? { refund_id: refundId } : {}),
+        ...(disputeId ? { dispute_id: disputeId } : {})
+      }
+    };
+
+    const written = await createBase44RevenueEventIdempotent(base44, cfg, event, { dryRun: false });
+    if (written?.deduped) {
+      return {
+        applied: false,
+        reason: "already_compensated",
+        reversal_event_id: reversalEventId,
+        capture_event_id: captureEventId
+      };
+    }
+    return {
+      applied: true,
+      reason: "compensated",
+      reversal_event_id: reversalEventId,
+      capture_event_id: captureEventId,
+      revenue_event_id: written?.id ?? null
+    };
+  }
 
   // One provider refund (or dispute) written under two event ids is one
   // reversal. The provider identity is the stable key, so a write through an

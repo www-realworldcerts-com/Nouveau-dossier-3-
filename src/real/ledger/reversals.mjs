@@ -28,6 +28,38 @@ const REVERSAL_TYPES = new Map([
     ['disputed', 'dispute']
 ]);
 
+/**
+ * Kinds that take a return back: PayPal denied or failed the refund, or resolved
+ * the dispute in the seller's favour, so the money stayed with the owner. They
+ * are written as a positive row keyed to the same provider identity as the
+ * negative row they cancel.
+ */
+const COMPENSATION_TYPES = new Map([
+    ['refund_denied', 'refund denied'],
+    ['refund_failed', 'refund failed'],
+    ['dispute_won', 'dispute won']
+]);
+
+/** The compensation kinds, for readers that must accept them too. */
+export const REVERSAL_COMPENSATION_TYPES = Object.freeze([...COMPENSATION_TYPES.keys()]);
+
+/** The kind a ledger row declares, in the form the maps use. */
+function reversalTypeOf(record) {
+    return String(record?.status ?? record?.metadata?.reversal_type ?? '').trim().toLowerCase();
+}
+
+/** Whether a row (ledger file or production record) is a compensation. */
+export function isCompensationReversal(record) {
+    const meta = record?.metadata ?? {};
+    return [
+        record?.status,
+        record?.reversal_type,
+        meta?.reversal_type
+    ]
+        .map((value) => String(value ?? '').trim().toLowerCase())
+        .some((type) => COMPENSATION_TYPES.has(type));
+}
+
 /** The metadata/proof fields a capture event can identify itself by. */
 function captureIds(record) {
     const meta = record?.metadata ?? {};
@@ -81,15 +113,19 @@ export function readLedgerReversalFacts(dir) {
     });
     return ledger.records.flatMap(({ record }) => {
         const captureId = String(record?.reversal_of ?? record?.metadata?.reversal_of ?? '').trim();
-        const type = String(record?.status ?? record?.metadata?.reversal_type ?? '').trim().toLowerCase();
-        if (!captureId || !REVERSAL_TYPES.has(type)) return [];
-        const amount = Math.abs(Number(record?.amount));
-        if (!Number.isFinite(amount) || amount <= 0) return [];
+        const type = reversalTypeOf(record);
+        const compensation = COMPENSATION_TYPES.has(type);
+        if (!captureId || (!REVERSAL_TYPES.has(type) && !compensation)) return [];
+        const magnitude = Math.abs(Number(record?.amount));
+        if (!Number.isFinite(magnitude) || magnitude <= 0) return [];
         const proof = record?.verification_proof ?? record?.metadata?.verification_proof ?? null;
         return [{
             event_id: record?.event_id == null ? null : String(record.event_id),
             capture_id: captureId,
-            amount,
+            // Signed like the ledger: a return subtracts, a compensation that
+            // cancels it adds back. Readers sum these directly.
+            amount: compensation ? magnitude : -magnitude,
+            compensation,
             currency: String(record?.currency ?? '').toUpperCase(),
             // The provider's own identity for this reversal, so a refund or a
             // dispute written under two event ids (local beside production) is
@@ -256,9 +292,105 @@ export function reversalInvalidAmountFinding(reversal, {
  * negative event. Returns the finding instead of throwing when the capture is
  * missing, so a caller can report it and keep the original revenue untouched.
  */
+/**
+ * Write the positive row that restores money a denied, failed or won return
+ * had taken.
+ *
+ * The amount is the cancelled return's own amount, never the notification's:
+ * a compensation can restore exactly what was subtracted and no more, so a
+ * stated amount cannot inflate a payout. The correction is keyed to the same
+ * provider refund/dispute id as the return, and is refused when that return is
+ * not in the ledger (nothing was subtracted, so nothing is restored) or when
+ * one is already recorded (a replay must not credit twice).
+ */
+function applyCompensation({
+    ledger,
+    reversal,
+    type,
+    captureId,
+    providerKeys,
+    key,
+    refundId,
+    disputeId,
+    apply,
+    now
+}) {
+    const sameCapture = (record) =>
+        String(record?.reversal_of ?? record?.metadata?.reversal_of ?? '').trim() === captureId;
+    const sameProvider = (record) =>
+        providerKeys.length
+            ? reversalProviderKeys(record).some((providerKey) => providerKeys.includes(providerKey))
+            : record?.event_id === key;
+
+    const already = ledger.records.find(({ record }) =>
+        sameCapture(record) && isCompensationReversal(record) && sameProvider(record)
+    );
+    if (already) {
+        return {
+            applied: false,
+            reason: 'already_compensated',
+            reversal_event_id: already.record?.event_id ?? key
+        };
+    }
+
+    const reversed = ledger.records.find(({ record }) =>
+        sameCapture(record) && REVERSAL_TYPES.has(reversalTypeOf(record)) && sameProvider(record)
+    );
+    if (!reversed) return { applied: false, reason: 'no_reversal_to_compensate' };
+
+    const restored = Math.abs(Number(reversed.record?.amount));
+    if (!Number.isFinite(restored) || restored <= 0) {
+        return { applied: false, reason: 'reversal_amount_missing' };
+    }
+
+    const currency = String(reversed.record?.currency || reversal?.currency || '').toUpperCase();
+    const occurredAt = reversal?.occurredAt ?? now;
+    const record = {
+        event_id: key,
+        amount: restored,
+        currency,
+        occurred_at: occurredAt,
+        source: reversal?.source ?? 'paypal',
+        status: type,
+        reversal_of: captureId,
+        verification_proof: {
+            // The capture id is the provider evidence for this correction too:
+            // it proves which return is being restored.
+            type: 'paypal_capture_compensation',
+            psp_id: captureId,
+            amount: restored,
+            currency,
+            timestamp: occurredAt,
+            ...(refundId ? { refund_id: refundId } : {}),
+            ...(disputeId ? { dispute_id: disputeId } : {})
+        },
+        metadata: {
+            paypal_event_type: reversal?.metadata?.paypal_event_type ?? null,
+            paypal_event_id: reversal?.metadata?.paypal_event_id ?? null,
+            ...(refundId ? { paypal_refund_id: refundId } : {}),
+            ...(disputeId ? { paypal_dispute_id: disputeId } : {})
+        },
+        created_at: now
+    };
+
+    const file = fileForReversal(ledger.directory, key);
+    // Sealed like the return it cancels: a correction is a ledger fact too.
+    if (apply) writeJsonAtomic(file, record, { sealed: reversed.sealed });
+
+    return {
+        applied: Boolean(apply),
+        reason: 'compensated',
+        reversal: record,
+        reversal_event_id: key,
+        capture_event_id: reversed.record?.event_id ?? null,
+        compensated_event_id: reversed.record?.event_id ?? null,
+        file
+    };
+}
+
 export function applyRevenueReversal({ dir, reversal, apply = false, now = new Date().toISOString() } = {}) {
     const type = String(reversal?.type ?? '').trim().toLowerCase();
-    if (!REVERSAL_TYPES.has(type)) {
+    if (!REVERSAL_TYPES.has(type) && !COMPENSATION_TYPES.has(type)) {
         throw new Error(`Not a refund, reversal or dispute: ${reversal?.type ?? '(none)'}`);
     }
 
@@ -278,7 +410,29 @@ export function applyRevenueReversal({ dir, reversal, apply = false, now = new D
         finding: reversalWithoutCaptureFinding(reversal, { captureId: captureId || null, reason, now })
     });
 
-    if (!captureId) return unmatched('capture_id_missing');
+    const compensation = COMPENSATION_TYPES.has(type);
+    if (!captureId) {
+        return compensation
+            ? { applied: false, reason: 'capture_id_missing' }
+            : unmatched('capture_id_missing');
+    }
+
+    // A compensation restores what a return took; it is never written against
+    // the capture amount, and never without the return it cancels.
+    if (compensation) {
+        return applyCompensation({
+            ledger,
+            reversal,
+            type,
+            captureId,
+            providerKeys,
+            key,
+            refundId,
+            disputeId,
+            apply,
+            now
+        });
+    }
 
     // A replay of the same event is refused by its event id; the same provider
     // refund written under another event id is refused by its refund/dispute

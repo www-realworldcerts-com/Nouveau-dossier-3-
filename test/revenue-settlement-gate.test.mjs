@@ -103,6 +103,33 @@ function reversalRow({
     };
 }
 
+/** A correction row: the return it cancels was denied or the dispute won. */
+function compensationRow({
+    amount = 19,
+    capture = CAPTURE,
+    type = 'dispute_won',
+    currency = 'USD',
+    eventId = `dispute_won_${capture}`,
+    disputeId = 'PP-D-1',
+    refundId = null
+} = {}) {
+    return {
+        id: `comp-${type}-${amount}`,
+        created_date: '2026-11-22T10:00:00.000Z',
+        amount,
+        currency,
+        occurred_at: '2026-11-22T09:59:00.000Z',
+        event_id: eventId,
+        status: 'VERIFIED',
+        metadata: {
+            reversal_of: capture,
+            reversal_type: type,
+            ...(refundId ? { paypal_refund_id: refundId } : {}),
+            ...(disputeId ? { paypal_dispute_id: disputeId } : {})
+        }
+    };
+}
+
 /**
  * A local reversal ledger, as the webhook writes it before the production one.
  * `REVENUE_LEDGER_DIR` is the directory settlement reads, so the test points it
@@ -761,6 +788,33 @@ test('a refund only the local ledger recorded still reduces what may be paid', a
     assert.equal(result.ok, true, result.detail);
     assert.equal(result.reversed_amount, 7, 'the local refund is money that already came back');
     assert.equal(result.amount, 12, 'only the unreturned remainder may be paid');
+});
+
+test('a dispute won restores the capture it had subtracted', async t => {
+    stubChain(t, BOUND_EVIDENCE);
+    useRegistry(t, [CAPTURE]);
+    // The dispute subtracted the capture when it was created; the resolution in
+    // our favour is the positive row that cancels it, keyed to the same dispute.
+    const { base44 } = fakeBase44(
+        revenueRow({ metadata: { paypal_capture_id: CAPTURE } }),
+        {
+            reversals: [
+                reversalRow({
+                    amount: 19,
+                    type: 'disputed',
+                    eventId: 'DISPUTE_CREATED',
+                    disputeId: 'PP-D-1'
+                }),
+                compensationRow({ amount: 19, type: 'dispute_won', disputeId: 'PP-D-1' })
+            ]
+        }
+    );
+
+    const result = await authorizeRevenueSettlement(base44, CFG, { revenueEventId: 'rev-1' });
+
+    assert.equal(result.ok, true, result.detail);
+    assert.equal(result.reversed_amount, 0, 'the won dispute cancels the return, not adds to it');
+    assert.equal(result.amount, 19, 'the capture is paid whole again');
 });
 
 test('a refund recorded in both ledgers is netted once', async t => {

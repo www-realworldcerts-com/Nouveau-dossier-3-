@@ -15,7 +15,7 @@ import { buildContentieuxCases } from '../procurement/contentieux.mjs';
 import { RedressEngine } from './redress.mjs';
 import { probeVerdictHint } from './webhook-probe.mjs';
 import { storefrontVerdictHint } from './storefront-probe.mjs';
-import { readLedgerRecords } from '../real/ledger/reversals.mjs';
+import { isCompensationReversal, readLedgerRecords } from '../real/ledger/reversals.mjs';
 import {
     exportedClaimsAwaitingConfirmation,
     openPayoutClaims,
@@ -691,9 +691,16 @@ export function readRevenueReversals(root = process.cwd(), { ledgerDir } = {}) {
         || process.env.REVENUE_LEDGER_DIR
         || process.env.LEDGER_DIR
         || path.join(root, 'data', 'autonomous', 'ledger');
-    return readLedgerRecords(dir, {
+    const ledger = readLedgerRecords(dir, {
         fileFilter: name => name.toLowerCase().startsWith('reversal_')
     });
+    // A compensation is money coming *back*, not a return: the audit's
+    // after-settlement questions are about returns, so including a correction
+    // here would report a refund on an order that was never refunded.
+    return {
+        ...ledger,
+        records: ledger.records.filter(({ record }) => !isCompensationReversal(record))
+    };
 }
 
 /**

@@ -1,6 +1,22 @@
 # Changelog
 
 ## 2026-11-25
+- A refund PayPal denies or fails, and a dispute resolved in the seller's
+  favour, now writes a positive row that cancels the return it had subtracted.
+  The negative row written at refund or dispute time stayed in the ledger
+  forever, so a won dispute kept reducing payouts for money the owner still
+  held. The correction is keyed to the same provider refund or dispute id (the
+  direction is part of the dedupe identity, so a return and its compensation
+  are two rows, not one), restores exactly the cancelled return's amount and
+  never the notification's, and is refused when the return is not in the ledger
+  or when a correction already exists. The mapper recognises
+  `PAYMENT.CAPTURE.REFUND.DENIED`/`.FAILED` and
+  `CUSTOMER.DISPUTE.RESOLVED` with `RESOLVED_SELLER_FAVOURS`; the silent-failure
+  audit continues to read returns only. Tests cover the mapper, a local
+  dispute that is opened and won (the capture is whole again and a replay does
+  not credit twice), a denied refund with nothing recorded, the production
+  write and its replay, and the gate paying a capture whose dispute was won
+  instead of keeping it netted.
 - A refund, reversal or dispute that declares a zero or negative amount is now
   refused with `invalid_amount` and a critical `REVENUE_REVERSAL_AMOUNT_INVALID`
   finding instead of being reversed for the whole capture. The amount fallback

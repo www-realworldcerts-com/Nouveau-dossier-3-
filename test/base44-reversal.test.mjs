@@ -124,6 +124,58 @@ test('a zero or negative declared amount is refused instead of reversing the cap
     assert.equal(created.length, 0, 'no negative row is written for a broken amount');
 });
 
+test('a won dispute writes a positive production row that restores the return', async () => {
+    const disputeRow = {
+        id: 'row_dispute',
+        event_id: 'DISPUTE_PP-D-1',
+        amount: -30,
+        currency: 'USD',
+        status: 'VERIFIED',
+        metadata: {
+            reversal_of: CAPTURE_ID,
+            reversal_type: 'disputed',
+            paypal_dispute_id: 'PP-D-1'
+        }
+    };
+    const won = {
+        type: 'dispute_won',
+        amount: 30,
+        currency: 'USD',
+        occurredAt: '2026-02-11T09:00:00.000Z',
+        externalId: 'DISPUTE_WON_PP-D-1',
+        original_capture_id: CAPTURE_ID,
+        metadata: {
+            paypal_dispute_id: 'PP-D-1',
+            paypal_event_type: 'CUSTOMER.DISPUTE.RESOLVED'
+        }
+    };
+
+    const outcome = stubBase44({ rows: [captureRow(), disputeRow] });
+    const report = await createBase44RevenueReversal(outcome.base44, cfg, won);
+
+    assert.equal(report.applied, true);
+    assert.equal(report.reason, 'compensated');
+    assert.equal(outcome.created.length, 1);
+    assert.equal(outcome.created[0].amount, 30, 'the return is restored, never more');
+    assert.equal(outcome.created[0].metadata.reversal_of, CAPTURE_ID);
+    assert.equal(outcome.created[0].metadata.reversal_type, 'dispute_won');
+    assert.equal(outcome.created[0].metadata.paypal_dispute_id, 'PP-D-1');
+
+    // A replay of the resolution finds the correction already written.
+    const repeated = stubBase44({
+        rows: [
+            captureRow(),
+            disputeRow,
+            { ...disputeRow, id: 'row_comp', event_id: 'DISPUTE_WON_PP-D-1', amount: 30, metadata: { ...disputeRow.metadata, reversal_type: 'dispute_won' } }
+        ]
+    });
+    const replay = await createBase44RevenueReversal(repeated.base44, cfg, won);
+
+    assert.equal(replay.applied, false);
+    assert.equal(replay.reason, 'already_compensated');
+    assert.equal(repeated.created.length, 0, 'a replay does not credit twice');
+});
+
 test('a replay does not write the reversal twice', async () => {
     const { base44, created } = stubBase44({ existing: [{ id: 'row_existing' }] });
 

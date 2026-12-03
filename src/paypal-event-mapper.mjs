@@ -28,6 +28,23 @@ function reversalSubject(evt) {
     };
   }
 
+  // PayPal denied or failed the refund: no money went back, so a return that
+  // was already recorded must be restored, never subtracted twice.
+  if (evt?.event_type === "PAYMENT.CAPTURE.REFUND.DENIED" ||
+      evt?.event_type === "PAYMENT.CAPTURE.REFUND.FAILED") {
+    const refundId = resource?.id ?? null;
+    const denied = evt.event_type === "PAYMENT.CAPTURE.REFUND.DENIED";
+    return {
+      type: denied ? "refund_denied" : "refund_failed",
+      captureId: captureFromLinks(resource?.links),
+      // A different id from the return's own row, so the correction gets its
+      // own ledger file instead of overwriting the return it cancels.
+      externalId: `${denied ? "REFUND_DENIED" : "REFUND_FAILED"}_${refundId ?? evt.id ?? ""}`,
+      ...readAmount(resource?.amount),
+      metadata: { paypal_refund_id: refundId }
+    };
+  }
+
   if (evt?.event_type === "PAYMENT.CAPTURE.REVERSED") {
     return {
       type: "reversed",
@@ -47,6 +64,23 @@ function reversalSubject(evt) {
       externalId: `DISPUTE_${disputeId ?? evt.id ?? ""}`,
       // A dispute may not state an amount yet; the ledger then reverses the
       // whole capture.
+      ...readAmount(resource?.dispute_amount ?? transaction?.seller_amount),
+      metadata: { paypal_dispute_id: disputeId }
+    };
+  }
+
+  // A dispute resolved in the seller's favour means the money stayed with us:
+  // the negative row written at dispute creation is restored. A buyer-favours
+  // resolution leaves that row in place, which is what it is for.
+  if (evt?.event_type === "CUSTOMER.DISPUTE.RESOLVED") {
+    const outcome = String(resource?.dispute_outcome?.outcome_code ?? "").toUpperCase();
+    if (outcome !== "RESOLVED_SELLER_FAVOURS") return null;
+    const transaction = resource?.disputed_transactions?.[0] ?? null;
+    const disputeId = resource?.dispute_id ?? null;
+    return {
+      type: "dispute_won",
+      captureId: transaction?.seller_transaction_id ?? resource?.seller_transaction_id ?? null,
+      externalId: `DISPUTE_WON_${disputeId ?? evt.id ?? ""}`,
       ...readAmount(resource?.dispute_amount ?? transaction?.seller_amount),
       metadata: { paypal_dispute_id: disputeId }
     };

@@ -1,12 +1,6 @@
 # Changelog
 
 ## 2026-11-25
-- The manual payout instruction (CSV export) is now written atomically:
-  through a temp file, fsynced and renamed, so a crash mid-write leaves
-  either the previous file or the complete new one instead of a truncated
-  instruction. Base44 row updates and payout claims were already written
-  through their own atomic paths; this closes the one remaining non-atomic
-  write on the settlement path.
 - The money-moved gate now confirms a capture against PayPal before it can be
   marked `paid_out`. `MoneyMovedGate.assertMoneyMoved` calls a PSP-backed
   verifier (`MoneyMovedGate.verifyCapture`, overridable for tests) that asks

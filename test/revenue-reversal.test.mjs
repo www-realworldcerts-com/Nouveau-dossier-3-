@@ -248,6 +248,41 @@ test('a won dispute writes a positive row that restores the capture, once', () =
     assert.equal(replay.reason, 'already_compensated', 'a replay does not credit twice');
 });
 
+test('a provider-stated zero or negative refund is refused, not read as unstated', () => {
+    const mapped = (value, refundId) => mapPayPalWebhookToRevenueReversal({
+        id: `WH-${refundId}`,
+        event_type: 'PAYMENT.CAPTURE.REFUNDED',
+        create_time: '2026-02-01T10:00:00Z',
+        resource: {
+            id: refundId,
+            status: 'COMPLETED',
+            amount: { value, currency_code: 'USD' },
+            links: [
+                { rel: 'up', href: `https://api.paypal.com/v2/payments/captures/${PAYPAL_CAPTURE}` }
+            ]
+        }
+    });
+
+    const zero = mapped('0.00', 'REFUND-ZERO');
+    assert.equal(zero.amount, 0, 'a stated zero is kept, not turned into "no amount"');
+    const negative = mapped('-75.00', 'REFUND-NEGATIVE');
+    assert.equal(negative.amount, -75, 'a stated negative is kept too');
+
+    const dir = ledgerDir();
+    writeJsonAtomic(path.join(dir, 'revenue_paypal.json'), captureRecord());
+    const before = fs.readdirSync(dir);
+
+    for (const reversal of [zero, negative]) {
+        const report = applyRevenueReversal({ dir, reversal, apply: true });
+        assert.equal(report.applied, false, `declared ${reversal.amount} writes nothing`);
+        assert.equal(report.reason, 'invalid_amount');
+        assert.equal(report.finding.code, REVENUE_REVERSAL_AMOUNT_INVALID);
+        assert.equal(report.finding.evidence.declared_amount, reversal.amount);
+    }
+
+    assert.deepEqual(fs.readdirSync(dir), before, 'the whole capture is never reversed for a broken amount');
+});
+
 test('a denied refund with no recorded return writes nothing', () => {
     const dir = ledgerDir();
     writeJsonAtomic(path.join(dir, 'revenue_paypal.json'), captureRecord());

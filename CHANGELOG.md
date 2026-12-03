@@ -1,6 +1,16 @@
 # Changelog
 
 ## 2026-11-25
+- A provider-stated zero or negative refund amount now reaches the ledger's
+  refusal instead of being read as "no amount stated". The PayPal mapper
+  converted any non-positive value to null, and null reverses the whole
+  capture, so a broken refund notification still cancelled a payout that was
+  never returned. The mapper keeps the stated number (and a non-numeric stated
+  value as-is) so `invalid_amount` and the critical
+  `REVENUE_REVERSAL_AMOUNT_INVALID` finding fire; an amount PayPal does not
+  state is still null and still reverses the capture. An offline test maps a
+  `0.00` and a `-75.00` refund and asserts both are refused with no ledger row
+  written.
 - A refund PayPal denies or fails, and a dispute resolved in the seller's
   favour, now writes a positive row that cancels the return it had subtracted.
   The negative row written at refund or dispute time stayed in the ledger

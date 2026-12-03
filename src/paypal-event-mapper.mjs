@@ -1,8 +1,17 @@
-/** A positive amount and its currency, or nulls when PayPal stated neither. */
+/**
+ * The amount PayPal stated and its currency, or nulls when it stated neither.
+ *
+ * A stated zero, negative or unusable amount is preserved, not nulled: null
+ * means "no amount stated" to the ledger, which reverses the whole capture. A
+ * provider-stated zero or negative refund would then cancel a payout nobody
+ * returned, so it has to reach the ledger's refusal instead.
+ */
 function readAmount(amount) {
-  const value = Number(amount?.value);
+  const raw = amount?.value;
+  const stated = raw != null && String(raw).trim() !== "";
+  const value = Number(raw);
   return {
-    value: Number.isFinite(value) && value > 0 ? value : null,
+    value: stated ? (Number.isFinite(value) ? value : String(raw)) : null,
     currency: amount?.currency_code || amount?.currency || null
   };
 }

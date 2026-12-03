@@ -1,6 +1,15 @@
 # Changelog
 
 ## 2026-11-25
+- The silent-failure audit no longer reads a partly-seen ledger as clean. Its
+  revenue evidence read stops at a 300-file budget and used to drop a file it
+  could not parse, so a large or corrupt ledger produced "no findings". It now
+  returns `capped` and every unparsable file it met, and the audit raises
+  `AUDIT_BLINDSPOT` naming the spent budget and the file(s) instead of
+  narrowing what it claims to know. Only files left unread are named: a ledger
+  that fits the budget is still clean. An offline test fills a ledger past the
+  budget and one corrupt evidence file and asserts both findings, the cap and
+  the named file.
 - A reversal no ledger could net is now one durable open line keyed by the
   provider's refund or dispute id, not by the notification's event id. A retried
   webhook and a later import carry two event ids for one refund, so the second

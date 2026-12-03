@@ -539,8 +539,22 @@ function readJson(file) {
     }
 }
 
+/**
+ * A file the audit parsed, or the error that kept it from being read.
+ *
+ * A separate reader from `readJson`: the audit state file is a trusted record
+ * whose absence is null, while an evidence file that cannot be parsed must be
+ * named instead of disappearing.
+ */
+function readJsonOrError(file) {
+    try {
+        return { value: JSON.parse(fs.readFileSync(file, 'utf8')) };
+    } catch (error) {
+        return { error: String(error?.message ?? error) };
+    }
+}
+
 function walkFiles(dir, visit, state, maxFiles) {
-    if (state.scanned >= maxFiles) return;
     let entries;
     try {
         entries = fs.readdirSync(dir, { withFileTypes: true });
@@ -548,13 +562,21 @@ function walkFiles(dir, visit, state, maxFiles) {
         return;
     }
     for (const entry of entries) {
-        if (state.scanned >= maxFiles) return;
         const file = path.join(dir, entry.name);
-        if (entry.isDirectory()) walkFiles(file, visit, state, maxFiles);
-        else if (entry.isFile() && /\.json$/i.test(entry.name)) {
-            state.scanned += 1;
-            visit(file);
+        if (entry.isDirectory()) {
+            walkFiles(file, visit, state, maxFiles);
+            continue;
         }
+        if (!entry.isFile() || !/\.json$/i.test(entry.name)) continue;
+        // The budget bounds what is parsed, not the truth of the audit: a file
+        // left unread because the cap is spent is named as a blindspot below
+        // instead of vanishing from a ledger that then looks clean.
+        if (state.scanned >= maxFiles) {
+            state.capped = true;
+            continue;
+        }
+        state.scanned += 1;
+        visit(file);
     }
 }
 
@@ -566,10 +588,21 @@ function walkFiles(dir, visit, state, maxFiles) {
 export function readRevenueEvidence(root = process.cwd(), { maxFiles = 300 } = {}) {
     let latest = 0;
     const sources = [];
-    const state = { scanned: 0 };
+    const state = { scanned: 0, capped: false };
+    const unreadable = [];
+    let unreadableCount = 0;
     for (const rel of REVENUE_DIRS) {
         walkFiles(path.join(root, rel), file => {
-            const data = readJson(file);
+            const read = readJsonOrError(file);
+            if (read.error) {
+                // A file the audit cannot parse is not evidence of absence. It
+                // is counted (with the first few named) so the audit reports
+                // its own blindspot instead of reading as a clean ledger.
+                unreadableCount += 1;
+                if (unreadable.length < 20) unreadable.push({ file, error: read.error });
+                return;
+            }
+            const data = read.value;
             if (!data) return;
             const visit = (node, depth = 0) => {
                 if (!node || typeof node !== 'object' || depth > 4) return;
@@ -600,7 +633,13 @@ export function readRevenueEvidence(root = process.cwd(), { maxFiles = 300 } = {
     return {
         last_activity_at: latest ? iso(latest) : null,
         sources: [...new Set(sources)],
-        scanned_files: state.scanned
+        scanned_files: state.scanned,
+        // What this read could not see: files past the budget, and files that
+        // could not be parsed. The audit raises both, never neither.
+        max_files: maxFiles,
+        capped: state.capped,
+        unreadable,
+        unreadable_count: unreadableCount
     };
 }
 
@@ -953,6 +992,36 @@ export function detectSilentFailures({
     }
 
     const rev = revenue === undefined ? readRevenueEvidence(root) : revenue;
+    // An audit that could not read its evidence must not read as a clean
+    // ledger: a spent file budget or an unparsable file is named here, with
+    // the cap or the file, instead of narrowing what the audit claims to know.
+    if (rev?.capped || rev?.unreadable_count > 0 || (rev?.unreadable || []).length) {
+        const files = (rev.unreadable || [])
+            .map(item => (typeof item === 'string' ? item : item?.file))
+            .filter(Boolean);
+        const reasons = [];
+        if (rev.capped) {
+            reasons.push(`the evidence read stopped at its ${rev.max_files ?? 300}-file budget`);
+        }
+        if (rev.unreadable_count > 0 || files.length) {
+            const count = rev.unreadable_count || files.length;
+            reasons.push(
+                `${count} evidence file(s) could not be parsed`
+                + (files.length ? `: ${files.slice(0, 5).join(', ')}` : '')
+            );
+        }
+        add(
+            'AUDIT_BLINDSPOT',
+            `${reasons.join('; ')}; revenue evidence outside this read is not audited.`,
+            {
+                max_files: rev.max_files ?? null,
+                capped: Boolean(rev.capped),
+                scanned_files: rev.scanned_files ?? null,
+                unreadable: files,
+                unreadable_count: rev.unreadable_count || files.length
+            }
+        );
+    }
     let stallDaysObserved = null;
     if (rev?.last_activity_at) {
         stallDaysObserved = round((at.getTime() - Date.parse(rev.last_activity_at)) / 86400000, 1);

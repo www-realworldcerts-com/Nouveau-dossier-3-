@@ -13,6 +13,7 @@ import {
     buildRedressPlan,
     detectSilentFailures,
     listMitigations,
+    readRevenueEvidence,
     readRevenueReversals,
     runSilentFailureAudit,
     scanSilentCatchBlocks
@@ -48,6 +49,59 @@ function cleanOptions(overrides = {}) {
         ...overrides
     };
 }
+
+test('an evidence read that skips files raises AUDIT_BLINDSPOT naming the cap and the file', () => {
+    const root = tempRoot();
+    const dir = path.join(root, 'data', 'sales');
+    fs.mkdirSync(dir, { recursive: true });
+    for (let index = 0; index < 301; index += 1) {
+        fs.writeFileSync(
+            path.join(dir, `sale-${String(index).padStart(3, '0')}.json`),
+            JSON.stringify({ amount: 10, created_at: new Date(NOW.getTime() - DAY).toISOString() })
+        );
+    }
+
+    const capped = readRevenueEvidence(root, { maxFiles: 300 });
+    assert.equal(capped.scanned_files, 300);
+    assert.equal(capped.capped, true, 'a file left past the budget is reported, not dropped');
+    assert.equal(readRevenueEvidence(root, { maxFiles: 400 }).capped, false);
+
+    const { findings } = detectSilentFailures({
+        now: NOW,
+        root,
+        ...cleanOptions({ revenue: undefined, reversals: reversalLedger([]) })
+    });
+    const blind = findings.find(finding => finding.code === 'AUDIT_BLINDSPOT');
+    assert.ok(blind, 'a partly-read ledger must not look clean');
+    assert.match(blind.detail, /300-file budget/);
+    assert.equal(blind.evidence.capped, true);
+    assert.equal(blind.evidence.scanned_files, 300);
+
+    const corrupt = tempRoot();
+    const corruptDir = path.join(corrupt, 'data', 'sales');
+    fs.mkdirSync(corruptDir, { recursive: true });
+    const brokenFile = path.join(corruptDir, 'sale-broken.json');
+    fs.writeFileSync(path.join(corruptDir, 'sale-ok.json'), JSON.stringify({
+        amount: 10,
+        created_at: new Date(NOW.getTime() - 2 * DAY).toISOString()
+    }));
+    fs.writeFileSync(brokenFile, '{"amount": 10,');
+
+    const read = readRevenueEvidence(corrupt);
+    assert.equal(read.capped, false);
+    assert.equal(read.unreadable_count, 1);
+    assert.equal(read.unreadable[0].file, brokenFile);
+
+    const unreadAudit = detectSilentFailures({
+        now: NOW,
+        root: corrupt,
+        ...cleanOptions({ revenue: undefined, reversals: reversalLedger([]) })
+    });
+    const unread = unreadAudit.findings.find(finding => finding.code === 'AUDIT_BLINDSPOT');
+    assert.ok(unread, 'an unparsable evidence file is raised, not ignored');
+    assert.deepEqual(unread.evidence.unreadable, [brokenFile]);
+    assert.equal(unread.evidence.unreadable_count, 1);
+});
 
 function codes(findings) {
     return findings.map(finding => finding.code);

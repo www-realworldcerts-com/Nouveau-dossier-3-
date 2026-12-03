@@ -1,16 +1,12 @@
 # Changelog
 
 ## 2026-11-25
-- Settlement writes are now crash-consistent. The manual payout instruction
-  (CSV export) is written through a temp file, fsynced and renamed, so a crash
-  mid-write leaves either the previous file or the complete new one instead of
-  a truncated instruction. A startup recovery pass
-  (`recoverPartialSettlements`, also exported as `reconcilePartialStates`,
-  `recoverPartialStates` and `reconcilePartialSettlements`) runs before the
-  first cycle and reconciles open payout claims plus cleans orphaned temp
-  files from interrupted atomic writes, so a crash between the claim, the
-  export and the row marks is repaired on the next start instead of being paid
-  again. `test/auto-settlement-daemon.test.mjs` covers the recovery path.
+- The manual payout instruction (CSV export) is now written atomically:
+  through a temp file, fsynced and renamed, so a crash mid-write leaves
+  either the previous file or the complete new one instead of a truncated
+  instruction. Base44 row updates and payout claims were already written
+  through their own atomic paths; this closes the one remaining non-atomic
+  write on the settlement path.
 - The money-moved gate now confirms a capture against PayPal before it can be
   marked `paid_out`. `MoneyMovedGate.assertMoneyMoved` calls a PSP-backed
   verifier (`MoneyMovedGate.verifyCapture`, overridable for tests) that asks

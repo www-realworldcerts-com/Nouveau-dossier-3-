@@ -1,6 +1,20 @@
 # Changelog
 
 ## 2026-11-25
+- A refund that lands after a batch scanned the ledger no longer refuses the
+  whole batch and leaves every other row unpaid. The re-check before the claim
+  found one changed capture and threw (`REVERSALS_CHANGED`), so untouched rows
+  waited for an operator although nothing about them had changed. The changed row
+  is re-planned instead: a partly returned capture is paid the net its refunds
+  leave, and one whose total could not be re-read or whose refunds now cover it
+  is dropped from the batch and left unsettled, named in a hold and an error.
+  The batch is rebuilt from the rows that can still be paid (its id names each
+  row's amount, so it is a different transfer) and the claim — written after the
+  re-check, still before the rail — records only those rows and their amount. A
+  changed capture no row of the batch names still refuses it, because that row
+  would be paid gross among the others. Offline tests re-price and drop a late
+  refund while the other capture is still paid, and the re-plan helper is tested
+  on its own.
 - A dispute covering several transactions now reverses every one of them, not
   only the first. The mapper read `disputed_transactions[0]` and produced a
   single capture-keyed reversal, so the other transactions stayed counted as

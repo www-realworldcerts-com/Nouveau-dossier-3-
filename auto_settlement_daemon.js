@@ -18,7 +18,7 @@ import {
   verificationProofCurrency
 } from './src/base44-revenue.mjs';
 import { normalizeCurrency } from './src/financial/currency.mjs';
-import { changedCaptureReversals } from './src/financial/reversal-recheck.mjs';
+import { changedCaptureReversals, replanChangedReversals } from './src/financial/reversal-recheck.mjs';
 import { revenueVerificationProof } from './src/real/revenue-verification.mjs';
 import {
   flushSettlementHolds,
@@ -1119,7 +1119,7 @@ async function processRailBatch(rail, events, currency, base44Client = null) {
     console.error(`⚠️ Reversal totals unreadable for this batch, checking rows individually: ${error.message}`);
   }
 
-  const validEvents = [];
+  let validEvents = [];
   // One provider capture enters a batch once. The gate refuses a capture a
   // previous cycle paid; a second row for a capture this batch already took is
   // caught here, before it can be exported as a second payout.
@@ -1188,11 +1188,11 @@ async function processRailBatch(rail, events, currency, base44Client = null) {
   // must not reuse its id: the export file written under that id may already
   // have been uploaded, and the closed claim keeps it.
   const attempt = releasedPayoutAttempts(process.cwd(), computeBatchId(rail, validEvents));
-  const batch = await createPayoutBatch(rail, validEvents, { attempt, currency });
+  let batch = await createPayoutBatch(rail, validEvents, { attempt, currency });
   console.log(`📦 Created batch: ${batch.batch_id} (attempt ${attempt})`);
 
   // Step 3: Auto-approve (if under this currency's ceiling)
-  const totalAmount = validEvents.reduce((sum, e) => sum + payoutAmount(e), 0);
+  let totalAmount = validEvents.reduce((sum, e) => sum + payoutAmount(e), 0);
   const currentThreshold = getCurrentAutoApproveThreshold(batch.currency);
 
   console.log(`💰 Batch amount: ${totalAmount.toFixed(2)} ${batch.currency}, current threshold: ${currentThreshold ?? 'none'}`);
@@ -1221,9 +1221,86 @@ async function processRailBatch(rail, events, currency, base44Client = null) {
     throw error;
   }
 
-  // Step 5: Persist the claim. From here on the provider may hold a payout and
+  // Step 5: Re-check what every capture has returned, then re-plan the batch
+  // for any capture that changed. The batch read each capture's reversals once,
+  // before it was built; a refund can land between that read and the transfer,
+  // and the row would then be paid for money the buyer already has back. The
+  // totals are read again just before the claim — the only write between this
+  // read and the rail — bounded like the first read.
+  //
+  // One changed capture used to refuse the whole batch: nothing was paid and
+  // every other row waited for an operator. The changed row is re-planned
+  // instead — paid the net its reversals now leave, or dropped from this batch
+  // when its total could not be re-read or its reversals now cover it — and the
+  // rest is paid. A failed re-read is still never paid, and a changed capture
+  // no row of this batch names still refuses it, because that row would be paid
+  // gross among the others.
+  let freshTotals = null;
+  try {
+    const fresh = await readReversalTotals(base44, revenueConfig, { notBefore });
+    freshTotals = fresh.totals;
+  } catch (error) {
+    console.error(`⚠️ Reversal re-read failed before the claim: ${error.message}`);
+  }
+  const changedReversals = changedCaptureReversals(authorizedTerms, freshTotals);
+  if (changedReversals) {
+    const replan = replanChangedReversals(changedReversals, capturesInBatch);
+    if (!replan || replan.refused) {
+      const detail = replan?.refused ?? changedReversals.map((entry) =>
+        entry.reason === 'reversals_unreadable'
+          ? `${entry.capture_id} could not be re-read`
+          : `${entry.capture_id} was authorised ${entry.authorized_net}, now ${entry.fresh_net}`
+      ).join('; ');
+      recordPayoutOutcome(process.cwd(), batch.batch_id, { error: `reversals_changed: ${detail}` });
+      throw new Error(`REVERSALS_CHANGED: ${detail}; nothing is paid`);
+    }
+
+    for (const entry of replan.drop) {
+      const detail = entry.reason === 'REVERSALS_UNREADABLE'
+        ? 'its reversals could not be re-read'
+        : `its reversals now cover the capture (${entry.fresh_net})`;
+      const message = `REVERSALS_CHANGED: ${entry.event_id} (capture ${entry.capture_id}) is dropped from this batch: ${detail}; left unsettled`;
+      console.error(`❌ ${message}`);
+      state.addError(new Error(message));
+      state.hold(`revenue:${entry.event_id}`, {
+        revenue_event_id: entry.event_id,
+        capture_id: entry.capture_id,
+        reason: 'REVERSALS_CHANGED',
+        detail,
+        authorized_net: entry.authorized_net,
+        fresh_total: entry.fresh_total
+      });
+    }
+    if (replan.reprice.length) {
+      console.log(`♻️ Re-priced after the batch scan: ${replan.reprice
+        .map((entry) => `${entry.event_id} ${entry.authorized_net} -> ${entry.amount}`)
+        .join(', ')}`);
+    }
+
+    const droppedRows = new Set(replan.drop.map((entry) => entry.event_id));
+    const repricedRows = new Map(replan.reprice.map((entry) => [entry.event_id, entry.amount]));
+    validEvents = validEvents.filter((event) => !droppedRows.has(event.id));
+    for (const event of validEvents) {
+      if (repricedRows.has(event.id)) event.payout_amount = repricedRows.get(event.id);
+    }
+    if (validEvents.length === 0) {
+      console.log('⚠️ Every row changed after the batch scan; nothing is paid in this cycle.');
+      return;
+    }
+    // The batch id names each row's amount and its attempt, so dropping or
+    // re-pricing a row is a different transfer: the batch is rebuilt from the
+    // rows that can still be paid, and its new id is what the claim records.
+    const replannedAttempt = releasedPayoutAttempts(process.cwd(), computeBatchId(rail, validEvents));
+    batch = await createPayoutBatch(rail, validEvents, { attempt: replannedAttempt, currency });
+    totalAmount = validEvents.reduce((sum, event) => sum + payoutAmount(event), 0);
+    await approveBatch(batch.batch_id);
+    console.log(`📦 Re-planned batch: ${batch.batch_id} (attempt ${replannedAttempt}, ${totalAmount.toFixed(2)} ${batch.currency})`);
+  }
+
+  // Step 6: Persist the claim. From here on the provider may hold a payout and
   // a restart must not send it again; this file is the only memory of that, so
-  // it is flushed before the rail is called.
+  // it is flushed before the rail is called, with the rows and amount this
+  // re-check left.
   const claim = claimPayoutBatch(process.cwd(), {
     batch_id: batch.batch_id,
     batch_key: batch.batch_key,
@@ -1240,33 +1317,7 @@ async function processRailBatch(rail, events, currency, base44Client = null) {
     throw new Error(`PAYOUT_CLAIM_REFUSED: ${claim.reason}${detail ? ` (${detail})` : ''}`);
   }
 
-  // Step 5.5: The batch read every capture's reversals once, before it claimed
-  // these rows. A refund can land between that read and the transfer, and the
-  // row would then be paid for money the buyer already has back. The totals are
-  // read again right before the rail is called, bounded like the first read,
-  // and the batch is refused when a claimed capture's returned money changed.
-  // The claim stays open with the error, so the next cycle does not pay gross
-  // either and an operator resolves it; a failed re-read changes nothing and
-  // is refused the same way, because unknown numbers are never paid.
-  let freshTotals = null;
-  try {
-    const fresh = await readReversalTotals(base44, revenueConfig, { notBefore });
-    freshTotals = fresh.totals;
-  } catch (error) {
-    console.error(`⚠️ Reversal re-read failed before the transfer: ${error.message}`);
-  }
-  const changedReversals = changedCaptureReversals(authorizedTerms, freshTotals);
-  if (changedReversals) {
-    const detail = changedReversals.map((entry) =>
-      entry.reason === 'reversals_unreadable'
-        ? `${entry.capture_id} could not be re-read`
-        : `${entry.capture_id} was authorised ${entry.authorized_net}, now ${entry.fresh_net}`
-    ).join('; ');
-    recordPayoutOutcome(process.cwd(), batch.batch_id, { error: `reversals_changed: ${detail}` });
-    throw new Error(`REVERSALS_CHANGED: ${detail}; nothing is paid`);
-  }
-
-  // Step 6: Execute settlement
+  // Step 7: Execute settlement
   let executionResult;
   try {
     executionResult = await executeSettlement(rail, batch);
@@ -1281,7 +1332,7 @@ async function processRailBatch(rail, events, currency, base44Client = null) {
     execution: executionResult
   });
 
-  // Step 7: Mark events as settled. A claim closes only once every row it paid
+  // Step 8: Mark events as settled. A claim closes only once every row it paid
   // is marked; a row that could not be updated keeps the claim open, so the
   // next cycle completes the marks instead of paying again.
   const unmarked = await markEventsSettled(validEvents, batch.batch_id, executionResult);

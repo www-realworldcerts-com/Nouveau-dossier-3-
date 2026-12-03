@@ -1423,6 +1423,132 @@ test('a batch reads the reversal ledger once for all of its rows', async () => {
         'a row paid in full carries no net/gross rewrite');
 });
 
+/**
+ * Two captures whose refunds land after the batch's own scan: the re-read
+ * before the claim sees them. `rows` is the ledger as each read finds it.
+ */
+function recheckClient(scanRows, freshRows) {
+    let reads = 0;
+    return {
+        reads: () => reads,
+        client: {
+            asServiceRole: {
+                entities: {
+                    RevenueEvent: {
+                        filter: async (predicate = {}) =>
+                            freshRows.filter(row => !predicate?.id || row.id === predicate.id),
+                        list: async (_sort, limit = 50, offset = 0) => {
+                            reads += 1;
+                            const rows = reads === 1 ? scanRows : freshRows;
+                            return rows.slice(offset, offset + limit);
+                        }
+                    }
+                }
+            }
+        }
+    };
+}
+
+test('a refund that lands after the batch scan re-prices its row and pays the rest', async () => {
+    resetStop();
+    resetClaims();
+    fs.rmSync(exportsDir, { recursive: true, force: true });
+    fs.mkdirSync(exportsDir, { recursive: true });
+    const refundedCapture = '5O190127TN364715C';
+    const otherCapture = '5O190127TN364715D';
+    const proof = (pspId, amount) => ({
+        verification_proof: {
+            type: 'paypal_capture',
+            psp_id: pspId,
+            amount,
+            currency: 'USD',
+            timestamp: hoursAgo(48)
+        }
+    });
+    const captured = [
+        revenueEvent('evt-replan-refunded', 19, proof(refundedCapture, 19)),
+        revenueEvent('evt-replan-untouched', 25, proof(otherCapture, 25))
+    ];
+    // Written a moment ago for a capture two days old, so the late refund is
+    // found by the re-read before the claim.
+    const refund = {
+        id: 'rev-replan-refund',
+        amount: -7,
+        currency: 'USD',
+        status: 'VERIFIED',
+        settled: false,
+        paid_out: false,
+        created_at: hoursAgo(1),
+        created_date: hoursAgo(1),
+        occurred_at: hoursAgo(1),
+        metadata: { reversal_of: refundedCapture, reversal_type: 'refunded' }
+    };
+    writeStore({ revenueEvents: captured });
+
+    const ledger = recheckClient(captured, [...captured, refund]);
+    await daemon.performSettlementCycle({ base44: ledger.client });
+
+    assert.equal(ledger.reads(), 2, 'the batch scans once and re-checks once');
+    assert.match(csvText(), /,12,USD,/, 'the refunded capture is paid the net its refund leaves');
+    assert.match(csvText(), /,25,USD,/, 'the untouched capture is paid in full, not withheld');
+    const settled = readEvents();
+    assert.equal(settled.find(row => row.id === 'evt-replan-refunded').settlement_details.net_amount, 12);
+    const [claim] = claims();
+    assert.equal(claim.status, 'closed');
+    assert.deepEqual(claim.revenue_event_ids.slice().sort(),
+        ['evt-replan-refunded', 'evt-replan-untouched']);
+    assert.equal(claim.amount, 37, 'the claim covers what was paid, not what was scanned');
+});
+
+test('a capture its refunds now cover is dropped and the rest of the batch is paid', async () => {
+    resetStop();
+    resetClaims();
+    fs.rmSync(exportsDir, { recursive: true, force: true });
+    fs.mkdirSync(exportsDir, { recursive: true });
+    const returnedCapture = '5O190127TN364715E';
+    const otherCapture = '5O190127TN364715F';
+    const proof = (pspId, amount) => ({
+        verification_proof: {
+            type: 'paypal_capture',
+            psp_id: pspId,
+            amount,
+            currency: 'USD',
+            timestamp: hoursAgo(48)
+        }
+    });
+    const captured = [
+        revenueEvent('evt-replan-returned', 19, proof(returnedCapture, 19)),
+        revenueEvent('evt-replan-kept', 25, proof(otherCapture, 25))
+    ];
+    const refund = {
+        id: 'rev-replan-returned',
+        amount: -19,
+        currency: 'USD',
+        status: 'VERIFIED',
+        settled: false,
+        paid_out: false,
+        created_at: hoursAgo(1),
+        created_date: hoursAgo(1),
+        occurred_at: hoursAgo(1),
+        metadata: { reversal_of: returnedCapture, reversal_type: 'refunded' }
+    };
+    writeStore({ revenueEvents: captured });
+
+    const ledger = recheckClient(captured, [...captured, refund]);
+    await daemon.performSettlementCycle({ base44: ledger.client });
+
+    assert.match(csvText(), /,25,USD,/, 'the untouched capture is paid');
+    assert.doesNotMatch(csvText(), /,19,USD,/, 'the fully returned capture is not paid');
+    const settled = readEvents();
+    assert.equal(settled.find(row => row.id === 'evt-replan-returned').settled, false,
+        'the dropped row stays unsettled for the next cycle');
+    assert.equal(settled.find(row => row.id === 'evt-replan-kept').status, 'export_ready');
+    const [claim] = claims();
+    assert.equal(claim.status, 'closed');
+    assert.deepEqual(claim.revenue_event_ids, ['evt-replan-kept']);
+    assert.equal(claim.amount, 25);
+});
+
 test('a batch only reads reversal rows back to its oldest capture', async () => {
     resetStop();
     resetClaims();

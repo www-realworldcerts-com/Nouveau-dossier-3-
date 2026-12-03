@@ -45,3 +45,75 @@ export function changedCaptureReversals(authorized, fresh) {
     }
     return changed.length ? changed : null;
 }
+
+/**
+ * What is left of a batch once the re-check found changed reversals.
+ *
+ * The re-check compares what the gate approved for each capture with what the
+ * capture has returned by transfer time. Refusing the whole batch then blocked
+ * every other row for a change that names one capture: nothing was paid and
+ * the batch waited for an operator, while the untouched rows were due.
+ *
+ * So each changed capture is re-planned against what it now returns. One that
+ * is only partly returned is *re-priced*: it is paid the smaller net, which is
+ * what the gate would have approved had it read the ledger a moment later.
+ * One whose total could not be re-read, or whose reversals now cover the whole
+ * capture, is *dropped* from this batch and left unsettled for the next cycle:
+ * an unknown net is never paid, and a fully returned capture has nothing left
+ * to pay. The remaining rows are paid, and every dropped row is named.
+ *
+ * `captures` maps a capture id to the batch row that pays it. A changed
+ * capture with no row of its own cannot be re-planned, and then the batch must
+ * still be refused: that row would be paid gross among the others.
+ *
+ * Returns `{ reprice, drop }` (each a list, possibly empty), `{ refused }`
+ * when the batch cannot be re-planned, or null when nothing changed.
+ */
+export function replanChangedReversals(changed, captures = new Map()) {
+    if (!Array.isArray(changed) || changed.length === 0) return null;
+    if (!(captures instanceof Map)) {
+        return { refused: 'the changed captures cannot be matched to the batch rows' };
+    }
+    const money = value => Math.round((Number(value) + Number.EPSILON) * 100) / 100;
+    const reprice = [];
+    const drop = [];
+
+    for (const entry of changed) {
+        const captureId = String(entry?.capture_id ?? '').trim();
+        const eventId = String(captures.get(captureId) ?? '').trim();
+        if (!captureId || !eventId) {
+            return {
+                refused: `capture ${captureId || 'unknown'} changed after the batch scan but no row in this batch names it`
+            };
+        }
+        const stated = {
+            authorized_net: money(entry?.authorized_net),
+            fresh_total: entry?.fresh_total ?? null
+        };
+        if (entry?.reason === 'reversals_unreadable') {
+            drop.push({ capture_id: captureId, event_id: eventId, reason: 'REVERSALS_UNREADABLE', fresh_net: null, ...stated });
+            continue;
+        }
+        const freshNet = Number(entry?.fresh_net);
+        if (!Number.isFinite(freshNet) || !(freshNet > 0)) {
+            // Fully returned: `fresh_net` is zero or less, so there is nothing
+            // left to pay and a non-positive amount is never a payout.
+            drop.push({
+                capture_id: captureId,
+                event_id: eventId,
+                reason: 'REVERSALS_COVER_CAPTURE',
+                fresh_net: Number.isFinite(freshNet) ? money(freshNet) : null,
+                ...stated
+            });
+            continue;
+        }
+        reprice.push({
+            capture_id: captureId,
+            event_id: eventId,
+            amount: money(freshNet),
+            ...stated
+        });
+    }
+
+    return { reprice, drop };
+}

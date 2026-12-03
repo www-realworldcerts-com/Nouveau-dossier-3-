@@ -1605,6 +1605,129 @@ test('the batch a re-plan rebuilt is checked against the owner directive before 
     assert.equal(settled.find(row => row.id === 'evt-owner-untouched').settled, false);
 });
 
+test('a row whose refunds cover its capture is recorded as returned instead of held forever', async () => {
+    resetStop();
+    resetClaims();
+    fs.rmSync(exportsDir, { recursive: true, force: true });
+    fs.mkdirSync(exportsDir, { recursive: true });
+    const returnedCapture = '5O190127TN364715M';
+    const keptCapture = '5O190127TN364715N';
+    const proof = (pspId, amount) => ({
+        verification_proof: {
+            type: 'paypal_capture',
+            psp_id: pspId,
+            amount,
+            currency: 'USD',
+            timestamp: hoursAgo(48)
+        }
+    });
+    const captured = [
+        revenueEvent('evt-writeoff-returned', 19, proof(returnedCapture, 19)),
+        revenueEvent('evt-writeoff-kept', 25, proof(keptCapture, 25))
+    ];
+    const refund = {
+        id: 'rev-writeoff-returned',
+        amount: -19,
+        currency: 'USD',
+        status: 'VERIFIED',
+        settled: false,
+        paid_out: false,
+        created_at: hoursAgo(1),
+        created_date: hoursAgo(1),
+        occurred_at: hoursAgo(1),
+        metadata: { reversal_of: returnedCapture, reversal_type: 'refunded' }
+    };
+    // The refund row is in the ledger the command reads, and lands only on the
+    // re-check the settlement cycle performs, so the row is dropped and held.
+    writeStore({ revenueEvents: [...captured, refund] });
+    const ledger = recheckClient(captured, [...captured, refund]);
+    await daemon.performSettlementCycle({ base44: ledger.client });
+
+    const openHolds = () => openSettlementBlocks(readSettlementBlocks(tmp, { env: process.env }).records)
+        .filter(record => record.revenue_event_id === 'evt-writeoff-returned');
+    assert.ok(openHolds().length > 0, 'the fully returned row is held, not paid');
+    assert.equal(readEvents().find(row => row.id === 'evt-writeoff-returned').status, 'VERIFIED',
+        'the drop leaves the row in the queue for good');
+    assert.equal(readEvents().find(row => row.id === 'evt-writeoff-kept').status, 'export_ready');
+
+    // A row that is not the daemon's to pay cannot be recorded as returned.
+    const notPayable = await runDaemon(['--write-off-row', 'evt-writeoff-kept']);
+    assert.equal(notPayable.status, 1);
+    assert.match(notPayable.stderr, /ROW_NOT_PAYABLE/);
+
+    const written = await runDaemon(['--write-off-row', 'evt-writeoff-returned', '--note', 'buyer was refunded in full']);
+    assert.equal(written.status, 0, written.stderr);
+    assert.match(written.stdout, /recorded as returned in full/);
+    const row = readEvents().find(item => item.id === 'evt-writeoff-returned');
+    assert.equal(row.status, 'refunded');
+    assert.equal(row.settled, false, 'recording a return is not recording income');
+    assert.equal(row.paid_out, false);
+    assert.equal(row.write_off.reason, 'refunds_cover_capture');
+    assert.equal(row.write_off.capture_id, returnedCapture);
+    assert.equal(row.write_off.returned_amount, 19);
+    assert.equal(row.write_off.by, 'operator');
+    assert.equal(row.write_off.note, 'buyer was refunded in full');
+
+    // The row has left the queue, so the next cycle closes its hold instead of
+    // dropping and holding it again forever.
+    await daemon.performSettlementCycle();
+    assert.deepEqual(openHolds(), []);
+    assert.equal(readEvents().find(item => item.id === 'evt-writeoff-returned').status, 'refunded');
+
+    // Running it again writes nothing.
+    const again = await runDaemon(['--write-off-row', 'evt-writeoff-returned']);
+    assert.equal(again.status, 0, again.stderr);
+    assert.match(again.stdout, /already recorded as returned in full/);
+    assert.equal(readEvents().find(item => item.id === 'evt-writeoff-returned').written_off_at, row.written_off_at);
+});
+
+test('recording a row as returned refuses a partial refund, an unknown row and no id', async () => {
+    resetStop();
+    resetClaims();
+    const capture = '5O190127TN364715P';
+    const proof = {
+        verification_proof: {
+            type: 'paypal_capture',
+            psp_id: capture,
+            amount: 19,
+            currency: 'USD',
+            timestamp: hoursAgo(48)
+        }
+    };
+    writeStore({
+        revenueEvents: [
+            revenueEvent('evt-partly-returned', 19, proof),
+            {
+                id: 'rev-partly-returned',
+                amount: -7,
+                currency: 'USD',
+                status: 'VERIFIED',
+                settled: false,
+                paid_out: false,
+                created_at: hoursAgo(1),
+                created_date: hoursAgo(1),
+                occurred_at: hoursAgo(1),
+                metadata: { reversal_of: capture, reversal_type: 'refunded' }
+            }
+        ]
+    });
+
+    const partial = await runDaemon(['--write-off-row', 'evt-partly-returned']);
+    assert.equal(partial.status, 1);
+    assert.match(partial.stderr, /ROW_NOT_FULLY_RETURNED: capture .* has returned 7 of 19/);
+    const untouched = readEvents().find(row => row.id === 'evt-partly-returned');
+    assert.equal(untouched.status, 'VERIFIED');
+    assert.equal(untouched.write_off, undefined, 'a refused row is left exactly as it was');
+
+    const unknown = await runDaemon(['--write-off-row', 'evt-not-in-the-ledger']);
+    assert.equal(unknown.status, 1);
+    assert.match(unknown.stderr, /ROW_NOT_FOUND/);
+
+    const missing = await runDaemon(['--write-off-row']);
+    assert.equal(missing.status, 1);
+    assert.match(missing.stderr, /ROW_ID_REQUIRED/);
+});
+
 test('a batch only reads reversal rows back to its oldest capture', async () => {
     resetStop();
     resetClaims();

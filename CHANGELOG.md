@@ -1,6 +1,26 @@
 # Changelog
 
 ## 2026-11-25
+- A row whose refunds cover its capture can now be recorded as returned, so it
+  stops being dropped and held on every cycle. The pre-transfer re-check drops
+  such a row (`REVERSALS_COVER_CAPTURE`) and leaves it `VERIFIED` for the next
+  cycle, which drops it again: there is nothing left to pay, the row never
+  leaves the queue, its hold never closes and every audit lists it forever.
+  `node auto_settlement_daemon.js --write-off-row <event_id> [--note …]`
+  re-reads the capture's reversals from the ledger and writes the row
+  `refunded`, with the capture, the returned total, who recorded it and the
+  note, only when those reversals cover the whole capture. It refuses a row
+  the daemon would not pay (already paid, exported, claimed, settled or a
+  non-positive amount), a row that names no capture, a failed reversal read
+  (a failed read is never "fully returned"), a partly returned row (the next
+  cycle pays the net its refunds leave) and reversals in another currency; a
+  refused row is left exactly as it was, and a row already recorded this way
+  is not rewritten. `settled` and `paid_out` stay false, because a return is
+  not income. The `REVENUE_SETTLEMENT_HELD` remedy now names the command
+  instead of saying no command exists. An offline test drops and holds a
+  fully returned row, records it, and asserts the hold closes on the next
+  cycle while the other row in the batch is still exported; a second covers
+  the partial-refund, unknown-row and missing-id refusals.
 - `REVENUE_SETTLEMENT_HELD` now explains a row held for a missing currency.
   `groupEventsByRail` holds a row with no usable currency code as
   `CURRENCY_MISSING`, and the entry's impact, containment and obligation

@@ -2059,6 +2059,138 @@ export function emergencyStop({ reason = 'emergencyStop() called', by = 'daemon'
 }
 
 /**
+ * Records a row as returned in full, so the settlement re-check stops holding it.
+ *
+ * The re-check before a transfer drops a row whose refunds now cover its
+ * capture (`REVERSALS_COVER_CAPTURE`) and leaves it `VERIFIED` for the next
+ * cycle, because an unknown or non-positive net is never paid. That state had
+ * no exit: the row is never paid — nothing is left to pay — and never leaves
+ * the queue, so it is dropped again every cycle, its hold stays open and every
+ * audit keeps listing it. The operator who confirms the capture really was
+ * returned in full says so here, and the row leaves the queue.
+ *
+ * It refuses rather than guesses: the row must be one the daemon would pay
+ * (`VERIFIED`, unsettled, unclaimed, positive amount), its reversals have to be
+ * read from the ledger — a failed read is never "fully returned" — and those
+ * reversals have to cover the whole capture. A partly returned row is left to
+ * the next cycle, which pays the net its refunds leave. Nothing is written for
+ * a row that fails any check, and a row already recorded this way is not
+ * rewritten.
+ */
+export async function writeOffReturnedRow(eventId, { by = 'operator', note = null } = {}) {
+  const id = String(eventId ?? '').trim();
+  if (!id) throw new Error('ROW_ID_REQUIRED: pass --write-off-row <event_id>');
+
+  const base44 = await buildBase44Client();
+  const revenueConfig = getRevenueConfigFromEnv();
+  const entity = base44.asServiceRole.entities[revenueConfig.entityName];
+  const found = await entity.filter({ id }, '-created_date', 1, 0);
+  const row = Array.isArray(found) ? found[0] : null;
+  if (!row) throw new Error(`ROW_NOT_FOUND: no revenue row ${id} in the ledger`);
+
+  const current = String(row.status ?? '').trim().toLowerCase();
+  if (current === 'refunded' && String(row?.write_off?.reason ?? '') === 'refunds_cover_capture') {
+    return { event_id: id, already_written_off: true, status: row.status, written_off_at: row.written_off_at ?? null };
+  }
+
+  const status = String(row.status ?? '').trim().toUpperCase();
+  const claimed = String(row.payout_batch_id ?? '').trim();
+  if (status !== 'VERIFIED' || row.settled === true || rowPaidOut(row) || claimed) {
+    const why = status !== 'VERIFIED'
+      ? `its status is ${status || 'unknown'}`
+      : rowPaidOut(row) ? 'it is already paid' : claimed ? `its payout batch is ${claimed}` : 'it is settled';
+    throw new Error(`ROW_NOT_PAYABLE: ${id} cannot be recorded as returned: ${why}`);
+  }
+  if (!isSettleableAmount(row)) {
+    throw new Error(`ROW_NOT_PAYABLE: ${id} has amount ${row.amount}; only a positive revenue row was ever payable`);
+  }
+
+  const gross = Number(row.amount);
+  const currency = normalizeCurrency(row.currency);
+  // The row is payable from the capture its own evidence names, so those are
+  // the reversals that have to cover it.
+  const captureId = String(
+    row?.verification_proof?.psp_id ?? row?.metadata?.paypal_capture_id ?? ''
+  ).trim();
+  if (!captureId) {
+    throw new Error(`ROW_NOT_PAYABLE: ${id} names no capture, so what it has returned cannot be read`);
+  }
+
+  // A reversal cannot predate the capture it names, so the read is bounded the
+  // way the settlement batch bounds its own.
+  const captureMs = Date.parse(row?.created_date ?? row?.[revenueConfig.fieldMap.occurredAt] ?? '');
+  const notBefore = Number.isFinite(captureMs)
+    ? new Date(captureMs - REVERSAL_SCAN_MARGIN_MS).toISOString()
+    : null;
+  let returned;
+  let returnedCurrencies;
+  try {
+    const ledgerFacts = await readReversalTotals(base44, revenueConfig, { notBefore });
+    const entry = ledgerFacts.totals.get(captureId);
+    returned = Number(entry?.total ?? 0);
+    returnedCurrencies = [...(entry?.currencies ?? [])];
+  } catch (error) {
+    throw new Error(
+      `REVERSALS_UNREADABLE: what capture ${captureId} has returned could not be read ` +
+      `(${error?.message ?? error}); ${id} was left in the queue`
+    );
+  }
+
+  if (!(returned >= gross)) {
+    throw new Error(
+      `ROW_NOT_FULLY_RETURNED: capture ${captureId} has returned ${returned} of ${gross} ${currency}; ` +
+      `${id} is only partly returned, and the next cycle pays the net its refunds leave`
+    );
+  }
+  if (returnedCurrencies.length > 0 && currency && !returnedCurrencies.includes(currency)) {
+    throw new Error(
+      `ROW_CURRENCY_MISMATCH: capture ${captureId} returned ${returnedCurrencies.join(', ')} ` +
+      `but ${id} is ${currency}; nothing was written`
+    );
+  }
+
+  const at = new Date().toISOString();
+  const writeOff = {
+    reason: 'refunds_cover_capture',
+    capture_id: captureId,
+    returned_amount: returned,
+    by,
+    at,
+    ...(note ? { note } : {})
+  };
+  try {
+    await entity.update(id, {
+      ...row,
+      status: 'refunded',
+      settled: false,
+      paid_out: false,
+      written_off_at: at,
+      written_off_by: by,
+      write_off: writeOff,
+      settlement_details: {
+        ...(row.settlement_details ?? {}),
+        written_off: writeOff
+      }
+    });
+  } catch (error) {
+    throw new Error(
+      `ROW_NOT_WRITTEN: ${id} could not be recorded as returned (${error?.message ?? error})`
+    );
+  }
+
+  return {
+    event_id: id,
+    capture_id: captureId,
+    amount: gross,
+    returned,
+    currency,
+    status: 'refunded',
+    already_written_off: false,
+    written_off_at: at
+  };
+}
+
+/**
  * Manual trigger - forces immediate settlement check
  */
 /**
@@ -2091,6 +2223,31 @@ if (import.meta.url === pathToFileURL(process.argv[1]).href) {
     }
     console.error(`❌ Nothing to clear: ${result.reason}${result.error ? ` (${result.error})` : ''}`);
     process.exit(result.reason === 'not_stopped' ? 0 : 1);
+  }
+
+  if (process.argv.includes('--write-off-row')) {
+    const index = process.argv.indexOf('--write-off-row');
+    const eventId = process.argv[index + 1] ?? '';
+    const noteIndex = process.argv.indexOf('--note');
+    writeOffReturnedRow(eventId, {
+      note: noteIndex >= 0
+        ? process.argv[noteIndex + 1] ?? null
+        : 'operator confirmed the capture was returned in full'
+    }).then(result => {
+      if (result.already_written_off) {
+        console.log(`✅ Row ${result.event_id} was already recorded as returned in full (${result.status}).`);
+        process.exit(0);
+      }
+      console.log(
+        `✅ Row ${result.event_id} (capture ${result.capture_id}) recorded as returned in full: ` +
+        `${result.returned} of ${result.amount} ${result.currency} came back, so it is not payable; ` +
+        'the hold closes on the next settlement cycle.'
+      );
+      process.exit(0);
+    }).catch(error => {
+      console.error(`❌ ${error?.message ?? error}`);
+      process.exit(1);
+    });
   }
 
   if (process.argv.includes('--resolve-claim')) {
@@ -2193,5 +2350,6 @@ export default {
   triggerManualSettlement,
   confirmExportedBatch,
   reconcileReturnedPayouts,
-  resolveExportedBatch
+  resolveExportedBatch,
+  writeOffReturnedRow
 };

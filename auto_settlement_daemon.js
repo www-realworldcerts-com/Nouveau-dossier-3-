@@ -391,6 +391,10 @@ export async function startAutoSettlementDaemon() {
   state.running = true;
   console.log('✅ Daemon started - settlements will be processed every', CONFIG.CHECK_INTERVAL_MS / 1000, 'seconds');
 
+  // Startup recovery pass: reconcile any partial state a previous process
+  // left behind before paying anything.
+  await recoverPartialSettlements();
+
   // Initial immediate check
   await performSettlementCycle();
 
@@ -744,6 +748,31 @@ const PAYOUT_RETURN_RECHECK_MS = (() => {
  * in `unreadable`, not in `errors`, so an old batch nobody can verify is
  * reported without failing the settlement cycle it says nothing about.
  */
+async function recoverPartialSettlements() {
+  // Startup recovery pass: reconcile any partial state a previous process left
+  // behind. A crash between the claim, the export and the row marks can leave
+  // an open claim, a half-written export or stray temp files. Reconcile the
+  // claims first (the authority on what may already have moved), then drop
+  // orphaned temp files from interrupted atomic writes so they cannot be
+  // mistaken for a real export later.
+  const result = await reconcilePayoutClaims();
+  try {
+    const exportDir = path.resolve(process.cwd(), 'exports');
+    if (fs.existsSync(exportDir)) {
+      for (const name of fs.readdirSync(exportDir)) {
+        if (name.includes('.tmp-')) {
+          try { fs.unlinkSync(path.join(exportDir, name)); } catch (e) { /* ignore */ }
+        }
+      }
+    }
+  } catch (e) { /* best effort */ }
+  return result;
+}
+export { recoverPartialSettlements };
+export const reconcilePartialStates = recoverPartialSettlements;
+export const recoverPartialStates = recoverPartialSettlements;
+export const reconcilePartialSettlements = recoverPartialSettlements;
+
 export async function reconcileReturnedPayouts({ fetchDetails = getPayoutBatchDetails } = {}) {
   const store = readPayoutClaims(process.cwd());
   // An unreadable store is already fatal in reconcilePayoutClaims, which runs
@@ -1535,7 +1564,18 @@ function writeExportInstruction(filename, content) {
   const exportDir = path.resolve(process.cwd(), 'exports');
   fs.mkdirSync(exportDir, { recursive: true });
   const filePath = path.join(exportDir, filename);
-  fs.writeFileSync(filePath, content);
+  // Atomic write: a crash mid-write leaves either the previous file or the
+  // complete new one, never a truncated payout instruction. Temp file, fsync,
+  // then rename (rename is atomic on the same filesystem).
+  const tmpPath = `${filePath}.tmp-${process.pid}`;
+  const fd = fs.openSync(tmpPath, 'w', 0o600);
+  try {
+    fs.writeSync(fd, content);
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+  fs.renameSync(tmpPath, filePath);
   return filePath;
 }
 
@@ -2380,6 +2420,10 @@ export default {
   triggerManualSettlement,
   confirmExportedBatch,
   reconcileReturnedPayouts,
+  recoverPartialSettlements,
+  recoverPartialStates,
+  reconcilePartialStates,
+  reconcilePartialSettlements,
   resolveExportedBatch,
   writeOffReturnedRow
 };

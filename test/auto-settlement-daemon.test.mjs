@@ -2190,3 +2190,25 @@ test('dry run prints the rows it would pay without claiming or exporting', async
     assert.equal(claims().length, 0, 'a dry run claims nothing');
     assert.equal(fs.readdirSync(exportsDir).length, 0, 'a dry run exports nothing');
 });
+
+test('a startup recovery pass reconciles a claim left behind by a crash', async () => {
+    resetClaims();
+    fs.rmSync(exportsDir, { recursive: true, force: true });
+    fs.mkdirSync(exportsDir, { recursive: true });
+
+    const batchId = 'BATCH_PAYONEER_0123456789abcdef01234567';
+    const execution = { method: 'manual_csv', export_filename: `payoneer_${batchId}.csv` };
+    writeClaims([claimRecord({ status: 'executed', execution, revenue_event_ids: ['evt-recover-1'] })]);
+    writeEvents([revenueEvent('evt-recover-1', 19)]);
+
+    const result = await daemon.recoverPartialSettlements();
+    assert.ok(result, 'the recovery pass returns a result');
+    assert.equal(result.blocked, false);
+
+    const [record] = readEvents();
+    assert.equal(record.status, 'export_ready', 'the paid rows are marked from the claim');
+    assert.equal(record.payout_batch_id, batchId);
+
+    const [claim] = claims();
+    assert.equal(claim.status, 'closed');
+});

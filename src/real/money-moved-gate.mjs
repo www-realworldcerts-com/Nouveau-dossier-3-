@@ -3,11 +3,38 @@ import { ProofValidator } from './proof-validator.mjs';
 import { EvidenceIntegrityChain } from './evidence-integrity.mjs';
 import { classifyRevenueProof, revenueVerificationProof } from './revenue-verification.mjs';
 import { RedressEngine } from '../resilience/redress.mjs';
+import { readLedgerReversalFacts } from './ledger/reversals.mjs';
 import { recordSettlementPspUnverified } from '../resilience/settlement-blocks.mjs';
 import { PSP_UNVERIFIED_SKIP_ENV, verifyPayPalCapture } from './psp/paypal-capture-verifier.mjs';
 
 /** The only statuses that can mean money moved. */
 const MOVED_STATUSES = ['VERIFIED', 'settled', 'paid_out'];
+
+/** Amounts this close are the same money; two floats can differ by rounding. */
+const AMOUNT_TOLERANCE = 0.005;
+
+/** Where the revenue ledger lives, matching the CLI and the dispatching webhook. */
+function ledgerDirectory(env, override) {
+  return override || env.REVENUE_LEDGER_DIR || env.LEDGER_DIR || 'data/autonomous/ledger';
+}
+
+/**
+ * The money the ledger records as returned for one capture.
+ *
+ * Reversal rows are the negative, capture-keyed events `reversals.mjs` writes,
+ * so the refunded total is the magnitude of the rows keyed to this capture.
+ */
+function ledgerRefundTotal(captureId, dir) {
+  const id = String(captureId ?? '').trim();
+  if (!id) return 0;
+  let total = 0;
+  for (const fact of readLedgerReversalFacts(dir)) {
+    if (String(fact.capture_id) !== id) continue;
+    const amount = Math.abs(Number(fact.amount));
+    if (Number.isFinite(amount)) total += amount;
+  }
+  return total;
+}
 
 export class MoneyMovedGate {
   /**
@@ -23,7 +50,11 @@ export class MoneyMovedGate {
    * - reporting
    * - revenue aggregation
    */
-  static async assertMoneyMoved(event) {
+  static async assertMoneyMoved(event, {
+    reversalDir = null,
+    reversalTotal = null,
+    env = process.env
+  } = {}) {
     if (!event) {
       throw new Error('MONEY_GATE_FAIL: event_missing');
     }
@@ -125,6 +156,36 @@ export class MoneyMovedGate {
           ? ` (provider: ${pspResult.amount} ${pspResult.currency ?? ''})`
           : '';
         throw new Error(`MONEY_GATE_FAIL: psp_capture_not_confirmed${reason}${providerAmount}`);
+      }
+
+      // The provider's refunded amount must be the refund the ledger records.
+      // A capture refunded at PayPal still reads COMPLETED at the full amount,
+      // and the ledger only knows about a refund once its webhook was written:
+      // a refund PayPal took back that the ledger has not recorded would be
+      // paid out at the full capture amount, and one the ledger records that
+      // the provider does not would be netted against money that was never
+      // returned. A skip asked the provider nothing, so there is nothing to
+      // compare and the skip is already reported on its own.
+      // Only a verifier that reports the refunded amount can be compared, and
+      // the production verifier always does (0 included). One that says nothing
+      // about refunds — an older verifier — cannot answer the question.
+      if (pspResult?.ok === true && pspResult.skipped !== true
+          && pspResult.refunded_amount != null
+          && Number.isFinite(Number(pspResult.refunded_amount))) {
+        const providerRefunded = Number(pspResult.refunded_amount);
+        const currency = pspResult.currency || pspProof.currency || '';
+        const recorded = reversalTotal != null
+          ? Number(reversalTotal)
+          : ledgerRefundTotal(pspProof.psp_id, ledgerDirectory(env, reversalDir));
+        if (!Number.isFinite(providerRefunded) || !Number.isFinite(recorded)) {
+          throw new Error(`MONEY_GATE_FAIL: psp_refund_unreadable (capture ${pspProof.psp_id})`);
+        }
+        if (Math.abs(providerRefunded - recorded) > AMOUNT_TOLERANCE) {
+          throw new Error(
+            `MONEY_GATE_FAIL: psp_refund_mismatch (provider: ${providerRefunded} ${currency}, ` +
+            `ledger: ${recorded} ${currency}; capture ${pspProof.psp_id})`
+          );
+        }
       }
     }
 

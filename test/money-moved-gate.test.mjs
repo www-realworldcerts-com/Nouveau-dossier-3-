@@ -6,6 +6,7 @@ import test from 'node:test';
 
 import { EvidenceIntegrityChain } from '../src/real/evidence-integrity.mjs';
 import { MoneyMovedGate } from '../src/real/money-moved-gate.mjs';
+import { verifyPayPalCapture } from '../src/real/psp/paypal-capture-verifier.mjs';
 import { ProofValidator } from '../src/real/proof-validator.mjs';
 import { RedressEngine } from '../src/resilience/redress.mjs';
 
@@ -233,6 +234,115 @@ test('a capture whose provider amount disagrees is refused', async t => {
     await assert.rejects(
         MoneyMovedGate.assertMoneyMoved(revenueEvent()),
         /MONEY_GATE_FAIL: psp_capture_not_confirmed: amount_mismatch \(provider: 42 USD\)/
+    );
+});
+
+/**
+ * A ledger holding one reversal row for the capture (or none, with
+ * `amount: null`). The capture row itself is not needed: only the refunded
+ * total is compared.
+ */
+function ledgerWithRefund(t, { captureId = PAYPAL_CAPTURE, amount = 19, currency = 'USD' } = {}) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'money-gate-ledger-'));
+    if (amount != null) fs.writeFileSync(
+        path.join(dir, 'reversal_refund-1.json'),
+        JSON.stringify({
+            data: {
+                event_id: 'rev-reversal-1',
+                amount: -amount,
+                currency,
+                status: 'refunded',
+                reversal_of: captureId,
+                metadata: { paypal_refund_id: 'REFUND-1' }
+            }
+        })
+    );
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    return dir;
+}
+
+/** A PayPal capture response carrying the given refunded amount (or none). */
+function paypalCapture({ status = 'COMPLETED', refunded = null } = {}) {
+    const json = {
+        status,
+        amount: { value: '19.00', currency_code: 'USD' },
+        seller_receivable_breakdown: {}
+    };
+    if (refunded != null) {
+        json.seller_receivable_breakdown.total_refunded_amount = {
+            value: String(refunded),
+            currency_code: 'USD'
+        };
+    }
+    return { ok: true, status: 200, json: async () => json };
+}
+
+/** Call the verifier against PayPal's response, without contacting PayPal. */
+function verifyCaptureResponse(response, overrides = {}) {
+    return verifyPayPalCapture(PAYPAL_CAPTURE, {
+        amount: 19,
+        currency: 'USD',
+        env: { PAYPAL_CLIENT_ID: 'client-id', PAYPAL_CLIENT_SECRET: 'secret' },
+        getAccessToken: async () => 'token',
+        fetchImpl: async () => response,
+        ...overrides
+    });
+}
+
+test('the verifier reports the refund PayPal records for a capture', async () => {
+    const result = await verifyCaptureResponse(paypalCapture({ refunded: 7 }));
+    assert.equal(result.ok, true);
+    assert.equal(result.refunded_amount, 7, 'a COMPLETED capture still reports its refund');
+});
+
+test('a capture PayPal says it refunded is refunded in full', async () => {
+    const result = await verifyCaptureResponse(paypalCapture({ status: 'REFUNDED' }));
+    assert.equal(result.ok, true);
+    assert.equal(result.refunded_amount, 19);
+});
+
+test('a partial refund with no amount is refused rather than guessed', async () => {
+    const result = await verifyCaptureResponse(paypalCapture({ status: 'PARTIALLY_REFUNDED' }));
+    assert.equal(result.ok, false);
+    assert.equal(result.reason, 'refund_amount_missing');
+});
+
+test('a refund in another currency is refused', async () => {
+    const response = paypalCapture({ refunded: 7 });
+    const json = await response.json();
+    json.seller_receivable_breakdown.total_refunded_amount.currency_code = 'EUR';
+    const result = await verifyCaptureResponse({ ...response, json: async () => json });
+    assert.equal(result.ok, false);
+    assert.equal(result.reason, 'refund_currency_mismatch');
+});
+
+test('a refunded capture the ledger has not recorded is refused', async t => {
+    stubDownstream(t, {
+        pspResult: { ok: true, amount: 19, currency: 'USD', refunded_amount: 19, status: 'COMPLETED' }
+    });
+    const dir = ledgerWithRefund(t, { amount: null });
+    await assert.rejects(
+        MoneyMovedGate.assertMoneyMoved(revenueEvent(), { reversalDir: dir }),
+        /MONEY_GATE_FAIL: psp_refund_mismatch \(provider: 19 USD, ledger: 0 USD; capture 5O190127TN364715T\)/
+    );
+});
+
+test('a refund the ledger already records is not a disagreement', async t => {
+    stubDownstream(t, {
+        pspResult: { ok: true, amount: 19, currency: 'USD', refunded_amount: 19, status: 'COMPLETED' }
+    });
+    const dir = ledgerWithRefund(t);
+    assert.equal(await MoneyMovedGate.assertMoneyMoved(revenueEvent(), { reversalDir: dir }), true);
+});
+
+test('a refund the provider never sent is refused before money moves', async t => {
+    stubDownstream(t, {
+        pspResult: { ok: true, amount: 19, currency: 'USD', refunded_amount: 0, status: 'COMPLETED' }
+    });
+    const dir = ledgerWithRefund(t);
+    await assert.rejects(
+        MoneyMovedGate.assertMoneyMoved(revenueEvent(), { reversalDir: dir }),
+        /MONEY_GATE_FAIL: psp_refund_mismatch \(provider: 0 USD, ledger: 19 USD; capture 5O190127TN364715T\)/
     );
 });
 

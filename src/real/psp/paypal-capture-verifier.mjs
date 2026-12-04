@@ -27,6 +27,49 @@ function envFlag(value) {
     return ['1', 'true', 'yes', 'on'].includes(String(value ?? '').trim().toLowerCase());
 }
 
+/** One `{ value, currency_code }` money amount, or null when it is absent. */
+function readAmount(node) {
+    if (node == null) return null;
+    const value = Number(node?.value ?? node);
+    if (!Number.isFinite(value)) return null;
+    const currency = node?.currency_code ?? node?.currency ?? null;
+    return { value, currency: currency ? String(currency).toUpperCase() : null };
+}
+
+/**
+ * How much of a capture PayPal says came back, or why that cannot be read.
+ *
+ * A refunded capture is still `COMPLETED` at its full amount, and a capture
+ * refunded days after the sale can stay `COMPLETED` with the amount in
+ * `seller_receivable_breakdown.total_refunded_amount`, so the paid-out amount
+ * alone cannot tell a sale from a sale that was returned. A `REFUNDED` capture
+ * that states no amount came back in full; a `PARTIALLY_REFUNDED` one that
+ * states no amount is refused because a guess would be wrong in one direction
+ * or the other.
+ */
+function refundedAmountOf(json, { gross, currency }) {
+    const status = String(json?.status ?? '').toUpperCase();
+    const breakdown = json?.seller_receivable_breakdown ?? {};
+    const stated = readAmount(breakdown.total_refunded_amount)
+        ?? readAmount(json?.total_refunded_amount)
+        ?? readAmount(breakdown.refunded_amount);
+    if (stated) {
+        if (stated.value < 0) return { ok: false, reason: 'refund_amount_invalid' };
+        if (stated.currency && currency && stated.currency !== currency) {
+            return { ok: false, reason: 'refund_currency_mismatch', refunded_currency: stated.currency };
+        }
+        return { ok: true, amount: stated.value, currency: stated.currency ?? null };
+    }
+    if (status === 'REFUNDED') {
+        const value = Math.abs(Number(gross));
+        return Number.isFinite(value)
+            ? { ok: true, amount: value, currency: null }
+            : { ok: false, reason: 'refund_amount_missing' };
+    }
+    if (status === 'PARTIALLY_REFUNDED') return { ok: false, reason: 'refund_amount_missing' };
+    return { ok: true, amount: 0, currency: null };
+}
+
 export async function verifyPayPalCapture(pspId, {
     amount,
     currency,
@@ -91,7 +134,10 @@ export async function verifyPayPalCapture(pspId, {
     const captureCurrency = String(json?.amount?.currency_code ?? '').toUpperCase();
     const captureStatus = String(json?.status ?? '').toUpperCase();
 
-    if (captureStatus && captureStatus !== 'COMPLETED') {
+    // A refunded capture is still money that moved, and how much came back is
+    // read below; any other status means the money never left.
+    if (captureStatus && captureStatus !== 'COMPLETED'
+        && captureStatus !== 'REFUNDED' && captureStatus !== 'PARTIALLY_REFUNDED') {
         return {
             ok: false,
             reason: `capture_not_completed (${captureStatus})`,
@@ -119,10 +165,27 @@ export async function verifyPayPalCapture(pspId, {
         };
     }
 
+    const money = captureCurrency || String(currency ?? '').toUpperCase();
+    const refunded = refundedAmountOf(json, {
+        gross: Number.isFinite(captureAmount) ? captureAmount : amount,
+        currency: money
+    });
+    if (!refunded.ok) {
+        return {
+            ok: false,
+            reason: refunded.reason,
+            amount: captureAmount,
+            currency: money,
+            refunded_currency: refunded.refunded_currency ?? null,
+            status: captureStatus
+        };
+    }
+
     return {
         ok: true,
         amount: Number.isFinite(captureAmount) ? captureAmount : Number(amount),
-        currency: captureCurrency || String(currency ?? '').toUpperCase(),
+        currency: money,
+        refunded_amount: refunded.amount,
         status: captureStatus || 'COMPLETED'
     };
 }

@@ -1,6 +1,22 @@
 # Changelog
 
 ## 2026-11-25
+- The money-moved gate now compares the refund PayPal reports for a capture
+  with the refunds the ledger records for it, so a capture PayPal already
+  refunded cannot pass as a full sale. A refunded capture still reads
+  `COMPLETED` at its full amount, and its refund only reaches the ledger
+  through the refund webhook; the verifier now returns
+  `seller_receivable_breakdown.total_refunded_amount` (a `REFUNDED` capture
+  refunded in full, a `PARTIALLY_REFUNDED` one without an amount refused
+  rather than guessed), and the gate settles only when that total equals the
+  ledger's reversal rows for the same capture. A verifier that reports no
+  refunded amount cannot be compared and is left out; the verifier in this
+  repository always reports one, 0 included. A disagreement — a refund PayPal
+  took back that the ledger has not recorded, or a ledger refund the provider
+  never sent — is refused as
+  `MONEY_GATE_FAIL: psp_refund_mismatch`, so the webhook records it as a
+  blocked settlement instead of paying out the full capture.
+  `test/money-moved-gate.test.mjs` covers both directions offline.
 - The money-moved gate no longer passes a capture it never checked. The
   PSP-backed verifier returned `ok: true` when `PAYPAL_CLIENT_ID` or
   `PAYPAL_CLIENT_SECRET` was absent, so a deployment that lost its credentials

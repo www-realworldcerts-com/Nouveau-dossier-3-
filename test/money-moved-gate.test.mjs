@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
 
 import { EvidenceIntegrityChain } from '../src/real/evidence-integrity.mjs';
@@ -53,6 +56,82 @@ function stubDownstream(t, { failProof = null, pspOk = true, pspResult = null } 
         MoneyMovedGate.verifyCapture = saved.verifyCapture;
     });
 }
+
+/**
+ * The gate with its downstream checks stubbed but the real capture verifier:
+ * these cases are about what happens when PayPal is not configured, so the
+ * verifier must not be replaced.
+ */
+function stubChecksOnly(t) {
+    const saved = {
+        proof: ProofValidator.assertValid,
+        chain: EvidenceIntegrityChain.assertEventBound,
+        allowed: RedressEngine.prototype.isSettlementAllowed,
+        verifyCapture: MoneyMovedGate.verifyCapture
+    };
+    ProofValidator.assertValid = async () => true;
+    EvidenceIntegrityChain.assertEventBound = async () => true;
+    RedressEngine.prototype.isSettlementAllowed = () => true;
+    MoneyMovedGate.verifyCapture = saved.verifyCapture;
+    t.after(() => {
+        ProofValidator.assertValid = saved.proof;
+        EvidenceIntegrityChain.assertEventBound = saved.chain;
+        RedressEngine.prototype.isSettlementAllowed = saved.allowed;
+        MoneyMovedGate.verifyCapture = saved.verifyCapture;
+    });
+}
+
+/** Set (or with undefined, unset) env vars for one test and restore them after. */
+function withEnv(t, values) {
+    const saved = new Map();
+    for (const [key, value] of Object.entries(values)) {
+        saved.set(key, process.env[key]);
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+    }
+    t.after(() => {
+        for (const [key, value] of saved) {
+            if (value === undefined) delete process.env[key];
+            else process.env[key] = value;
+        }
+    });
+}
+
+test('missing PayPal credentials refuse the capture instead of passing it', async t => {
+    withEnv(t, {
+        PAYPAL_CLIENT_ID: undefined,
+        PAYPAL_CLIENT_SECRET: undefined,
+        MONEY_GATE_ALLOW_UNVERIFIED_PSP: undefined
+    });
+    stubChecksOnly(t);
+    await assert.rejects(
+        MoneyMovedGate.assertMoneyMoved(revenueEvent()),
+        /MONEY_GATE_FAIL: psp_verification_unavailable \(PayPal credentials are not configured: paypal_client_id_missing/
+    );
+});
+
+test('an acknowledged skip is allowed but recorded and reported, never silent', async t => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'money-gate-skip-'));
+    const log = path.join(dir, 'settlement-blocks.ndjson');
+    withEnv(t, {
+        PAYPAL_CLIENT_ID: undefined,
+        PAYPAL_CLIENT_SECRET: undefined,
+        MONEY_GATE_ALLOW_UNVERIFIED_PSP: '1',
+        SETTLEMENT_BLOCK_LOG: log
+    });
+    stubChecksOnly(t);
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+    assert.equal(await MoneyMovedGate.assertMoneyMoved(revenueEvent()), true);
+
+    const lines = fs.readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    assert.equal(lines.length, 1, 'the skip is written where the audit reads it');
+    assert.equal(lines[0].outcome, 'psp_unverified');
+    assert.equal(lines[0].revenue_event_id, 'rev-1');
+    assert.equal(lines[0].psp_transaction_id, PAYPAL_CAPTURE);
+    assert.equal(lines[0].reason, 'psp_not_configured');
+    assert.match(lines[0].detail, /MONEY_GATE_ALLOW_UNVERIFIED_PSP/);
+});
 
 test('a self-generated proof object is refused by the gate itself', async t => {
     stubDownstream(t, { failProof: 'the proof validator must not be reached' });

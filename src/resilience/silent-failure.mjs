@@ -26,6 +26,7 @@ import {
     SETTLEMENT_EVIDENCE_AMOUNT_MISMATCH,
     SETTLEMENT_EVIDENCE_UNBOUND,
     SETTLEMENT_HELD,
+    SETTLEMENT_PSP_UNVERIFIED,
     openSettlementBlocks,
     readSettlementBlocks
 } from './settlement-blocks.mjs';
@@ -248,6 +249,19 @@ export const FINDING_CATALOG = {
         mitigation: 'The money-moved gate computes the capture\'s reversal total and returns the excess as its own finding, and the audit reads the settlement block log back so a refused capture is an incident until it is reconciled.',
         verification: 'The capture\'s refunds no longer exceed it and the next audit reports no REVENUE_REVERSALS_EXCEED_CAPTURE finding.',
         owner_action: 'Reconcile the capture and its refunds with the provider and remove or correct the duplicated refund.',
+        sla_hours: 4
+    },
+    REVENUE_PSP_VERIFICATION_SKIPPED: {
+        domain: 'revenue',
+        severity: 'high',
+        title: 'A capture was paid without the provider confirming it',
+        impact: 'The money-moved gate asks PayPal whether the capture exists, at the recorded amount and currency, before a row can be marked paid_out. This one was paid while the provider was never asked, because the deployment had no PayPal credentials and `MONEY_GATE_ALLOW_UNVERIFIED_PSP` allowed the skip. The payment rests on stored proof alone: a capture id the system recorded, an evidence chain the system wrote. If the capture does not exist at the provider, money left against revenue nobody paid.',
+        containment: 'Treat the listed captures as unconfirmed until PayPal answers for them. Do not settle more rows this way and do not screenshot stored proof as payment confirmation.',
+        obligation: 'Restore provider credentials so the gate can verify, then confirm every listed capture against PayPal and correct any that the provider does not hold.',
+        remedy: 'Set `PAYPAL_CLIENT_ID` and `PAYPAL_CLIENT_SECRET` for the deployment (and confirm `PAYPAL_API_BASE_URL` points at the live API), then remove `MONEY_GATE_ALLOW_UNVERIFIED_PSP`. Look each listed capture id up in PayPal: one the provider confirms needs nothing further, and the row\'s next settlement closes this finding; one the provider does not hold is revenue that must be reversed and investigated as a fabricated or mis-keyed row.',
+        mitigation: 'The gate appends a `psp_unverified` line to data/resilience/settlement-blocks.ndjson for every capture it pays with the check skipped, keyed by the revenue row, and every audit reads that log back; a later settlement of the same row closes the line.',
+        verification: 'The deployment holds PayPal credentials with `MONEY_GATE_ALLOW_UNVERIFIED_PSP` unset, every listed capture is confirmed at the provider, and the next audit reports no REVENUE_PSP_VERIFICATION_SKIPPED finding.',
+        owner_action: 'Set the PayPal credentials, remove the skip acknowledgement, then confirm each listed capture at the provider and reverse any the provider does not hold.',
         sla_hours: 4
     },
     SETTLEMENT_DAEMON_ERROR: {
@@ -1482,6 +1496,36 @@ export function detectSilentFailures({
         );
     }
 
+    // A capture paid while the provider was never asked. The gate allows that
+    // only on an explicit acknowledgement, and it records the skip, so the
+    // audit reports an unconfirmed payment instead of trusting stored proof.
+    const unverifiedPsp = openSettlements
+        .filter(row => row.outcome === SETTLEMENT_PSP_UNVERIFIED)
+        .map(row => ({
+            revenue_event_id: row.revenue_event_id,
+            psp_transaction_id: row.psp_transaction_id,
+            reason: row.reason,
+            detail: row.detail,
+            amount: row.amount,
+            currency: row.currency,
+            source: row.source,
+            skipped_at: row.blocked_at,
+            age_hours: row.age_hours
+        }));
+    if (unverifiedPsp.length) {
+        add(
+            'REVENUE_PSP_VERIFICATION_SKIPPED',
+            `${unverifiedPsp.length} capture(s) were paid without PayPal confirming them: ` +
+                `${unverifiedPsp.map(row => row.psp_transaction_id || row.revenue_event_id || 'unknown').join(', ')}. ` +
+                'The provider was never asked, so the payment rests on stored proof alone.',
+            {
+                count: unverifiedPsp.length,
+                log: settlementBlockLog.path || null,
+                rows: unverifiedPsp
+            }
+        );
+    }
+
     // The daemon's own failures used to live only in its process. A cycle that
     // cannot read the ledger, or a rail batch that throws, means settlement is
     // not running at all; the daemon appends that to the same log, keyed on
@@ -1666,6 +1710,7 @@ export function detectSilentFailures({
             && row.outcome !== SETTLEMENT_EVIDENCE_AMOUNT_MISMATCH
             && row.outcome !== SETTLEMENT_DAEMON_ERROR
             && row.outcome !== SETTLEMENT_HELD
+            && row.outcome !== SETTLEMENT_PSP_UNVERIFIED
             && row.reason !== 'reversals_exceed_capture'
     );
     if (blockedSettlements.length) {

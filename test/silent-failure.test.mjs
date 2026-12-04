@@ -1165,6 +1165,37 @@ test('a capture whose refunds exceed it is reported with its exposure', () => {
         'an exceeded capture is its own finding, not a generic blocked payout');
 });
 
+test('a capture paid without asking the provider is its own finding', () => {
+    const { findings } = detectSilentFailures({
+        now: NOW,
+        ...cleanOptions({
+            settlementBlocks: {
+                path: 'settlement-blocks.ndjson',
+                records: [{
+                    key: 'revenue:evt-psp-skip',
+                    outcome: 'psp_unverified',
+                    reason: 'psp_not_configured',
+                    revenue_event_id: 'evt-psp-skip',
+                    psp_transaction_id: '5O190127TN364715T',
+                    amount: 19,
+                    currency: 'USD',
+                    detail: 'capture 5O190127TN364715T was not verified against PayPal: psp_not_configured; MONEY_GATE_ALLOW_UNVERIFIED_PSP allows the skip',
+                    source: 'money-moved-gate',
+                    at: new Date(NOW.getTime() - 3600000).toISOString()
+                }]
+            }
+        })
+    });
+
+    const finding = findings.find(item => item.code === 'REVENUE_PSP_VERIFICATION_SKIPPED');
+    assert.ok(finding, findings.map(item => item.code).join(', '));
+    assert.match(finding.detail, /evt-psp-skip|5O190127TN364715T/);
+    assert.equal(finding.evidence.rows[0].reason, 'psp_not_configured');
+    assert.equal(finding.evidence.rows[0].psp_transaction_id, '5O190127TN364715T');
+    assert.ok(!findings.some(item => item.code === 'REVENUE_SETTLEMENT_BLOCKED'),
+        'a skipped provider check is its own finding, not a generic blocked payout');
+});
+
 test('every catalog finding has a full remediation contract', () => {
     for (const [code, meta] of Object.entries(FINDING_CATALOG)) {
         for (const field of ['title', 'impact', 'containment', 'obligation', 'remedy', 'mitigation', 'verification', 'owner_action', 'sla_hours']) {

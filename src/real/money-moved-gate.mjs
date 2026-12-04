@@ -3,7 +3,8 @@ import { ProofValidator } from './proof-validator.mjs';
 import { EvidenceIntegrityChain } from './evidence-integrity.mjs';
 import { classifyRevenueProof, revenueVerificationProof } from './revenue-verification.mjs';
 import { RedressEngine } from '../resilience/redress.mjs';
-import { verifyPayPalCapture } from './psp/paypal-capture-verifier.mjs';
+import { recordSettlementPspUnverified } from '../resilience/settlement-blocks.mjs';
+import { PSP_UNVERIFIED_SKIP_ENV, verifyPayPalCapture } from './psp/paypal-capture-verifier.mjs';
 
 /** The only statuses that can mean money moved. */
 const MOVED_STATUSES = ['VERIFIED', 'settled', 'paid_out'];
@@ -91,7 +92,34 @@ export class MoneyMovedGate {
       } catch (err) {
         throw new Error(`MONEY_GATE_FAIL: psp_capture_unreachable (${err?.message ?? err})`);
       }
-      if (!pspResult || pspResult.ok !== true) {
+      // The provider was not asked. That is only reachable when the operator
+      // acknowledged it, and even then it is reported: a gate that silently
+      // stopped verifying looks exactly like a gate that verified, and the
+      // revenue would be paid on stored proof alone.
+      if (pspResult?.skipped === true) {
+        const detail = pspResult.detail ? ` (${pspResult.detail})` : '';
+        const message =
+          `capture ${pspProof.psp_id} was not verified against PayPal` +
+          `${pspResult.reason ? `: ${pspResult.reason}` : ''}${detail}; ` +
+          `${PSP_UNVERIFIED_SKIP_ENV} allows the skip, so the capture is paid unconfirmed`;
+        recordSettlementPspUnverified(process.cwd(), {
+          revenue_event_id: event.id ?? null,
+          psp_transaction_id: pspProof.psp_id,
+          amount: pspProof.amount ?? null,
+          currency: pspProof.currency ?? null,
+          reason: pspResult.reason ?? 'psp_not_configured',
+          detail: message,
+          source: 'money-moved-gate'
+        });
+        process.stderr.write(`FINDING REVENUE_PSP_VERIFICATION_SKIPPED [high] ${message}\n`);
+      } else if (!pspResult || pspResult.ok !== true) {
+        if (pspResult?.reason === 'psp_not_configured') {
+          const detail = pspResult.detail ? `: ${pspResult.detail}` : '';
+          throw new Error(
+            `MONEY_GATE_FAIL: psp_verification_unavailable (PayPal credentials are not configured${detail}; ` +
+            `set PAYPAL_CLIENT_ID and PAYPAL_CLIENT_SECRET, or ${PSP_UNVERIFIED_SKIP_ENV}=1 to skip the check deliberately)`
+          );
+        }
         const reason = pspResult?.reason ? `: ${pspResult.reason}` : '';
         const providerAmount = pspResult?.amount != null
           ? ` (provider: ${pspResult.amount} ${pspResult.currency ?? ''})`

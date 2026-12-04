@@ -51,6 +51,14 @@ export const SETTLEMENT_DAEMON_ERROR = 'daemon_error';
  */
 export const SETTLEMENT_HELD = 'held';
 /**
+ * A capture paid while the provider was never asked whether it exists. The
+ * money-moved gate only allows that when the operator acknowledged it
+ * (`MONEY_GATE_ALLOW_UNVERIFIED_PSP`), but an acknowledged skip is still an
+ * unconfirmed payment, so it is recorded here and the audit raises it until
+ * the row settles with the check on.
+ */
+export const SETTLEMENT_PSP_UNVERIFIED = 'psp_unverified';
+/**
  * Daemon-health lines are keyed on the daemon, not a revenue row: repeated
  * failures collapse into one open line and a clean cycle can close it.
  */
@@ -135,6 +143,15 @@ export function recordSettlementSettled(root = process.cwd(), record = {}, env =
         return { recorded: false, reason: 'no_log' };
     }
     return append(root, { ...record, outcome: SETTLEMENT_SETTLED }, env);
+}
+
+/**
+ * A capture paid without asking the provider, recorded where the audit reads
+ * it. Keyed by the revenue row like any other block, so a later settlement of
+ * the same row (with the check on) closes it.
+ */
+export function recordSettlementPspUnverified(root = process.cwd(), record = {}, env = process.env) {
+    return append(root, { ...record, outcome: SETTLEMENT_PSP_UNVERIFIED }, env);
 }
 
 /**

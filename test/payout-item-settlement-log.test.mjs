@@ -9,6 +9,13 @@ import { getRevenueConfigFromEnv, readBase44RevenueReversals } from '../src/base
 import { EvidenceIntegrityChain } from '../src/real/evidence-integrity.mjs';
 import { openSettlementBlocks, readSettlementBlocks } from '../src/resilience/settlement-blocks.mjs';
 import { RedressEngine } from '../src/resilience/redress.mjs';
+import { MoneyMovedGate } from '../src/real/money-moved-gate.mjs';
+
+// These cases are about what the webhook records and what the settlement log
+// holds, and PayPal is not configured in an offline suite, so the provider
+// capture check is stubbed. The unconfigured refusal and the acknowledged,
+// reported skip are covered in test/money-moved-gate.test.mjs.
+MoneyMovedGate.verifyCapture = async () => ({ ok: true });
 
 // Capture ids in the shape PayPal issues (17 uppercase alphanumerics).
 const CAPTURE = '5O190127TN364715T';

@@ -13,7 +13,14 @@ import {
 } from '../src/base44-revenue.mjs';
 import { revenueVerificationProof } from '../src/real/revenue-verification.mjs';
 import { EvidenceIntegrityChain } from '../src/real/evidence-integrity.mjs';
+import { MoneyMovedGate } from '../src/real/money-moved-gate.mjs';
 import { RedressEngine } from '../src/resilience/redress.mjs';
+
+// These cases are about the ledger and the gate's own authorisation decisions,
+// and PayPal is not configured in an offline suite, so the provider capture
+// check is stubbed. The unconfigured refusal and the acknowledged, reported
+// skip are covered in test/money-moved-gate.test.mjs.
+MoneyMovedGate.verifyCapture = async () => ({ ok: true });
 
 // Capture ids in the shape PayPal issues (17 uppercase alphanumerics).
 const CAPTURE = '5O190127TN364715T';

@@ -1,6 +1,18 @@
 # Changelog
 
 ## 2026-11-25
+- The money-moved gate no longer passes a capture it never checked. The
+  PSP-backed verifier returned `ok: true` when `PAYPAL_CLIENT_ID` or
+  `PAYPAL_CLIENT_SECRET` was absent, so a deployment that lost its credentials
+  silently stopped verifying and every capture settled on stored proof. Missing
+  credentials now refuse the capture
+  (`MONEY_GATE_FAIL: psp_verification_unavailable`), and skipping is a
+  deliberate, recorded decision: with `MONEY_GATE_ALLOW_UNVERIFIED_PSP=1` the
+  gate pays the row but appends a `psp_unverified` line to the settlement block
+  log and the audit raises it as `REVENUE_PSP_VERIFICATION_SKIPPED` until the
+  row settles with the check on. `test/money-moved-gate.test.mjs` covers the
+  refusal and the reported skip offline, and `test/silent-failure.test.mjs`
+  covers the finding.
 - The manual payout instruction (CSV export) is written through a temp file,
   fsynced and renamed, so a crash mid-write leaves either the previous file
   or the complete new one instead of a truncated instruction; an offline test

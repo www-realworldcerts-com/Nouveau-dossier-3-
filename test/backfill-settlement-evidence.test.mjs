@@ -9,9 +9,16 @@ import {
     getRevenueConfigFromEnv
 } from '../src/base44-revenue.mjs';
 import { EvidenceIntegrityChain } from '../src/real/evidence-integrity.mjs';
+import { MoneyMovedGate } from '../src/real/money-moved-gate.mjs';
 import { RedressEngine } from '../src/resilience/redress.mjs';
 import { openSettlementBlocks, readSettlementBlocks } from '../src/resilience/settlement-blocks.mjs';
 import { backfillSettlementEvidence } from '../scripts/backfill-settlement-evidence.mjs';
+
+// These cases are about the evidence backfill and the gate's own authorisation
+// decisions, and PayPal is not configured in an offline suite, so the provider
+// capture check is stubbed. The unconfigured refusal and the acknowledged,
+// reported skip are covered in test/money-moved-gate.test.mjs.
+MoneyMovedGate.verifyCapture = async () => ({ ok: true });
 
 // Capture ids in the shape PayPal issues (17 uppercase alphanumerics).
 const CAPTURE = '5O190127TN364715T';

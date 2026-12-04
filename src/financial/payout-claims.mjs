@@ -136,7 +136,7 @@ const SETTLEMENT_HEALTH_FUTURE_TOLERANCE_MS = 5 * 60 * 1000;
  * call a budget current that the finding reports as stale.
  */
 export function settlementHealthSummary(read, { now = new Date() } = {}) {
-    const at = now instanceof Date ? now : new Date(now);
+    const at = new Date(now);
     const base = {
         path: read?.path ?? null,
         reason: read?.error ?? null,

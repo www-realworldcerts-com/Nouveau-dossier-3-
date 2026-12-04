@@ -1648,8 +1648,7 @@ export function detectSilentFailures({
                 .map(entry => ({
                     currency: entry.currency,
                     approved: entry.day.approved,
-                    cap: entry.day.cap,
-                    cycle_approved: entry.cycle.approved
+                    cap: entry.day.cap
                 }));
             if (exhausted.length) {
                 add(

@@ -261,7 +261,7 @@ function ledgerWithRefund(t, { captureId = PAYPAL_CAPTURE, amount = 19, currency
     return dir;
 }
 
-/** A PayPal capture response carrying the given refunded amount (or none). */
+/** The capture body PayPal answers for a capture id. */
 function paypalCapture({ status = 'COMPLETED', refunded = null } = {}) {
     const json = {
         status,
@@ -274,74 +274,79 @@ function paypalCapture({ status = 'COMPLETED', refunded = null } = {}) {
             currency_code: 'USD'
         };
     }
-    return { ok: true, status: 200, json: async () => json };
-}
-
-/** Call the verifier against PayPal's response, without contacting PayPal. */
-function verifyCaptureResponse(response, overrides = {}) {
-    return verifyPayPalCapture(PAYPAL_CAPTURE, {
-        amount: 19,
-        currency: 'USD',
-        env: { PAYPAL_CLIENT_ID: 'client-id', PAYPAL_CLIENT_SECRET: 'secret' },
-        getAccessToken: async () => 'token',
-        fetchImpl: async () => response,
-        ...overrides
-    });
+    return json;
 }
 
 const CREDENTIALS = { PAYPAL_CLIENT_ID: 'client-id', PAYPAL_CLIENT_SECRET: 'secret' };
 
-test('a hung PayPal call is abandoned on the timeout, not left to stall the gate', async () => {
-    const started = Date.now();
+/**
+ * Call the verifier against a capture body, without contacting PayPal.
+ *
+ * The request is injected on purpose: the timeout, bounded retry and circuit
+ * breaker this verifier delegates to live in `paypal-api.mjs` and are covered
+ * by `test/paypal-api.test.mjs`; these cases are the verifier's own mapping
+ * from what the request layer reports to a settlement decision.
+ */
+function verifyCaptureResponse(json, overrides = {}) {
+    return verifyPayPalCapture(PAYPAL_CAPTURE, {
+        amount: 19,
+        currency: 'USD',
+        env: CREDENTIALS,
+        getAccessToken: async () => 'token',
+        request: async () => json,
+        ...overrides
+    });
+}
+
+test('a provider that cannot be reached is reported as unreachable, never confirmed', async () => {
     await assert.rejects(
         verifyCaptureResponse(undefined, {
-            env: { ...CREDENTIALS, PAYPAL_HTTP_TIMEOUT_MS: '1000', PAYPAL_HTTP_RETRY_ATTEMPTS: '1' },
-            // A provider that never answers: only the request's own abort
-            // signal can end this promise.
-            fetchImpl: (url, options) => new Promise((resolve, reject) => {
-                options.signal.addEventListener('abort', () => reject(new Error('aborted')));
-            })
+            // What a hung socket surfaces as: the shared request layer's
+            // abort, after its own timeout.
+            request: async () => { throw new Error('This operation was aborted'); }
         }),
-        /paypal_capture_unreachable/
+        /paypal_capture_unreachable: This operation was aborted/
     );
-    assert.ok(Date.now() - started < 5000, 'the call is bounded by the timeout');
 });
 
-test('a transient provider failure is retried before the capture is refused', async () => {
-    let calls = 0;
+test('a capture PayPal cannot find is a refusal, not an unreachable provider', async () => {
     const result = await verifyCaptureResponse(undefined, {
-        env: {
-            ...CREDENTIALS,
-            PAYPAL_HTTP_RETRY_ATTEMPTS: '2',
-            PAYPAL_HTTP_RETRY_BASE_DELAY_MS: '50'
-        },
-        fetchImpl: async () => {
-            calls += 1;
-            if (calls === 1) return { ok: false, status: 503, headers: { get: () => null } };
+        request: async () => {
+            const err = new Error('PayPal request failed (404) GET /v2/payments/captures/5O190127TN364715T: {}');
+            err.status = 404;
+            throw err;
+        }
+    });
+    assert.equal(result.ok, false);
+    assert.equal(result.reason, 'capture_not_found (HTTP 404)');
+});
+
+test('the capture check bounds a hang to the settlement budget, not the shared default', async () => {
+    let seen = null;
+    const result = await verifyCaptureResponse(undefined, {
+        request: async (url, options) => {
+            seen = { url, options };
             return paypalCapture();
         }
     });
     assert.equal(result.ok, true);
-    assert.equal(calls, 2, 'the retry is what made the capture answer');
+    assert.equal(seen.url, `/v2/payments/captures/${PAYPAL_CAPTURE}`);
+    assert.equal(seen.options.timeoutMs, 5000, 'a hang is reported in about ten seconds, not thirty');
+    assert.equal(seen.options.retryAttempts, 2, 'one retry, not three attempts');
 });
 
-test('a provider that keeps failing is refused once the retries are used up', async () => {
-    let calls = 0;
+test('a provider that keeps failing is refused as unreachable, not confirmed', async () => {
     await assert.rejects(
         verifyCaptureResponse(undefined, {
-            env: {
-                ...CREDENTIALS,
-                PAYPAL_HTTP_RETRY_ATTEMPTS: '2',
-                PAYPAL_HTTP_RETRY_BASE_DELAY_MS: '50'
-            },
-            fetchImpl: async () => {
-                calls += 1;
-                return { ok: false, status: 503, headers: { get: () => null } };
+            // The status the shared policy retries and gives up on.
+            request: async () => {
+                const err = new Error('PayPal request failed (503) GET /v2/payments/captures/5O190127TN364715T: {}');
+                err.status = 503;
+                throw err;
             }
         }),
         /paypal_capture_unreachable: HTTP 503/
     );
-    assert.equal(calls, 2, 'the attempts are bounded, not retried forever');
 });
 
 test('the verifier reports the refund PayPal records for a capture', async () => {
@@ -363,10 +368,9 @@ test('a partial refund with no amount is refused rather than guessed', async () 
 });
 
 test('a refund in another currency is refused', async () => {
-    const response = paypalCapture({ refunded: 7 });
-    const json = await response.json();
+    const json = paypalCapture({ refunded: 7 });
     json.seller_receivable_breakdown.total_refunded_amount.currency_code = 'EUR';
-    const result = await verifyCaptureResponse({ ...response, json: async () => json });
+    const result = await verifyCaptureResponse(json);
     assert.equal(result.ok, false);
     assert.equal(result.reason, 'refund_currency_mismatch');
 });

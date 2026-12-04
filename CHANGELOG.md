@@ -1,16 +1,58 @@
 # Changelog
 
 ## 2026-11-25
-- The capture verifier no longer waits forever on PayPal. It now gives its
-  request the same timeout as `paypal-api.mjs` (`PAYPAL_HTTP_TIMEOUT_MS`, 10s
-  default and minimum) and a bounded retry with backoff
-  (`PAYPAL_HTTP_RETRY_ATTEMPTS`, 3 default; `PAYPAL_HTTP_RETRY_BASE_DELAY_MS`,
-  400ms default), honouring `retry-after` on 429/500/502/503/504. A request
-  that still fails is reported as `paypal_capture_unreachable` — the gate then
-  refuses with `MONEY_GATE_FAIL: psp_capture_unreachable` instead of stalling
-  the settlement cycle behind a hung socket. `test/money-moved-gate.test.mjs`
-  covers a hung call, a transient failure that the retry recovers, and a
-  provider that keeps failing offline with a stubbed `fetch`.
+- The settlement daemon now bounds the money it approves by itself in
+  aggregate, not only per batch. On top of the per-batch ceiling, one cycle may
+  not auto-approve more than `AUTO_APPROVE_CYCLE_CAP` in a currency (default:
+  that currency's own per-batch ceiling) and one UTC day may not exceed
+  `AUTO_APPROVE_DAY_CAP` (default: five times that ceiling); `_<CCY>` forms set
+  the figures for another currency. A batch that would cross either limit is
+  not approved: it is left unclaimed and unexported, and the settlement log
+  records a `held` line naming the reason — `CYCLE_PAYOUT_CAP_REACHED` or
+  `DAILY_PAYOUT_CAP_REACHED`, with the cap it hit and the amount already
+  approved against it — so a corrupt ledger or a duplicated queue cannot turn
+  many individually-approved batches into one payout run; the audit's
+  `REVENUE_SETTLEMENT_HELD` finding carries those numbers and its remedy now
+  explains both reasons. A day total that cannot be read fails the cycle as a
+  daemon error instead of approving against a budget nobody can check. The
+  day's total is rebuilt each cycle from the claims the daemon itself wrote (a
+  claim counts from the moment it is written, before the rail is called), so a
+  restart or a second process counts against the same day. A claim with no
+  `approval` marker counts as auto-approved: the daemon is the only writer, so
+  claims written before that field existed still spend the day's budget instead
+  of letting the first day after the change exceed the cap, while a transfer a
+  human approved is marked as such and does not spend the daemon's budget.
+  `getDaemonHealth().auto_approval_budget` reports, per currency, what the
+  cycle and the UTC day have approved so far, the cap each is held to and the
+  remaining room, so an operator can see the budget before a batch is held for
+  crossing it. The figures are the ones the cap itself compares, so the day
+  total health reports is the same "already approved" a hold line carries.
+  The caps apply in emergency mode too: a cap emergency mode bypassed would
+  not be a cap. `test/auto-settlement-daemon.test.mjs` covers the per-cycle and per-day
+  holds offline, a marked and an unmarked earlier claim counted against the day,
+  and that a manually approved claim is not counted.
+- The capture verifier now shares `paypal-api.mjs`'s request path instead of
+  keeping its own copy of the timeout, retry and backoff. It calls
+  `paypalRequest`, so there is one retry policy (`PAYPAL_HTTP_TIMEOUT_MS`,
+  `PAYPAL_HTTP_RETRY_ATTEMPTS`, `PAYPAL_HTTP_RETRY_BASE_DELAY_MS` and
+  `retry-after` on 429/500/502/503/504) for every PayPal call, and the capture
+  check also gets that path's token refresh on a 401 and the circuit breaker
+  in front of a failing provider. The capture check bounds itself to two
+  attempts of a five-second timeout (`CAPTURE_VERIFY_TIMEOUT_MS`,
+  `CAPTURE_VERIFY_ATTEMPTS`), so a hung PayPal call is reported in about ten
+  seconds — roughly 5s, the backoff, then 5s — instead of the shared policy's
+  thirty; lowering `PAYPAL_HTTP_TIMEOUT_MS` or `PAYPAL_HTTP_RETRY_ATTEMPTS`
+  lowers it further, because the capture values are ceilings. A request the
+  policy gives up on is still reported as `paypal_capture_unreachable` (the
+  gate refuses with `MONEY_GATE_FAIL: psp_capture_unreachable`), while a status
+  that is an answer about the capture — a 404 — stays the `capture_not_found`
+  refusal. The
+  request layer now exposes the provider status on its error so the verifier
+  can tell those two apart without parsing the message.
+  `test/paypal-api.test.mjs` covers the hung call and the transient failure
+  where the policy lives; `test/money-moved-gate.test.mjs` covers the
+  verifier's own mapping of an unreachable provider, a missing capture and a
+  provider that keeps failing, with the request injected offline.
 - The money-moved gate now compares the refund PayPal reports for a capture
   with the refunds the ledger records for it, so a capture PayPal already
   refunded cannot pass as a full sale. A refunded capture still reads

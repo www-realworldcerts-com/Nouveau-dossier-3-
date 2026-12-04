@@ -1075,6 +1075,42 @@ test('a row held for a missing currency is explained by its catalog entry', () =
         'the remedy tells the operator what to do with the row');
 });
 
+test('a batch held by an aggregate payout cap is explained by its catalog entry', () => {
+    const batchId = 'BATCH_PAYONEER_0123456789abcdef01234567';
+    const { findings } = detectSilentFailures({
+        now: NOW,
+        ...cleanOptions({
+            settlementBlocks: {
+                path: 'settlement-blocks.ndjson',
+                records: [{
+                    key: `batch:${batchId}`,
+                    outcome: 'held',
+                    reason: 'CYCLE_PAYOUT_CAP_REACHED',
+                    batch_id: batchId,
+                    rail: 'PAYONEER',
+                    amount: 2500,
+                    currency: 'USD',
+                    cap: 2500,
+                    approved_so_far: 19,
+                    detail: "this batch (2500 USD) would take this cycle's auto-approved total to 2519 USD, above the 2500 USD per-cycle cap",
+                    at: new Date(NOW.getTime() - 3600000).toISOString()
+                }]
+            }
+        })
+    });
+
+    const finding = findings.find(item => item.code === 'REVENUE_SETTLEMENT_HELD');
+    assert.ok(finding, findings.map(item => item.code).join(', '));
+    assert.match(finding.detail, /CYCLE_PAYOUT_CAP_REACHED/);
+    assert.equal(finding.evidence.holds[0].batch_id, batchId);
+    assert.equal(finding.evidence.holds[0].cap, 2500, 'the operator sees the cap it hit');
+    assert.equal(finding.evidence.holds[0].approved_so_far, 19, 'and how much of the budget is spent');
+
+    const remedy = FINDING_CATALOG.REVENUE_SETTLEMENT_HELD.remedy;
+    assert.ok(remedy.includes('CYCLE_PAYOUT_CAP_REACHED'), 'the remedy names the cycle hold');
+    assert.ok(remedy.includes('DAILY_PAYOUT_CAP_REACHED'), 'the remedy names the day hold');
+});
+
 test('a hold left by the late-refund re-check is explained by its catalog entry', () => {
     const { findings } = detectSilentFailures({
         now: NOW,
@@ -1107,12 +1143,17 @@ test('a hold left by the late-refund re-check is explained by its catalog entry'
     // explains it, instead of pinning any sentence.
     const entry = FINDING_CATALOG.REVENUE_SETTLEMENT_HELD;
     const daemonSource = fs.readFileSync(new URL('../auto_settlement_daemon.js', import.meta.url), 'utf8');
+    // Every reason literal the daemon writes, whether it is a hold record or a
+    // reason returned from a helper and carried into one (the aggregate caps),
+    // including a defaulted reason (`reason: extra.reason ?? '…'`).
     const written = [...new Set([...daemonSource.matchAll(
-        /state\.hold\(\s*`[^`]*`\s*,\s*\{[\s\S]{0,400}?reason:\s*'([A-Z_]+)'/g
+        /reason:\s*[^,\n]*?'([A-Z_]+)'/g
     )].map(match => match[1]))].sort();
     assert.deepEqual(written, [
         'CURRENCY_MISMATCH',
         'CURRENCY_MISSING',
+        'CYCLE_PAYOUT_CAP_REACHED',
+        'DAILY_PAYOUT_CAP_REACHED',
         'MANUAL_APPROVAL_REQUIRED',
         'NO_PAYABLE_OWNER_ACCOUNT',
         'REVERSALS_CHANGED'

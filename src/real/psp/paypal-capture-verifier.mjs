@@ -14,51 +14,47 @@
 // Skipping is a deliberate act: the operator sets
 // `MONEY_GATE_ALLOW_UNVERIFIED_PSP=1`, and even then the result says the
 // provider was never asked, so the gate can record and report the skip.
+//
+// The request itself goes through `paypalRequest` in `paypal-api.mjs`: the
+// timeout, the bounded retry with backoff and the `retry-after` handling are
+// one policy for every PayPal call, not a second copy here. Going through it
+// also gets this check the token refresh on a 401 and the shared circuit
+// breaker in front of a provider that keeps failing, and it keeps the
+// settlement cycle from stalling behind a hung socket.
 
-import { getPayPalAccessToken } from '../../paypal-api.mjs';
+import {
+    getPayPalAccessToken,
+    getPayPalHttpTimeoutMs,
+    getPayPalRetryAttempts,
+    paypalRequest
+} from '../../paypal-api.mjs';
 
 /** The acknowledgement that allows a capture to be paid without the provider check. */
 export const PSP_UNVERIFIED_SKIP_ENV = 'MONEY_GATE_ALLOW_UNVERIFIED_PSP';
 
-const PAYPAL_API_BASE =
-    process.env.PAYPAL_API_BASE_URL || 'https://api-m.paypal.com';
+/**
+ * The settlement budget for one capture check.
+ *
+ * The shared policy allows a 10s timeout and three attempts — about thirty
+ * seconds on a provider that hangs — which is a fine budget for a report and
+ * too long for this call: the gate awaits it before any money moves, and every
+ * settlement behind it waits too. Two attempts of five seconds each report a
+ * hang in about ten seconds, still with one retry for a transient failure. An
+ * operator who lowers `PAYPAL_HTTP_TIMEOUT_MS` or `PAYPAL_HTTP_RETRY_ATTEMPTS`
+ * still lowers this call: these are ceilings, not overrides.
+ */
+export const CAPTURE_VERIFY_TIMEOUT_MS = 5000;
+export const CAPTURE_VERIFY_ATTEMPTS = 2;
+
+/**
+ * The statuses `paypalRequest` retries. A request that failed with one of
+ * these after its retries is a provider that could not be reached, not an
+ * answer about the capture.
+ */
+const RETRYABLE_STATUSES = new Set([429, 500, 502, 503, 504]);
 
 function envFlag(value) {
     return ['1', 'true', 'yes', 'on'].includes(String(value ?? '').trim().toLowerCase());
-}
-
-/**
- * The request timeout, the same env var and floor `paypal-api.mjs` uses.
- *
- * A capture that never answers must not hold the settlement cycle: the gate
- * awaits this call before any money moves, and a socket that hangs would stop
- * every settlement behind it.
- */
-function getHttpTimeoutMs(env) {
-    const ms = Number(env.PAYPAL_HTTP_TIMEOUT_MS ?? '10000');
-    if (!ms || Number.isNaN(ms) || ms < 1000) return 10000;
-    return ms;
-}
-
-/** How many times a failed request is attempted, matching `paypal-api.mjs`. */
-function getRetryAttempts(env) {
-    return Math.max(1, Math.floor(Number(env.PAYPAL_HTTP_RETRY_ATTEMPTS ?? '3')));
-}
-
-/** The backoff seed, matching `paypal-api.mjs` and its floor. */
-function getRetryBaseDelayMs(env) {
-    const ms = Math.floor(Number(env.PAYPAL_HTTP_RETRY_BASE_DELAY_MS ?? '400'));
-    return Number.isFinite(ms) && ms >= 50 ? ms : 400;
-}
-
-function retryDelayMs(attempt, baseDelayMs) {
-    return Math.floor(baseDelayMs * 2 ** (attempt - 1) + Math.random() * 200);
-}
-
-/** A provider's `retry-after`, in milliseconds, when it sends a whole number. */
-function retryAfterMs(response) {
-    const raw = response?.headers?.get?.('retry-after') ?? null;
-    return raw && /^[0-9]+$/.test(String(raw).trim()) ? Number(raw) * 1000 : null;
 }
 
 /** One `{ value, currency_code }` money amount, or null when it is absent. */
@@ -107,10 +103,9 @@ function refundedAmountOf(json, { gross, currency }) {
 export async function verifyPayPalCapture(pspId, {
     amount,
     currency,
-    fetchImpl = globalThis.fetch,
-    getAccessToken,
-    sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
-    env = process.env
+    env = process.env,
+    getAccessToken = getPayPalAccessToken,
+    request = paypalRequest
 } = {}) {
     const id = String(pspId ?? '').trim();
     if (!id) return { ok: false, reason: 'missing_psp_id' };
@@ -140,63 +135,39 @@ export async function verifyPayPalCapture(pspId, {
         throw new Error(`paypal_token_unavailable: ${err?.message ?? err}`);
     }
 
-    const maxAttempts = getRetryAttempts(env);
-    const baseDelayMs = getRetryBaseDelayMs(env);
-    const timeoutMs = getHttpTimeoutMs(env);
-    const retryable = new Set([429, 500, 502, 503, 504]);
-    const url = `${PAYPAL_API_BASE}/v2/payments/captures/${encodeURIComponent(id)}`;
-
-    let response = null;
-    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), timeoutMs);
-        try {
-            response = await fetchImpl(url, {
-                method: 'GET',
-                headers: {
-                    Authorization: `Bearer ${token}`,
-                    'Content-Type': 'application/json'
-                },
-                signal: controller.signal
-            });
-        } catch (err) {
-            // A hung provider aborts on the timeout and lands here, so the
-            // attempt is abandoned and retried a bounded number of times
-            // rather than holding the settlement cycle forever.
-            response = null;
-            if (attempt >= maxAttempts) {
-                throw new Error(`paypal_capture_unreachable: ${err?.message ?? err}`);
-            }
-            await sleep(retryDelayMs(attempt, baseDelayMs));
-            continue;
-        } finally {
-            clearTimeout(timer);
-        }
-
-        if (response.ok) break;
-
-        const status = Number(response.status);
-        if (!retryable.has(status)) break;
-        if (attempt >= maxAttempts) {
-            // Every attempt met a transient provider error, so the capture's
-            // state is unknown rather than absent.
-            throw new Error(`paypal_capture_unreachable: HTTP ${status}`);
-        }
-        const after = retryAfterMs(response);
-        await sleep(after != null ? after : retryDelayMs(attempt, baseDelayMs));
-        response = null;
-    }
-
-    if (!response || !response.ok) {
-        const status = response?.status ?? 'unknown';
-        return { ok: false, reason: `capture_not_found (HTTP ${status})`, status };
-    }
-
     let json;
+    const url = `/v2/payments/captures/${encodeURIComponent(id)}`;
+    // The same policy, with the settlement budget on top: a hang is refused
+    // in seconds rather than after the shared thirty-second ceiling.
+    const timeoutMs = Math.min(CAPTURE_VERIFY_TIMEOUT_MS, getPayPalHttpTimeoutMs());
+    const retryAttempts = Math.min(CAPTURE_VERIFY_ATTEMPTS, getPayPalRetryAttempts());
     try {
-        json = await response.json();
+        json = await request(url, { token, timeoutMs, retryAttempts });
     } catch (err) {
-        throw new Error(`paypal_capture_unparseable: ${err?.message ?? err}`);
+        const status = Number(err?.status);
+        if (Number.isFinite(status) && status > 0) {
+            // A status the shared policy retried and then gave up on means
+            // the provider could not be reached; any other status is an
+            // answer that the capture is not there (404) or not ours to read,
+            // which is the not-found refusal this verifier returned before.
+            if (RETRYABLE_STATUSES.has(status)) {
+                throw new Error(`paypal_capture_unreachable: HTTP ${status}`);
+            }
+            return { ok: false, reason: `capture_not_found (HTTP ${status})`, status };
+        }
+        // A hung provider aborts on the timeout and lands here, so the
+        // attempt is reported rather than holding the settlement cycle.
+        throw new Error(`paypal_capture_unreachable: ${err?.message ?? err}`);
+    }
+
+    // `paypalRequest` parses a JSON body and hands back text for anything
+    // else, so a proxy that dropped the content type still parses here.
+    if (typeof json === 'string') {
+        try {
+            json = JSON.parse(json);
+        } catch (err) {
+            throw new Error(`paypal_capture_unparseable: ${err?.message ?? err}`);
+        }
     }
 
     const captureAmount = Number(json?.amount?.value);

@@ -84,9 +84,112 @@ test('API errors expose the PayPal debug_id for support', async () => {
         const token = await getPayPalAccessToken();
         await assert.rejects(
             () => paypalRequest('/v1/checkout/orders', { method: 'POST', token, body: {} }),
-            error => /debug_id=abc123def456/.test(error.message) && /UNPROCESSABLE_ENTITY/.test(error.message)
+            error => /debug_id=abc123def456/.test(error.message) &&
+                /UNPROCESSABLE_ENTITY/.test(error.message) &&
+                error.status === 422
         );
     } finally {
         restore();
+    }
+});
+
+test('a request that never answers is abandoned on the timeout', async () => {
+    clearPayPalTokenCache();
+    const saved = {
+        timeout: process.env.PAYPAL_HTTP_TIMEOUT_MS,
+        attempts: process.env.PAYPAL_HTTP_RETRY_ATTEMPTS
+    };
+    process.env.PAYPAL_HTTP_TIMEOUT_MS = '1000';
+    process.env.PAYPAL_HTTP_RETRY_ATTEMPTS = '1';
+    const restore = installFetch(async (url, options = {}) => {
+        if (String(url).includes('/v1/oauth2/token')) {
+            return response({ ok: true, status: 200, body: { access_token: 'token', expires_in: 3600 } });
+        }
+        // A provider that never answers: only the request's own abort signal
+        // can end this promise.
+        return new Promise((resolve, reject) => {
+            options.signal.addEventListener('abort', () => reject(new Error('This operation was aborted')));
+        });
+    });
+    try {
+        const token = await getPayPalAccessToken();
+        const started = Date.now();
+        await assert.rejects(
+            () => paypalRequest('/v2/payments/captures/5O190127TN364715T', { token }),
+            /aborted/
+        );
+        assert.ok(Date.now() - started < 5000, 'the call is bounded by the timeout');
+    } finally {
+        restore();
+        if (saved.timeout === undefined) delete process.env.PAYPAL_HTTP_TIMEOUT_MS;
+        else process.env.PAYPAL_HTTP_TIMEOUT_MS = saved.timeout;
+        if (saved.attempts === undefined) delete process.env.PAYPAL_HTTP_RETRY_ATTEMPTS;
+        else process.env.PAYPAL_HTTP_RETRY_ATTEMPTS = saved.attempts;
+    }
+});
+
+test('a per-request timeout and attempt limit bound one call', async () => {
+    clearPayPalTokenCache();
+    let apiCalls = 0;
+    const restore = installFetch(async (url, options = {}) => {
+        if (String(url).includes('/v1/oauth2/token')) {
+            return response({ ok: true, status: 200, body: { access_token: 'token', expires_in: 3600 } });
+        }
+        apiCalls += 1;
+        return new Promise((resolve, reject) => {
+            options.signal.addEventListener('abort', () => reject(new Error('This operation was aborted')));
+        });
+    });
+    try {
+        const token = await getPayPalAccessToken();
+        const started = Date.now();
+        await assert.rejects(
+            () => paypalRequest('/v2/payments/captures/5O190127TN364715T', {
+                token,
+                timeoutMs: 1000,
+                retryAttempts: 2
+            }),
+            /aborted/
+        );
+        assert.equal(apiCalls, 2, 'the per-call attempt limit is honoured');
+        assert.ok(Date.now() - started < 5000, 'two one-second attempts stay inside the budget');
+    } finally {
+        restore();
+    }
+});
+
+test('a transient failure is retried with backoff before the request gives up', async () => {
+    clearPayPalTokenCache();
+    const saved = {
+        attempts: process.env.PAYPAL_HTTP_RETRY_ATTEMPTS,
+        delay: process.env.PAYPAL_HTTP_RETRY_BASE_DELAY_MS
+    };
+    process.env.PAYPAL_HTTP_RETRY_ATTEMPTS = '2';
+    process.env.PAYPAL_HTTP_RETRY_BASE_DELAY_MS = '50';
+    let apiCalls = 0;
+    const restore = installFetch(async url => {
+        if (String(url).includes('/v1/oauth2/token')) {
+            return response({ ok: true, status: 200, body: { access_token: 'token', expires_in: 3600 } });
+        }
+        apiCalls += 1;
+        if (apiCalls === 1) return response({ ok: false, status: 503, body: { name: 'SERVICE_UNAVAILABLE' } });
+        return response({
+            ok: true,
+            status: 200,
+            body: { status: 'COMPLETED' },
+            headers: { 'content-type': 'application/json' }
+        });
+    });
+    try {
+        const token = await getPayPalAccessToken();
+        const result = await paypalRequest('/v2/payments/captures/5O190127TN364715T', { token });
+        assert.deepEqual(result, { status: 'COMPLETED' });
+        assert.equal(apiCalls, 2, 'the retry is what made the capture answer');
+    } finally {
+        restore();
+        if (saved.attempts === undefined) delete process.env.PAYPAL_HTTP_RETRY_ATTEMPTS;
+        else process.env.PAYPAL_HTTP_RETRY_ATTEMPTS = saved.attempts;
+        if (saved.delay === undefined) delete process.env.PAYPAL_HTTP_RETRY_BASE_DELAY_MS;
+        else process.env.PAYPAL_HTTP_RETRY_BASE_DELAY_MS = saved.delay;
     }
 });

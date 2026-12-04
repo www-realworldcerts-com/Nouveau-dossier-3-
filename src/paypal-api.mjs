@@ -31,10 +31,26 @@ function getEnvOrThrow(name) {
   return v;
 }
 
-function getHttpTimeoutMs() {
+/**
+ * The shared request timeout, and the ceiling for a caller with a tighter
+ * budget (the settlement capture check passes a shorter one per request).
+ */
+export function getPayPalHttpTimeoutMs() {
   const ms = Number(process.env.PAYPAL_HTTP_TIMEOUT_MS ?? "10000");
   if (!ms || Number.isNaN(ms) || ms < 1000) return 10000;
   return ms;
+}
+
+/** How many times a retryable failure is attempted before the call fails. */
+export function getPayPalRetryAttempts() {
+  const attempts = Math.max(1, Math.floor(Number(process.env.PAYPAL_HTTP_RETRY_ATTEMPTS ?? "3")));
+  return Number.isFinite(attempts) ? attempts : 3;
+}
+
+/** The backoff seed for a retried request. */
+export function getPayPalRetryBaseDelayMs() {
+  const ms = Math.floor(Number(process.env.PAYPAL_HTTP_RETRY_BASE_DELAY_MS ?? "400"));
+  return Number.isFinite(ms) && ms >= 50 ? ms : 400;
 }
 
 function base64BasicAuth(clientId, clientSecret) {
@@ -59,7 +75,7 @@ export async function getPayPalAccessToken({ forceRefresh = false } = {}) {
   }
 
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), getHttpTimeoutMs());
+  const timeout = setTimeout(() => controller.abort(), getPayPalHttpTimeoutMs());
   let res;
   try {
     res = await fetch(`${PAYPAL_API_BASE}/v1/oauth2/token`, {
@@ -109,17 +125,36 @@ function paypalErrorMessage(status, method, path, text) {
   return `${parts.join(" ")}: ${text}`;
 }
 
-export async function paypalRequest(path, { method = "GET", token, headers, body } = {}) {
+/**
+ * One PayPal request behind the shared retry policy and circuit breaker.
+ *
+ * `timeoutMs`, `retryAttempts` and `retryBaseDelayMs` override the env-tuned
+ * defaults for one call: a caller whose budget is tighter than the shared
+ * 10s × 3 (the settlement capture check) bounds itself without changing the
+ * policy every other PayPal call uses.
+ */
+export async function paypalRequest(path, {
+  method = "GET",
+  token,
+  headers,
+  body,
+  timeoutMs,
+  retryAttempts,
+  retryBaseDelayMs
+} = {}) {
   return globalCircuitBreaker.call("paypal_api", async () => {
-    const maxAttempts = Math.max(1, Math.floor(Number(process.env.PAYPAL_HTTP_RETRY_ATTEMPTS ?? "3")));
-    const baseDelayMs = Math.max(50, Math.floor(Number(process.env.PAYPAL_HTTP_RETRY_BASE_DELAY_MS ?? "400")));
+    const requestedAttempts = Math.floor(Number(retryAttempts ?? getPayPalRetryAttempts()));
+    const maxAttempts = Number.isFinite(requestedAttempts) && requestedAttempts > 0 ? requestedAttempts : 1;
+    const requestedBase = Math.floor(Number(retryBaseDelayMs ?? getPayPalRetryBaseDelayMs()));
+    const baseDelayMs = Number.isFinite(requestedBase) && requestedBase >= 50 ? requestedBase : 400;
+    const requestTimeoutMs = Number(timeoutMs) >= 1000 ? Number(timeoutMs) : getPayPalHttpTimeoutMs();
     const retryable = new Set([429, 500, 502, 503, 504]);
 
     let lastErr = null;
     let authRetried = false;
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), getHttpTimeoutMs());
+      const timeout = setTimeout(() => controller.abort(), requestTimeoutMs);
       let res;
       try {
         res = await fetch(`${PAYPAL_API_BASE}${path}`, {
@@ -158,6 +193,11 @@ export async function paypalRequest(path, { method = "GET", token, headers, body
         }
 
         const err = new Error(paypalErrorMessage(status, method, path, text));
+        // The status, so a caller can tell an answer about the resource (a
+        // 404 is not there) from a provider it could not reach (a retried
+        // 5xx) without parsing the message.
+        err.status = status;
+        err.paypalPath = path;
         lastErr = err;
 
         const retryAfter = res.headers.get("retry-after");

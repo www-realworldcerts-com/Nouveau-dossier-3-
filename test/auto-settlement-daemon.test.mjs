@@ -48,7 +48,11 @@ Object.assign(process.env, {
     NO_PLATFORM_WALLET: 'true',
     ENABLE_IMMEDIATE_SETTLEMENT: 'false',
     MAX_SETTLEMENT_DELAY_HOURS: '24',
-    SETTLEMENT_CHECK_INTERVAL_MS: '60000'
+    SETTLEMENT_CHECK_INTERVAL_MS: '60000',
+    // High enough that the cases about other rules are not bounded by the
+    // aggregate caps; the cap cases set their own figures for one test.
+    AUTO_APPROVE_CYCLE_CAP: '1000000',
+    AUTO_APPROVE_DAY_CAP: '1000000'
 });
 
 const daemon = await import('../auto_settlement_daemon.js');
@@ -184,6 +188,24 @@ function claims() {
 function writeClaims(records) {
     fs.mkdirSync(path.dirname(claimStore), { recursive: true });
     fs.writeFileSync(claimStore, JSON.stringify({ version: 1, claims: records }, null, 2));
+}
+
+/** Set env vars for one test and restore them after, even when it throws. */
+async function withEnvVars(values, fn) {
+    const saved = new Map();
+    for (const [key, value] of Object.entries(values)) {
+        saved.set(key, process.env[key]);
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+    }
+    try {
+        return await fn();
+    } finally {
+        for (const [key, value] of saved) {
+            if (value === undefined) delete process.env[key];
+            else process.env[key] = value;
+        }
+    }
 }
 
 function claimRecord(overrides = {}) {
@@ -393,6 +415,284 @@ test('a row in a currency no owner account receives is left for a human', async 
     assert.equal(eur.payout_batch_id, undefined);
     assert.equal(exportFiles().length, 1, 'the euro row is not exported');
     assert.doesNotMatch(csvText(), /evt-eur-mixed-1/);
+});
+
+
+
+test('the aggregate caps hold a batch that is under its own per-batch ceiling', () => {
+    const cycleCap = daemon.getAggregateApprovalCap('cycle', 'USD');
+    const dayCap = daemon.getAggregateApprovalCap('day', 'USD');
+    assert.equal(typeof cycleCap, 'number');
+    assert.equal(typeof dayCap, 'number');
+
+    const cycleHold = daemon.aggregateApprovalHold({
+        currency: 'USD',
+        amount: 19,
+        cycleApproved: cycleCap - 10,
+        dayApproved: 0
+    });
+    assert.equal(cycleHold.reason, 'CYCLE_PAYOUT_CAP_REACHED');
+    assert.equal(cycleHold.cap, cycleCap);
+    assert.equal(cycleHold.approved_so_far, cycleCap - 10);
+    assert.equal(cycleHold.batch_amount, 19);
+    assert.match(cycleHold.detail, /per-cycle cap/);
+
+    const dayHold = daemon.aggregateApprovalHold({
+        currency: 'USD',
+        amount: 19,
+        cycleApproved: 0,
+        dayApproved: dayCap - 10
+    });
+    assert.equal(dayHold.reason, 'DAILY_PAYOUT_CAP_REACHED');
+    assert.equal(dayHold.cap, dayCap);
+    assert.match(dayHold.detail, /per-day cap/);
+
+    assert.equal(daemon.aggregateApprovalHold({
+        currency: 'USD',
+        amount: 19,
+        cycleApproved: cycleCap - 20,
+        dayApproved: dayCap - 20
+    }), null, 'a batch that fits both caps is approved');
+});
+
+test('a currency with no ceiling has no auto-approved budget', () => {
+    // The daemon holds such a currency at the ceiling check before the cap is
+    // read; the zero keeps that ordering from ever turning into an approval.
+    assert.equal(daemon.getAggregateApprovalCap('cycle', 'EUR'), 0);
+    assert.equal(daemon.getAggregateApprovalCap('day', 'EUR'), 0);
+});
+
+test('a cycle that would approve above its aggregate cap records the hold and pays nothing', async () => {
+    resetStop();
+    resetClaims();
+    fs.rmSync(exportsDir, { recursive: true, force: true });
+    fs.mkdirSync(exportsDir, { recursive: true });
+    writeEvents([revenueEvent('evt-cycle-cap', 19)]);
+
+    await withEnvVars({ AUTO_APPROVE_CYCLE_CAP: '10' }, async () => {
+        await daemon.performSettlementCycle();
+    });
+
+    const [record] = readEvents();
+    assert.equal(record.status, 'VERIFIED', 'the held row is neither settled nor exported');
+    assert.deepEqual(exportFiles(), [], 'a held batch writes no payout instruction');
+    assert.deepEqual(claims(), [], 'a held batch claims nothing');
+
+    const line = readSettlementBlocks(process.cwd(), { env: process.env }).records
+        .filter(entry => entry.reason === 'CYCLE_PAYOUT_CAP_REACHED')
+        .at(-1);
+    assert.equal(line?.outcome, 'held', 'the hold is recorded where the audit reads it');
+    assert.match(line?.key ?? '', /^batch:/);
+    assert.equal(line?.currency, 'USD');
+    assert.equal(line?.amount, 19);
+    assert.match(line?.detail ?? '', /per-cycle cap/);
+});
+
+test('a second batch in one cycle is held once the first spends the cycle budget', async () => {
+    resetStop();
+    resetClaims();
+    fs.rmSync(exportsDir, { recursive: true, force: true });
+    fs.mkdirSync(exportsDir, { recursive: true });
+    // Two dollar batches in one cycle: 19 routes to Payoneer, 2500 to the bank,
+    // so each is under its own per-batch ceiling and only the aggregate cycle
+    // cap can hold one. The second capture id differs because one provider
+    // capture pays once: the first batch settles its row before the second is
+    // considered.
+    writeEvents([
+        revenueEvent('evt-cycle-share-1', 19),
+        revenueEvent('evt-cycle-share-2', 2500, {
+            verification_proof: {
+                type: 'paypal_capture',
+                psp_id: '7AB12345CD678901E',
+                amount: 2500,
+                currency: 'USD',
+                timestamp: hoursAgo(48)
+            }
+        })
+    ]);
+
+    await withEnvVars({ AUTO_APPROVE_CYCLE_CAP: '2500' }, async () => {
+        await daemon.performSettlementCycle();
+    });
+
+    const rows = readEvents();
+    const first = rows.find(row => row.id === 'evt-cycle-share-1');
+    const second = rows.find(row => row.id === 'evt-cycle-share-2');
+    assert.equal(first.status, 'export_ready', 'the first batch is approved and exported');
+    assert.equal(second.status, 'VERIFIED', 'the second batch is held, not paid');
+    assert.equal(exportFiles().length, 1, 'only the first batch has an instruction');
+
+    const claimed = claims();
+    assert.equal(claimed.length, 1, 'the held batch claims nothing');
+    assert.equal(claimed[0].amount, 19);
+    assert.deepEqual(claimed[0].revenue_event_ids, ['evt-cycle-share-1']);
+
+    const line = readSettlementBlocks(process.cwd(), { env: process.env }).records
+        .filter(entry => entry.reason === 'CYCLE_PAYOUT_CAP_REACHED')
+        .at(-1);
+    assert.equal(line?.outcome, 'held');
+    assert.match(line?.batch_id ?? '', /^BATCH_BANK_WIRE_[0-9a-f]{24}$/);
+    assert.notEqual(line?.batch_id, first.payout_batch_id, 'the held batch is not the one that was paid');
+    assert.equal(line?.amount, 2500);
+    assert.equal(line?.approved_so_far, 19, 'the hold reports what the first batch already spent');
+    assert.equal(line?.currency, 'USD');
+    assert.match(line?.detail ?? '', /per-cycle cap/);
+});
+
+test('earlier auto-approved claims count against the day cap', async () => {
+    resetStop();
+    resetClaims();
+    fs.rmSync(exportsDir, { recursive: true, force: true });
+    fs.mkdirSync(exportsDir, { recursive: true });
+    writeClaims([
+        claimRecord({
+            batch_id: 'BATCH_PAYONEER_aaaaaaaaaaaaaaaaaaaaaaaa',
+            revenue_event_ids: ['evt-earlier'],
+            amount: 95,
+            currency: 'USD',
+            status: 'closed',
+            approval: 'auto',
+            claimed_at: new Date().toISOString()
+        })
+    ]);
+    writeEvents([revenueEvent('evt-day-cap', 19)]);
+
+    await withEnvVars({ AUTO_APPROVE_DAY_CAP: '100' }, async () => {
+        await daemon.performSettlementCycle();
+    });
+
+    assert.deepEqual(
+        claims().map(claim => claim.batch_id),
+        ['BATCH_PAYONEER_aaaaaaaaaaaaaaaaaaaaaaaa'],
+        'no second batch is claimed'
+    );
+    const [record] = readEvents();
+    assert.equal(record.status, 'VERIFIED');
+    const line = readSettlementBlocks(process.cwd(), { env: process.env }).records
+        .filter(entry => entry.reason === 'DAILY_PAYOUT_CAP_REACHED')
+        .at(-1);
+    assert.equal(line?.outcome, 'held');
+    assert.equal(line?.approved_so_far, 95, 'the hold reports the total already approved today');
+    assert.match(line?.detail ?? '', /per-day cap/);
+});
+
+test('an earlier claim with no approval marker still counts against the day cap', async () => {
+    resetStop();
+    resetClaims();
+    fs.rmSync(exportsDir, { recursive: true, force: true });
+    fs.mkdirSync(exportsDir, { recursive: true });
+    // No approval field: written before the daemon marked its claims. The
+    // daemon is the only writer, so it was the daemon that approved this one.
+    const legacy = claimRecord({
+        batch_id: 'BATCH_PAYONEER_cccccccccccccccccccccccc',
+        revenue_event_ids: ['evt-legacy'],
+        amount: 95,
+        currency: 'USD',
+        status: 'closed',
+        claimed_at: new Date().toISOString()
+    });
+    assert.equal(legacy.approval, undefined);
+    writeClaims([legacy]);
+    writeEvents([revenueEvent('evt-unmarked-day-cap', 19)]);
+
+    await withEnvVars({ AUTO_APPROVE_DAY_CAP: '100' }, async () => {
+        await daemon.performSettlementCycle();
+    });
+
+    assert.deepEqual(
+        claims().map(claim => claim.batch_id),
+        ['BATCH_PAYONEER_cccccccccccccccccccccccc'],
+        'no second batch is claimed'
+    );
+    const [record] = readEvents();
+    assert.equal(record.status, 'VERIFIED', 'the unmarked claim spends the day budget');
+    const line = readSettlementBlocks(process.cwd(), { env: process.env }).records
+        .filter(entry => entry.reason === 'DAILY_PAYOUT_CAP_REACHED')
+        .at(-1);
+    assert.equal(line?.outcome, 'held');
+    assert.equal(line?.approved_so_far, 95, 'the unmarked claim counts toward the total');
+});
+
+test('a transfer a human approved does not spend the daemon\'s day budget', async () => {
+    resetStop();
+    resetClaims();
+    fs.rmSync(exportsDir, { recursive: true, force: true });
+    fs.mkdirSync(exportsDir, { recursive: true });
+    writeClaims([
+        claimRecord({
+            batch_id: 'BATCH_PAYONEER_bbbbbbbbbbbbbbbbbbbbbbbb',
+            revenue_event_ids: ['evt-manual'],
+            amount: 95,
+            currency: 'USD',
+            status: 'closed',
+            approval: 'manual',
+            claimed_at: new Date().toISOString()
+        })
+    ]);
+    writeEvents([revenueEvent('evt-auto-day', 19)]);
+
+    await withEnvVars({ AUTO_APPROVE_DAY_CAP: '100' }, async () => {
+        await daemon.performSettlementCycle();
+    });
+
+    const [record] = readEvents();
+    assert.equal(record.status, 'export_ready', 'the manual transfer did not consume the auto budget');
+    const auto = claims().find(claim => claim.approval === 'auto');
+    assert.equal(auto?.amount, 19);
+});
+
+test('health reports the auto-approved budget the cap holds against', async () => {
+    resetStop();
+    resetClaims();
+    fs.rmSync(exportsDir, { recursive: true, force: true });
+    fs.mkdirSync(exportsDir, { recursive: true });
+    writeClaims([
+        claimRecord({
+            batch_id: 'BATCH_PAYONEER_dddddddddddddddddddddddd',
+            revenue_event_ids: ['evt-budget-earlier'],
+            amount: 40,
+            currency: 'USD',
+            status: 'closed',
+            approval: 'auto',
+            claimed_at: new Date().toISOString()
+        })
+    ]);
+    writeEvents([revenueEvent('evt-budget-1', 19)]);
+    const budget = () => daemon.getDaemonHealth()
+        .auto_approval_budget.find(entry => entry.currency === 'USD');
+
+    await withEnvVars({ AUTO_APPROVE_CYCLE_CAP: '100', AUTO_APPROVE_DAY_CAP: '100' }, async () => {
+        await daemon.performSettlementCycle();
+
+        assert.equal(readEvents()[0].status, 'export_ready', 'the batch is under both caps');
+        let usd = budget();
+        assert.equal(usd.cycle.approved, 19, 'what this cycle approved');
+        assert.equal(usd.cycle.cap, 100);
+        assert.equal(usd.cycle.remaining, 81);
+        assert.equal(usd.day.approved, 59, 'the earlier auto-approved claim plus this cycle');
+        assert.equal(usd.day.cap, 100);
+        assert.equal(usd.day.remaining, 41);
+
+        // A batch that no longer fits is held, and the total the hold reports
+        // as already approved is the day figure health reported: one number.
+        writeEvents([revenueEvent('evt-budget-2', 42)]);
+        await daemon.performSettlementCycle();
+
+        assert.equal(readEvents()[0].status, 'VERIFIED', 'the second batch is held, not paid');
+        const line = readSettlementBlocks(process.cwd(), { env: process.env }).records
+            .filter(entry => entry.reason === 'DAILY_PAYOUT_CAP_REACHED')
+            .at(-1);
+        assert.equal(line?.approved_so_far, usd.day.approved);
+        assert.equal(line?.cap, usd.day.cap);
+
+        usd = budget();
+        assert.equal(usd.cycle.approved, 0, 'the cycle that held everything approved nothing');
+        assert.equal(usd.cycle.remaining, 100);
+        assert.equal(usd.day.approved, 59, 'a held batch adds nothing to the day');
+
+        process.env.AUTO_APPROVE_DAY_CAP = '50';
+        assert.equal(budget().day.remaining, 0, 'a cap below today\'s approvals leaves no room');
+    });
 });
 
 test('a declared currency is batched separately under its own ceiling', async () => {
@@ -2206,4 +2506,3 @@ test('dry run prints the rows it would pay without claiming or exporting', async
     assert.equal(claims().length, 0, 'a dry run claims nothing');
     assert.equal(fs.readdirSync(exportsDir).length, 0, 'a dry run exports nothing');
 });
-

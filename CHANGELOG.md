@@ -1,6 +1,16 @@
 # Changelog
 
 ## 2026-11-25
+- The capture verifier no longer waits forever on PayPal. It now gives its
+  request the same timeout as `paypal-api.mjs` (`PAYPAL_HTTP_TIMEOUT_MS`, 10s
+  default and minimum) and a bounded retry with backoff
+  (`PAYPAL_HTTP_RETRY_ATTEMPTS`, 3 default; `PAYPAL_HTTP_RETRY_BASE_DELAY_MS`,
+  400ms default), honouring `retry-after` on 429/500/502/503/504. A request
+  that still fails is reported as `paypal_capture_unreachable` — the gate then
+  refuses with `MONEY_GATE_FAIL: psp_capture_unreachable` instead of stalling
+  the settlement cycle behind a hung socket. `test/money-moved-gate.test.mjs`
+  covers a hung call, a transient failure that the retry recovers, and a
+  provider that keeps failing offline with a stubbed `fetch`.
 - The money-moved gate now compares the refund PayPal reports for a capture
   with the refunds the ledger records for it, so a capture PayPal already
   refunded cannot pass as a full sale. A refunded capture still reads

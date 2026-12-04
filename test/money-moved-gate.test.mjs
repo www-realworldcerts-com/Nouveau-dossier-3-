@@ -289,6 +289,61 @@ function verifyCaptureResponse(response, overrides = {}) {
     });
 }
 
+const CREDENTIALS = { PAYPAL_CLIENT_ID: 'client-id', PAYPAL_CLIENT_SECRET: 'secret' };
+
+test('a hung PayPal call is abandoned on the timeout, not left to stall the gate', async () => {
+    const started = Date.now();
+    await assert.rejects(
+        verifyCaptureResponse(undefined, {
+            env: { ...CREDENTIALS, PAYPAL_HTTP_TIMEOUT_MS: '1000', PAYPAL_HTTP_RETRY_ATTEMPTS: '1' },
+            // A provider that never answers: only the request's own abort
+            // signal can end this promise.
+            fetchImpl: (url, options) => new Promise((resolve, reject) => {
+                options.signal.addEventListener('abort', () => reject(new Error('aborted')));
+            })
+        }),
+        /paypal_capture_unreachable/
+    );
+    assert.ok(Date.now() - started < 5000, 'the call is bounded by the timeout');
+});
+
+test('a transient provider failure is retried before the capture is refused', async () => {
+    let calls = 0;
+    const result = await verifyCaptureResponse(undefined, {
+        env: {
+            ...CREDENTIALS,
+            PAYPAL_HTTP_RETRY_ATTEMPTS: '2',
+            PAYPAL_HTTP_RETRY_BASE_DELAY_MS: '50'
+        },
+        fetchImpl: async () => {
+            calls += 1;
+            if (calls === 1) return { ok: false, status: 503, headers: { get: () => null } };
+            return paypalCapture();
+        }
+    });
+    assert.equal(result.ok, true);
+    assert.equal(calls, 2, 'the retry is what made the capture answer');
+});
+
+test('a provider that keeps failing is refused once the retries are used up', async () => {
+    let calls = 0;
+    await assert.rejects(
+        verifyCaptureResponse(undefined, {
+            env: {
+                ...CREDENTIALS,
+                PAYPAL_HTTP_RETRY_ATTEMPTS: '2',
+                PAYPAL_HTTP_RETRY_BASE_DELAY_MS: '50'
+            },
+            fetchImpl: async () => {
+                calls += 1;
+                return { ok: false, status: 503, headers: { get: () => null } };
+            }
+        }),
+        /paypal_capture_unreachable: HTTP 503/
+    );
+    assert.equal(calls, 2, 'the attempts are bounded, not retried forever');
+});
+
 test('the verifier reports the refund PayPal records for a capture', async () => {
     const result = await verifyCaptureResponse(paypalCapture({ refunded: 7 }));
     assert.equal(result.ok, true);

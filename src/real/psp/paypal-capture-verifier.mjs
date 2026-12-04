@@ -27,6 +27,40 @@ function envFlag(value) {
     return ['1', 'true', 'yes', 'on'].includes(String(value ?? '').trim().toLowerCase());
 }
 
+/**
+ * The request timeout, the same env var and floor `paypal-api.mjs` uses.
+ *
+ * A capture that never answers must not hold the settlement cycle: the gate
+ * awaits this call before any money moves, and a socket that hangs would stop
+ * every settlement behind it.
+ */
+function getHttpTimeoutMs(env) {
+    const ms = Number(env.PAYPAL_HTTP_TIMEOUT_MS ?? '10000');
+    if (!ms || Number.isNaN(ms) || ms < 1000) return 10000;
+    return ms;
+}
+
+/** How many times a failed request is attempted, matching `paypal-api.mjs`. */
+function getRetryAttempts(env) {
+    return Math.max(1, Math.floor(Number(env.PAYPAL_HTTP_RETRY_ATTEMPTS ?? '3')));
+}
+
+/** The backoff seed, matching `paypal-api.mjs` and its floor. */
+function getRetryBaseDelayMs(env) {
+    const ms = Math.floor(Number(env.PAYPAL_HTTP_RETRY_BASE_DELAY_MS ?? '400'));
+    return Number.isFinite(ms) && ms >= 50 ? ms : 400;
+}
+
+function retryDelayMs(attempt, baseDelayMs) {
+    return Math.floor(baseDelayMs * 2 ** (attempt - 1) + Math.random() * 200);
+}
+
+/** A provider's `retry-after`, in milliseconds, when it sends a whole number. */
+function retryAfterMs(response) {
+    const raw = response?.headers?.get?.('retry-after') ?? null;
+    return raw && /^[0-9]+$/.test(String(raw).trim()) ? Number(raw) * 1000 : null;
+}
+
 /** One `{ value, currency_code }` money amount, or null when it is absent. */
 function readAmount(node) {
     if (node == null) return null;
@@ -75,6 +109,7 @@ export async function verifyPayPalCapture(pspId, {
     currency,
     fetchImpl = globalThis.fetch,
     getAccessToken,
+    sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
     env = process.env
 } = {}) {
     const id = String(pspId ?? '').trim();
@@ -105,17 +140,51 @@ export async function verifyPayPalCapture(pspId, {
         throw new Error(`paypal_token_unavailable: ${err?.message ?? err}`);
     }
 
-    let response;
-    try {
-        response = await fetchImpl(`${PAYPAL_API_BASE}/v2/payments/captures/${encodeURIComponent(id)}`, {
-            method: 'GET',
-            headers: {
-                Authorization: `Bearer ${token}`,
-                'Content-Type': 'application/json'
+    const maxAttempts = getRetryAttempts(env);
+    const baseDelayMs = getRetryBaseDelayMs(env);
+    const timeoutMs = getHttpTimeoutMs(env);
+    const retryable = new Set([429, 500, 502, 503, 504]);
+    const url = `${PAYPAL_API_BASE}/v2/payments/captures/${encodeURIComponent(id)}`;
+
+    let response = null;
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), timeoutMs);
+        try {
+            response = await fetchImpl(url, {
+                method: 'GET',
+                headers: {
+                    Authorization: `Bearer ${token}`,
+                    'Content-Type': 'application/json'
+                },
+                signal: controller.signal
+            });
+        } catch (err) {
+            // A hung provider aborts on the timeout and lands here, so the
+            // attempt is abandoned and retried a bounded number of times
+            // rather than holding the settlement cycle forever.
+            response = null;
+            if (attempt >= maxAttempts) {
+                throw new Error(`paypal_capture_unreachable: ${err?.message ?? err}`);
             }
-        });
-    } catch (err) {
-        throw new Error(`paypal_capture_unreachable: ${err?.message ?? err}`);
+            await sleep(retryDelayMs(attempt, baseDelayMs));
+            continue;
+        } finally {
+            clearTimeout(timer);
+        }
+
+        if (response.ok) break;
+
+        const status = Number(response.status);
+        if (!retryable.has(status)) break;
+        if (attempt >= maxAttempts) {
+            // Every attempt met a transient provider error, so the capture's
+            // state is unknown rather than absent.
+            throw new Error(`paypal_capture_unreachable: HTTP ${status}`);
+        }
+        const after = retryAfterMs(response);
+        await sleep(after != null ? after : retryDelayMs(attempt, baseDelayMs));
+        response = null;
     }
 
     if (!response || !response.ok) {

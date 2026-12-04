@@ -1195,6 +1195,21 @@ test('a stale or exhausted daemon budget is a finding, read from the published f
     const missing = findings.find(finding => finding.code === 'SETTLEMENT_DAEMON_STALE');
     assert.ok(missing, findings.map(finding => finding.code).join(', '));
     assert.match(missing.detail, /no snapshot has been written/);
+
+    // Without the claim store this is not a settlement host, so a snapshot left
+    // lying beside where the store would be is not a daemon anyone watches.
+    publish({
+        at: new Date(NOW.getTime() - 3 * 3600000).toISOString(),
+        pid: 42,
+        stale_after_ms: 3600000,
+        auto_approval_budget: [usd({ approved: 100, cap: 100, remaining: 0 })]
+    });
+    fs.rmSync(store);
+    const unchecked = audit();
+    codes = unchecked.findings.map(finding => finding.code);
+    assert.ok(!codes.includes('SETTLEMENT_DAEMON_STALE'), codes.join(', '));
+    assert.ok(!codes.includes('SETTLEMENT_AUTO_APPROVAL_EXHAUSTED'), codes.join(', '));
+    assert.equal(unchecked.evidence.settlement_health, null, 'the audit says it did not look');
 });
 
 test('a hold left by the late-refund re-check is explained by its catalog entry', () => {

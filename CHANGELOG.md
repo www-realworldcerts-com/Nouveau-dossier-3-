@@ -1,6 +1,7 @@
 # Changelog
 
 ## 2026-11-25
+- The payout sentinel job summary now shows the daemon's budget. The exhausted-day finding is medium and the audit fails only at high, so a currency with no room left never failed a run; the new `Publish the daemon budget` step runs `scripts/settlement-health-summary.mjs` and appends the snapshot's age and a per-currency day table (approved today, day cap, remaining today, with `**0 — no room**` for a spent day) to `$GITHUB_STEP_SUMMARY`, so an exhausted day is visible without reading the audit log. `settlementHealthSummary()` in `src/financial/payout-claims.mjs` is now the single authority for status, age and budget, shared by the audit and the summary script, so the summary cannot call a budget current that the audit reports as stale. The audit's health read moved inside the claim-store gate, so it only looks where a daemon is expected to publish (CI ticks stay clean) and records `settlement_health: null` when it did not look; the dead `Array.isArray` and `|| error` guards were dropped. `scripts/settlement-health-summary.test.mjs` covers the printed age, a spent day, a currency with no ceiling, and a stale or missing snapshot. The audit step now passes `SETTLEMENT_HEALTH_FILE` too, so a daemon publishing elsewhere is not judged against the default path.
 - The payout sentinel now reads the daemon's published budget. `daemon-health.json`
   was written but nothing consumed it, so a daemon that stopped after a clean
   cycle stayed invisible: `SETTLEMENT_DAEMON_ERROR` needs a failing cycle to

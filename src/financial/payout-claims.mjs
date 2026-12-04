@@ -121,6 +121,68 @@ export function readSettlementHealth(root = process.cwd(), { env = process.env }
     }
 }
 
+// How long a snapshot without its own refresh promise is trusted, and how far
+// ahead a clock-skewed `at` may be before its age is not believable.
+const DEFAULT_SETTLEMENT_HEALTH_STALE_MS = 6 * 60 * 60 * 1000;
+const SETTLEMENT_HEALTH_FUTURE_TOLERANCE_MS = 5 * 60 * 1000;
+
+/**
+ * How a reader must see a published snapshot: `missing`, `unreadable`,
+ * `undated`, `future`, `stale` or `fresh`, with its age and the per-currency
+ * budget it carries.
+ *
+ * Shared by the audit, which raises findings from it, and the payout sentinel's
+ * job summary, which prints the room left. One function, so the summary cannot
+ * call a budget current that the finding reports as stale.
+ */
+export function settlementHealthSummary(read, { now = new Date() } = {}) {
+    const at = now instanceof Date ? now : new Date(now);
+    const base = {
+        path: read?.path ?? null,
+        reason: read?.error ?? null,
+        at: null,
+        pid: null,
+        age_ms: null,
+        stale_after_ms: null,
+        currencies: []
+    };
+    if (!read?.snapshot) {
+        return { ...base, status: read?.error ? 'unreadable' : 'missing' };
+    }
+
+    const snapshot = read.snapshot;
+    const writtenMs = Date.parse(snapshot.at ?? '');
+    const ageMs = Number.isFinite(writtenMs) ? at.getTime() - writtenMs : null;
+    const promised = Number(snapshot.stale_after_ms);
+    const staleAfterMs = Number.isFinite(promised) && promised > 0
+        ? promised
+        : DEFAULT_SETTLEMENT_HEALTH_STALE_MS;
+    const status = ageMs === null
+        ? 'undated'
+        : ageMs < -SETTLEMENT_HEALTH_FUTURE_TOLERANCE_MS
+            ? 'future'
+            : ageMs > staleAfterMs ? 'stale' : 'fresh';
+    const figure = source => ({
+        approved: Number(source?.approved ?? 0),
+        cap: Number(source?.cap ?? 0),
+        remaining: Number(source?.remaining ?? 0)
+    });
+
+    return {
+        ...base,
+        status,
+        at: snapshot.at ?? null,
+        pid: snapshot.pid ?? null,
+        age_ms: ageMs,
+        stale_after_ms: staleAfterMs,
+        currencies: (snapshot.auto_approval_budget || []).map(entry => ({
+            currency: entry?.currency ?? null,
+            cycle: figure(entry?.cycle),
+            day: figure(entry?.day)
+        }))
+    };
+}
+
 function lockNumber(env, key, fallback) {
     const text = String(env?.[key] ?? '').trim();
     if (!text) return fallback;

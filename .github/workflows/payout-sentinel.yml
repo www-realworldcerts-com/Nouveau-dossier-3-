@@ -19,6 +19,10 @@ name: Payout Sentinel
 #                                                           runner's workspace
 #   PAYOUT_CLAIM_STORE     = /abs/path/payout-claims.json   the same variable the
 #   SETTLEMENT_BLOCK_LOG   = /abs/path/settlement-blocks.ndjson   daemon reads
+#   SETTLEMENT_HEALTH_FILE = /abs/path/daemon-health.json   the same variable the
+#                                                           daemon reads; only
+#                                                           needed when it is not
+#                                                           beside the claim store
 #
 # Until PAYOUT_SENTINEL_RUNNER is set the job runs on ubuntu-latest and fails
 # its preflight, on purpose: a green payout sentinel that read nothing is worse
@@ -107,6 +111,17 @@ jobs:
             echo "- blocked-settlement log: \`$block_log\` — **absent**. The log is created by the first refused settlement, so absence means no refusal is recorded here, not that none happened." >> "$GITHUB_STEP_SUMMARY"
           fi
 
+      - name: Publish the daemon budget
+        # The exhausted-day finding is medium and the audit fails only at high,
+        # so this is where a spent day cap is visible without the log. A missing
+        # or stale snapshot is named here too; the audit owns the verdict.
+        env:
+          SETTLEMENT_ROOT: ${{ steps.state.outputs.root }}
+          PAYOUT_CLAIM_STORE: ${{ vars.PAYOUT_CLAIM_STORE }}
+          SETTLEMENT_HEALTH_FILE: ${{ vars.SETTLEMENT_HEALTH_FILE }}
+        run: |
+          node scripts/settlement-health-summary.mjs >> "$GITHUB_STEP_SUMMARY"
+
       - name: Audit (fails on high and critical findings)
         # Read-only: this job records nothing and writes no redress state. The
         # tick workflow owns that, on its own checkout. `--fail-on high` makes
@@ -116,6 +131,9 @@ jobs:
           SETTLEMENT_ROOT: ${{ steps.state.outputs.root }}
           PAYOUT_CLAIM_STORE: ${{ vars.PAYOUT_CLAIM_STORE }}
           SETTLEMENT_BLOCK_LOG: ${{ vars.SETTLEMENT_BLOCK_LOG }}
+          # The daemon may publish elsewhere; without this the audit would read
+          # the default path and report a stale budget the daemon never wrote.
+          SETTLEMENT_HEALTH_FILE: ${{ vars.SETTLEMENT_HEALTH_FILE }}
           # Reversals read from Base44 as well as the local ledger when these
           # exist; without them the audit says which source was missing.
           BASE44_APP_ID: ${{ secrets.BASE44_APP_ID }}

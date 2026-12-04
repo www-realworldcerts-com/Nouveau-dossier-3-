@@ -21,7 +21,8 @@ import {
     openPayoutClaims,
     payoutClaimStorePath,
     readPayoutClaims,
-    readSettlementHealth
+    readSettlementHealth,
+    settlementHealthSummary
 } from '../financial/payout-claims.mjs';
 import {
     SETTLEMENT_DAEMON_ERROR,
@@ -56,11 +57,6 @@ export const DEFAULT_STALL_DAYS = 7;
 export const DEFAULT_EXPORT_CONFIRM_DAYS = 3;
 export const DEFAULT_SILENCE_BUDGET_HOURS = 24;
 export const DEFAULT_REVERSAL_WINDOW_DAYS = 30;
-// Only for a snapshot written before the daemon recorded its own refresh
-// promise; six hours is deliberately generous so an old file is not flapped.
-const DEFAULT_SETTLEMENT_HEALTH_STALE_MS = 6 * 60 * 60 * 1000;
-// A snapshot dated slightly ahead is clock skew, not a dead daemon.
-const SETTLEMENT_HEALTH_FUTURE_TOLERANCE_MS = 5 * 60 * 1000;
 
 export const FINDING_CATALOG = {
     LOOP_HEARTBEAT_MISSING: {
@@ -1597,51 +1593,47 @@ export function detectSilentFailures({
     // The daemon publishes the budget it holds batches against, because the
     // figures only exist in its process. A snapshot that is missing, unreadable
     // or older than the daemon promised means no cycle has completed since: its
-    // numbers are not the current budget, and settlement may have stopped. The
-    // check needs the claim store, which is the state a settlement host has and
-    // a fresh CI checkout does not, so it never reports an unwatched daemon
-    // where no daemon is expected to run.
-    const healthRead = settlementHealth === undefined
-        ? readSettlementHealth(root, { env })
-        : settlementHealth;
-    if (fs.existsSync(payoutClaimStorePath(root, env))) {
-        const snapshot = healthRead.snapshot;
-        const writtenMs = Date.parse(snapshot?.at ?? '');
-        const ageMs = Number.isFinite(writtenMs) ? at.getTime() - writtenMs : null;
-        const promised = Number(snapshot?.stale_after_ms);
-        const staleAfterMs = Number.isFinite(promised) && promised > 0
-            ? promised
-            : DEFAULT_SETTLEMENT_HEALTH_STALE_MS;
+    // numbers are not the current budget, and settlement may have stopped.
+    //
+    // It is read only where the payout claim store exists — the state a
+    // settlement host has and a fresh CI checkout does not — so no tick reports
+    // an unwatched daemon. An injected snapshot is an explicit check, so it is
+    // used as given.
+    const healthRead = settlementHealth !== undefined
+        ? settlementHealth
+        : (fs.existsSync(payoutClaimStorePath(root, env)) ? readSettlementHealth(root, { env }) : null);
+    if (healthRead) {
+        const health = settlementHealthSummary(healthRead, { now: at });
         const healthEvidence = {
-            path: healthRead.path || null,
-            at: snapshot?.at ?? null,
-            pid: snapshot?.pid ?? null,
-            age_hours: ageMs === null ? null : round(ageMs / 3600000),
-            stale_after_ms: staleAfterMs
+            path: health.path,
+            at: health.at,
+            pid: health.pid,
+            age_hours: health.age_ms === null ? null : round(health.age_ms / 3600000),
+            stale_after_ms: health.stale_after_ms
         };
-        if (!snapshot || healthRead.error) {
-            const reason = healthRead.error || 'no snapshot has been written';
+        if (health.status === 'missing' || health.status === 'unreadable') {
+            const reason = health.reason || 'no snapshot has been written';
             add(
                 'SETTLEMENT_DAEMON_STALE',
-                `The daemon's published budget at ${healthRead.path} cannot be read (${reason}): no cycle has published what it may approve, so neither the budget nor the daemon is observed.`,
+                `The daemon's published budget at ${health.path} cannot be read (${reason}): no cycle has published what it may approve, so neither the budget nor the daemon is observed.`,
                 healthEvidence
             );
-        } else if (ageMs === null) {
+        } else if (health.status === 'undated') {
             add(
                 'SETTLEMENT_DAEMON_STALE',
-                `The daemon's published budget at ${healthRead.path} has no readable \`at\`, so its figures cannot be dated.`,
+                `The daemon's published budget at ${health.path} has no readable \`at\`, so its figures cannot be dated.`,
                 healthEvidence
             );
-        } else if (ageMs < -SETTLEMENT_HEALTH_FUTURE_TOLERANCE_MS) {
+        } else if (health.status === 'future') {
             add(
                 'SETTLEMENT_DAEMON_STALE',
-                `The daemon's published budget at ${healthRead.path} is dated ${round(-ageMs / 60000)} minutes in the future, so its age cannot be trusted.`,
+                `The daemon's published budget at ${health.path} is dated ${round(-health.age_ms / 60000)} minutes in the future, so its age cannot be trusted.`,
                 healthEvidence
             );
-        } else if (ageMs > staleAfterMs) {
+        } else if (health.status === 'stale') {
             add(
                 'SETTLEMENT_DAEMON_STALE',
-                `The daemon's published budget is ${round(ageMs / 3600000)}h old; the daemon said it would refresh within ${round(staleAfterMs / 60000)} minutes. Its last snapshot was at ${snapshot.at}, so the figures are not the current budget and settlement may not be running.`,
+                `The daemon's published budget is ${round(health.age_ms / 3600000)}h old; the daemon said it would refresh within ${round(health.stale_after_ms / 60000)} minutes. Its last snapshot was at ${health.at}, so the figures are not the current budget and settlement may not be running.`,
                 healthEvidence
             );
         } else {
@@ -1651,16 +1643,13 @@ export function detectSilentFailures({
             // batches waiting until UTC midnight. A currency with no ceiling
             // shows cap 0 and approves nothing by itself, so it cannot be
             // exhausted.
-            const budget = Array.isArray(snapshot.auto_approval_budget)
-                ? snapshot.auto_approval_budget
-                : [];
-            const exhausted = budget
-                .filter(entry => Number(entry?.day?.cap) > 0 && Number(entry?.day?.remaining) <= 0)
+            const exhausted = health.currencies
+                .filter(entry => entry.day.cap > 0 && entry.day.remaining <= 0)
                 .map(entry => ({
-                    currency: entry?.currency ?? null,
-                    approved: Number(entry?.day?.approved ?? 0),
-                    cap: Number(entry?.day?.cap ?? 0),
-                    cycle_approved: Number(entry?.cycle?.approved ?? 0)
+                    currency: entry.currency,
+                    approved: entry.day.approved,
+                    cap: entry.day.cap,
+                    cycle_approved: entry.cycle.approved
                 }));
             if (exhausted.length) {
                 add(
@@ -2096,14 +2085,16 @@ export function detectSilentFailures({
                 path: payoutClaimStore.path || null,
                 store_error: payoutClaimStore.error || null
             },
-            settlement_health: {
-                path: healthRead.path || null,
-                at: healthRead.snapshot?.at ?? null,
-                error: healthRead.error || null,
-                budget: Array.isArray(healthRead.snapshot?.auto_approval_budget)
-                    ? healthRead.snapshot.auto_approval_budget
-                    : null
-            },
+            // null says the audit did not look: no claim store, so no daemon
+            // is expected to be publishing here.
+            settlement_health: healthRead
+                ? {
+                    path: healthRead.path || null,
+                    at: healthRead.snapshot?.at ?? null,
+                    error: healthRead.error || null,
+                    budget: healthRead.snapshot?.auto_approval_budget ?? null
+                }
+                : null,
             silent_catches: catches,
             audit: { latest_at: audit, age_days: auditAgeDays === null ? null : round(auditAgeDays) },
             webhook_probes: probes,

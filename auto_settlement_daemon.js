@@ -49,7 +49,9 @@ import {
   confirmPayoutBatch,
   exportedClaimsAwaitingConfirmation,
   openPayoutClaims,
+  payoutClaimStorePath,
   readPayoutClaims,
+  settlementHealthPath,
   recordPayoutOutcome,
   recordPayoutReturn,
   recordPayoutReturnCheck,
@@ -58,6 +60,7 @@ import {
   PAYOUT_CLAIM_CLOSED,
   PAYOUT_CLAIM_EXECUTED
 } from './src/financial/payout-claims.mjs';
+import { writeJsonPlainAtomic } from './src/security/data-at-rest.mjs';
 import { pathToFileURL } from 'url';
 import crypto from 'node:crypto';
 import fs from 'fs';
@@ -654,13 +657,15 @@ export async function performSettlementCycle({
     const readyEvents = (await fetchReadyForSettlement({ entity: revenueEntity }))
       .filter(event => !claims.claimedEventIds.has(String(event.id)));
 
+    // The day's auto-approved total is read once per cycle, before the cycle is
+    // marked as one that read its claims: a read that fails leaves no budget
+    // for the finally to publish as if it were the day's.
+    state.setDayApprovals(autoApprovedToday());
+
     // From here the cycle knows the queue, so the holds it records replace the
     // previous cycle's set. A cycle that fails before this leaves old holds
     // untouched: it did not decide anything about the revenue.
     state.beginHoldCycle();
-
-    // The day's auto-approved total is read once per cycle.
-    state.setDayApprovals(autoApprovedToday());
 
     if (readyEvents.length === 0) {
       console.log('✅ No events ready for settlement');
@@ -702,6 +707,12 @@ export async function performSettlementCycle({
         process.stderr.write(`FINDING REVENUE_SETTLEMENT_HELD [high] ${message}\n`);
         state.addError(new Error(message));
       }
+      // Before the cycle is closed, so the snapshot is this cycle's figures
+      // and not whatever a later change to endHoldCycle() leaves behind. The
+      // budget is only known once the cycle read the day's claims, so a cycle
+      // that failed before that leaves the previous file (and its `at`) alone
+      // instead of publishing a budget it never checked.
+      writeDaemonHealth();
       state.endHoldCycle();
     }
 
@@ -2279,6 +2290,45 @@ export function getDaemonHealth() {
       priority: OWNER_ACCOUNTS[key].priority
     }))
   };
+}
+
+/**
+ * Publishes the auto-approval budget to disk at the end of a cycle that read
+ * the day's claims, which is when the figures are actually known.
+ *
+ * The figures only existed in `getDaemonHealth()`, which needs this process, so
+ * neither an operator watching a running daemon nor the payout sentinel (which
+ * runs on the settlement host, not inside the daemon) could see the budget
+ * until a batch was held. This writes the same figures — the same functions and
+ * the same caps the hold compares — to `settlementHealthPath()`.
+ *
+ * `at` is part of the data: the file is only as fresh as the last cycle that
+ * got as far as reading the day's claims, and a reader must treat an old one as
+ * stale rather than as a clean budget. A snapshot that cannot be written is
+ * reported to stderr and to health, and never thrown: a cycle that may already
+ * have paid must not fail over its own observability.
+ */
+function writeDaemonHealth() {
+  const file = settlementHealthPath();
+  const snapshot = {
+    at: new Date().toISOString(),
+    pid: process.pid,
+    // What the daemon promises a reader: past this, no cycle has refreshed the
+    // file, so the budget in it is not the current one. Six check intervals
+    // cover a slow batch; the hour floor keeps a tight interval from calling a
+    // daemon that is still mid-cycle dead.
+    stale_after_ms: Math.max(6 * CONFIG.CHECK_INTERVAL_MS, 60 * 60 * 1000),
+    auto_approval_budget: autoApprovalBudget()
+  };
+  try {
+    writeJsonPlainAtomic(file, snapshot);
+  } catch (error) {
+    const message =
+      `the auto-approval budget could not be written to ${file} ` +
+      `(${error?.message ?? error}); a reader of that file sees the previous cycle`;
+    console.error(`❌ ${message}`);
+    state.addError(new Error(message));
+  }
 }
 
 /**

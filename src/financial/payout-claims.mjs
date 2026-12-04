@@ -74,6 +74,53 @@ export function payoutClaimStorePath(root = process.cwd(), env = process.env) {
     return path.resolve(root, DEFAULT_PAYOUT_CLAIM_FILE);
 }
 
+export const SETTLEMENT_HEALTH_FILE_ENV = 'SETTLEMENT_HEALTH_FILE';
+export const SETTLEMENT_HEALTH_FILENAME = 'daemon-health.json';
+
+/**
+ * Where the settlement daemon publishes its auto-approval budget.
+ *
+ * Default: beside the payout claim store, because the day's total is read from
+ * those claims, so a host that moved the store (`PAYOUT_CLAIM_STORE`) gets the
+ * snapshot moved with it instead of leaving it in a checkout nobody reads.
+ *
+ * It lives here rather than in the daemon so the audit can find the same file
+ * without importing the daemon and everything a settlement cycle pulls in.
+ */
+export function settlementHealthPath(root = process.cwd(), env = process.env) {
+    const configured = String(env?.[SETTLEMENT_HEALTH_FILE_ENV] ?? '').trim();
+    if (configured) return path.resolve(configured);
+    return path.join(path.dirname(payoutClaimStorePath(root, env)), SETTLEMENT_HEALTH_FILENAME);
+}
+
+/**
+ * The published budget snapshot. A missing file is `snapshot: null` with no
+ * error; one that cannot be parsed, or that carries no budget, is an error the
+ * caller must treat as "unknown" rather than as an empty budget.
+ */
+export function readSettlementHealth(root = process.cwd(), { env = process.env } = {}) {
+    const file = settlementHealthPath(root, env);
+    let text;
+    try {
+        text = fs.readFileSync(file, 'utf8');
+    } catch (error) {
+        if (error?.code === 'ENOENT') return { path: file, snapshot: null, error: null };
+        return { path: file, snapshot: null, error: String(error?.message ?? error) };
+    }
+    try {
+        const parsed = JSON.parse(text);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            return { path: file, snapshot: null, error: 'the snapshot is not an object' };
+        }
+        if (!Array.isArray(parsed.auto_approval_budget)) {
+            return { path: file, snapshot: null, error: 'the snapshot carries no auto_approval_budget' };
+        }
+        return { path: file, snapshot: parsed, error: null };
+    } catch (error) {
+        return { path: file, snapshot: null, error: String(error?.message ?? error) };
+    }
+}
+
 function lockNumber(env, key, fallback) {
     const text = String(env?.[key] ?? '').trim();
     if (!text) return fallback;

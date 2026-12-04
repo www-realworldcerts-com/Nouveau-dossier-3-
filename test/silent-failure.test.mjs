@@ -1111,6 +1111,92 @@ test('a batch held by an aggregate payout cap is explained by its catalog entry'
     assert.ok(remedy.includes('DAILY_PAYOUT_CAP_REACHED'), 'the remedy names the day hold');
 });
 
+test('a stale or exhausted daemon budget is a finding, read from the published file', () => {
+    const root = tempRoot();
+    const store = path.join(root, 'data', 'financial', 'payout-claims.json');
+    const health = path.join(root, 'data', 'financial', 'daemon-health.json');
+    fs.mkdirSync(path.dirname(store), { recursive: true });
+    fs.writeFileSync(store, JSON.stringify({ version: 1, claims: [] }));
+
+    const publish = snapshot => fs.writeFileSync(health, JSON.stringify(snapshot, null, 2));
+    const audit = () => detectSilentFailures({ root, env: {}, now: NOW, ...cleanOptions() });
+    const usd = day => ({
+        currency: 'USD',
+        cycle: { approved: 0, cap: 100, remaining: 100 },
+        day
+    });
+
+    // A fresh snapshot with room left is the clean case: the file exists and
+    // says the budget is current, so nothing is reported.
+    publish({
+        at: new Date(NOW.getTime() - 60000).toISOString(),
+        pid: 42,
+        stale_after_ms: 3600000,
+        auto_approval_budget: [usd({ approved: 19, cap: 100, remaining: 81 })]
+    });
+    let codes = audit().findings.map(finding => finding.code);
+    assert.ok(!codes.includes('SETTLEMENT_DAEMON_STALE'), codes.join(', '));
+    assert.ok(!codes.includes('SETTLEMENT_AUTO_APPROVAL_EXHAUSTED'), codes.join(', '));
+
+    // Older than the daemon said it would refresh: the figures are not today's.
+    publish({
+        at: new Date(NOW.getTime() - 3 * 3600000).toISOString(),
+        pid: 42,
+        stale_after_ms: 3600000,
+        auto_approval_budget: [usd({ approved: 19, cap: 100, remaining: 81 })]
+    });
+    let findings = audit().findings;
+    const stale = findings.find(finding => finding.code === 'SETTLEMENT_DAEMON_STALE');
+    assert.ok(stale, findings.map(finding => finding.code).join(', '));
+    assert.equal(stale.evidence.path, health, 'the finding names the file it read');
+    assert.match(stale.detail, /3h old/);
+    assert.match(stale.detail, /refresh within 60 minutes/);
+    assert.ok(
+        !findings.some(finding => finding.code === 'SETTLEMENT_AUTO_APPROVAL_EXHAUSTED'),
+        'a stale budget is not also reported as a current one'
+    );
+
+    // Fresh, but the day's ceiling is spent.
+    publish({
+        at: new Date(NOW.getTime() - 60000).toISOString(),
+        pid: 42,
+        stale_after_ms: 3600000,
+        auto_approval_budget: [usd({ approved: 100, cap: 100, remaining: 0 })]
+    });
+    findings = audit().findings;
+    const exhausted = findings.find(finding => finding.code === 'SETTLEMENT_AUTO_APPROVAL_EXHAUSTED');
+    assert.ok(exhausted, findings.map(finding => finding.code).join(', '));
+    assert.equal(exhausted.severity, 'medium', 'held revenue, not a failed payout');
+    assert.equal(exhausted.evidence.currencies[0].currency, 'USD');
+    assert.deepEqual(
+        { approved: exhausted.evidence.currencies[0].approved, cap: exhausted.evidence.currencies[0].cap },
+        { approved: 100, cap: 100 }
+    );
+    assert.match(exhausted.detail, /USD \(100 of 100 approved today\)/);
+
+    // A currency with no ceiling approves nothing by itself; cap 0 is not
+    // exhaustion.
+    publish({
+        at: new Date(NOW.getTime() - 60000).toISOString(),
+        pid: 42,
+        stale_after_ms: 3600000,
+        auto_approval_budget: [{
+            currency: 'EUR',
+            cycle: { approved: 0, cap: 0, remaining: 0 },
+            day: { approved: 0, cap: 0, remaining: 0 }
+        }]
+    });
+    codes = audit().findings.map(finding => finding.code);
+    assert.ok(!codes.includes('SETTLEMENT_AUTO_APPROVAL_EXHAUSTED'), codes.join(', '));
+
+    // No snapshot at all is the same silence: the budget is unobservable.
+    fs.rmSync(health);
+    findings = audit().findings;
+    const missing = findings.find(finding => finding.code === 'SETTLEMENT_DAEMON_STALE');
+    assert.ok(missing, findings.map(finding => finding.code).join(', '));
+    assert.match(missing.detail, /no snapshot has been written/);
+});
+
 test('a hold left by the late-refund re-check is explained by its catalog entry', () => {
     const { findings } = detectSilentFailures({
         now: NOW,

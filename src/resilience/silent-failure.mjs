@@ -19,7 +19,9 @@ import { isCompensationReversal, readLedgerRecords } from '../real/ledger/revers
 import {
     exportedClaimsAwaitingConfirmation,
     openPayoutClaims,
-    readPayoutClaims
+    payoutClaimStorePath,
+    readPayoutClaims,
+    readSettlementHealth
 } from '../financial/payout-claims.mjs';
 import {
     SETTLEMENT_DAEMON_ERROR,
@@ -54,6 +56,11 @@ export const DEFAULT_STALL_DAYS = 7;
 export const DEFAULT_EXPORT_CONFIRM_DAYS = 3;
 export const DEFAULT_SILENCE_BUDGET_HOURS = 24;
 export const DEFAULT_REVERSAL_WINDOW_DAYS = 30;
+// Only for a snapshot written before the daemon recorded its own refresh
+// promise; six hours is deliberately generous so an old file is not flapped.
+const DEFAULT_SETTLEMENT_HEALTH_STALE_MS = 6 * 60 * 60 * 1000;
+// A snapshot dated slightly ahead is clock skew, not a dead daemon.
+const SETTLEMENT_HEALTH_FUTURE_TOLERANCE_MS = 5 * 60 * 1000;
 
 export const FINDING_CATALOG = {
     LOOP_HEARTBEAT_MISSING: {
@@ -276,6 +283,32 @@ export const FINDING_CATALOG = {
         verification: 'The daemon completes a full cycle, the settlement block log has no open daemon_error line, and the next audit reports no SETTLEMENT_DAEMON_ERROR finding.',
         owner_action: 'Read the recorded phase and error, fix the cause (ledger access, claim store, gate or rail), then confirm a full settlement cycle completes.',
         sla_hours: 4
+    },
+    SETTLEMENT_DAEMON_STALE: {
+        domain: 'revenue',
+        severity: 'high',
+        title: 'The settlement daemon stopped publishing its budget',
+        impact: 'The daemon publishes the money it may approve by itself every cycle, because those figures exist only in its process. A snapshot that is missing, unreadable or older than the daemon said it would refresh means no cycle has completed since then: the cap figures on disk are not the current budget, and settlement itself may have stopped. Unlike SETTLEMENT_DAEMON_ERROR this needs no failing cycle to be recorded — a daemon that died after a clean one leaves no failure anywhere.',
+        containment: 'Do not treat the published budget as current, and do not raise a cap to make a batch fit: the queue may simply not be running.',
+        obligation: 'Restore the daemon and confirm a cycle republishes the snapshot.',
+        remedy: 'Check that the daemon process is running on the settlement host (`node auto_settlement_daemon.js --once` runs a single cycle and republishes the file), that `SETTLEMENT_CHECK_INTERVAL_MS` matches how often it should run, and that the path `SETTLEMENT_HEALTH_FILE` names (default: beside the payout claim store) is writable. A cycle that cannot read the claim store writes no snapshot on purpose, so the claim-store finding names that cause instead.',
+        mitigation: 'Every cycle that reads the day\'s claims writes the per-currency budget with the time, the pid and the age at which a reader must consider it stale; the payout sentinel reads that file on the settlement host and reports it when it is missing, unreadable or older than promised.',
+        verification: 'The snapshot exists, its `at` is within its `stale_after_ms`, and the next audit reports no SETTLEMENT_DAEMON_STALE finding.',
+        owner_action: 'Restart the daemon or run one settlement cycle, then confirm the snapshot is republished.',
+        sla_hours: 4
+    },
+    SETTLEMENT_AUTO_APPROVAL_EXHAUSTED: {
+        domain: 'revenue',
+        severity: 'medium',
+        title: 'A currency has no auto-approval budget left for the UTC day',
+        impact: 'The daemon approves batches by itself only up to a daily cap per currency. This currency has reached it, so every further batch is held for manual approval until the cap resets at 00:00 UTC. No payout failed and no revenue is lost, but nothing pays it until someone approves the batch or the day turns — and the first sign otherwise is a batch already stuck.',
+        containment: 'Do not raise the day cap just to drain the queue; check whether the volume is real before changing what the daemon may approve on its own.',
+        obligation: 'Decide whether today\'s held batches are approved manually, and whether the cap fits this currency.',
+        remedy: 'Read the listed currencies and their approved/cap figures. A batch held for `DAILY_PAYOUT_CAP_REACHED` is approved through the operator path or waits for the UTC reset; if the volume is legitimate and recurring, raise `AUTO_APPROVE_DAY_CAP` (or its `_<CCY>` form) deliberately instead of approving the same way by hand every day.',
+        mitigation: 'The daemon publishes the cycle and day budget per currency every cycle, the hold itself records the reason and the numbers it hit, and the audit reports an exhausted day before the next batch is refused.',
+        verification: 'The currency has room left for the day, or its held batches are approved, and the next audit reports no SETTLEMENT_AUTO_APPROVAL_EXHAUSTED finding.',
+        owner_action: 'Approve the held batches that are legitimate and review whether the day cap matches the currency\'s expected volume.',
+        sla_hours: 24
     },
     SETTLEMENT_EVIDENCE_UNBOUND: {
         domain: 'revenue',
@@ -994,6 +1027,7 @@ export function detectSilentFailures({
     unmatchedReversals,
     settlementBlocks,
     payoutClaims,
+    settlementHealth,
     exportConfirmDays = DEFAULT_EXPORT_CONFIRM_DAYS
 } = {}) {
     const at = now instanceof Date ? now : new Date(now);
@@ -1560,6 +1594,85 @@ export function detectSilentFailures({
         );
     }
 
+    // The daemon publishes the budget it holds batches against, because the
+    // figures only exist in its process. A snapshot that is missing, unreadable
+    // or older than the daemon promised means no cycle has completed since: its
+    // numbers are not the current budget, and settlement may have stopped. The
+    // check needs the claim store, which is the state a settlement host has and
+    // a fresh CI checkout does not, so it never reports an unwatched daemon
+    // where no daemon is expected to run.
+    const healthRead = settlementHealth === undefined
+        ? readSettlementHealth(root, { env })
+        : settlementHealth;
+    if (fs.existsSync(payoutClaimStorePath(root, env))) {
+        const snapshot = healthRead.snapshot;
+        const writtenMs = Date.parse(snapshot?.at ?? '');
+        const ageMs = Number.isFinite(writtenMs) ? at.getTime() - writtenMs : null;
+        const promised = Number(snapshot?.stale_after_ms);
+        const staleAfterMs = Number.isFinite(promised) && promised > 0
+            ? promised
+            : DEFAULT_SETTLEMENT_HEALTH_STALE_MS;
+        const healthEvidence = {
+            path: healthRead.path || null,
+            at: snapshot?.at ?? null,
+            pid: snapshot?.pid ?? null,
+            age_hours: ageMs === null ? null : round(ageMs / 3600000),
+            stale_after_ms: staleAfterMs
+        };
+        if (!snapshot || healthRead.error) {
+            const reason = healthRead.error || 'no snapshot has been written';
+            add(
+                'SETTLEMENT_DAEMON_STALE',
+                `The daemon's published budget at ${healthRead.path} cannot be read (${reason}): no cycle has published what it may approve, so neither the budget nor the daemon is observed.`,
+                healthEvidence
+            );
+        } else if (ageMs === null) {
+            add(
+                'SETTLEMENT_DAEMON_STALE',
+                `The daemon's published budget at ${healthRead.path} has no readable \`at\`, so its figures cannot be dated.`,
+                healthEvidence
+            );
+        } else if (ageMs < -SETTLEMENT_HEALTH_FUTURE_TOLERANCE_MS) {
+            add(
+                'SETTLEMENT_DAEMON_STALE',
+                `The daemon's published budget at ${healthRead.path} is dated ${round(-ageMs / 60000)} minutes in the future, so its age cannot be trusted.`,
+                healthEvidence
+            );
+        } else if (ageMs > staleAfterMs) {
+            add(
+                'SETTLEMENT_DAEMON_STALE',
+                `The daemon's published budget is ${round(ageMs / 3600000)}h old; the daemon said it would refresh within ${round(staleAfterMs / 60000)} minutes. Its last snapshot was at ${snapshot.at}, so the figures are not the current budget and settlement may not be running.`,
+                healthEvidence
+            );
+        } else {
+            // Only the day's budget is reported. The cycle figure resets every
+            // cycle, so no room left there is the normal end of a cycle that
+            // approved up to its ceiling; the day's is the one that keeps
+            // batches waiting until UTC midnight. A currency with no ceiling
+            // shows cap 0 and approves nothing by itself, so it cannot be
+            // exhausted.
+            const budget = Array.isArray(snapshot.auto_approval_budget)
+                ? snapshot.auto_approval_budget
+                : [];
+            const exhausted = budget
+                .filter(entry => Number(entry?.day?.cap) > 0 && Number(entry?.day?.remaining) <= 0)
+                .map(entry => ({
+                    currency: entry?.currency ?? null,
+                    approved: Number(entry?.day?.approved ?? 0),
+                    cap: Number(entry?.day?.cap ?? 0),
+                    cycle_approved: Number(entry?.cycle?.approved ?? 0)
+                }));
+            if (exhausted.length) {
+                add(
+                    'SETTLEMENT_AUTO_APPROVAL_EXHAUSTED',
+                    `${exhausted.map(row => `${row.currency ?? 'unknown currency'} (${row.approved} of ${row.cap} approved today)`).join(', ')}: ` +
+                        'no auto-approval room is left for the UTC day, so further batches are held for manual approval until it resets.',
+                    { ...healthEvidence, currencies: exhausted }
+                );
+            }
+        }
+    }
+
     // A claim the daemon could not reconcile is money whose fate is unknown: the
     // batch may already have been paid while its rows still read unpaid, and the
     // daemon withholds those rows rather than pay twice. The claim store is the
@@ -1983,6 +2096,14 @@ export function detectSilentFailures({
                 path: payoutClaimStore.path || null,
                 store_error: payoutClaimStore.error || null
             },
+            settlement_health: {
+                path: healthRead.path || null,
+                at: healthRead.snapshot?.at ?? null,
+                error: healthRead.error || null,
+                budget: Array.isArray(healthRead.snapshot?.auto_approval_budget)
+                    ? healthRead.snapshot.auto_approval_budget
+                    : null
+            },
             silent_catches: catches,
             audit: { latest_at: audit, age_days: auditAgeDays === null ? null : round(auditAgeDays) },
             webhook_probes: probes,
@@ -2100,10 +2221,11 @@ export function runSilentFailureAudit({
     unmatchedReversals,
     settlementBlocks,
     payoutClaims,
+    settlementHealth,
     exportConfirmDays = DEFAULT_EXPORT_CONFIRM_DAYS
 } = {}) {
     const at = now instanceof Date ? now : new Date(now);
-    const detected = detectSilentFailures({ root, now: at, env, heartbeat, maxSilenceMin, stallDays, webhookProbes, paypalReconciliation, storefrontProbe, shopifyPriceDrift, checkoutGate, reversals, reversalWindowDays, unmatchedReversals, settlementBlocks, payoutClaims, exportConfirmDays });
+    const detected = detectSilentFailures({ root, now: at, env, heartbeat, maxSilenceMin, stallDays, webhookProbes, paypalReconciliation, storefrontProbe, shopifyPriceDrift, checkoutGate, reversals, reversalWindowDays, unmatchedReversals, settlementBlocks, payoutClaims, settlementHealth, exportConfirmDays });
     const stamp = iso(at);
     const stateFile = path.join(root, 'data', 'resilience', 'silent-state.json');
     const previous = readJson(stateFile) || { findings: {} };

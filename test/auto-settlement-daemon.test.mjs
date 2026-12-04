@@ -695,6 +695,87 @@ test('health reports the auto-approved budget the cap holds against', async () =
     });
 });
 
+test('the budget is published to a file an operator can read out-of-process', async () => {
+    resetStop();
+    resetClaims();
+    fs.rmSync(exportsDir, { recursive: true, force: true });
+    fs.mkdirSync(exportsDir, { recursive: true });
+    const healthFile = path.join(path.dirname(claimStore), 'daemon-health.json');
+    fs.rmSync(healthFile, { force: true });
+    writeClaims([
+        claimRecord({
+            batch_id: 'BATCH_PAYONEER_eeeeeeeeeeeeeeeeeeeeeeee',
+            revenue_event_ids: ['evt-health-earlier'],
+            amount: 40,
+            currency: 'USD',
+            status: 'closed',
+            approval: 'auto',
+            claimed_at: new Date().toISOString()
+        })
+    ]);
+    writeEvents([revenueEvent('evt-health-1', 19)]);
+
+    await withEnvVars({ AUTO_APPROVE_CYCLE_CAP: '100', AUTO_APPROVE_DAY_CAP: '150' }, async () => {
+        await daemon.performSettlementCycle();
+
+        const snapshot = JSON.parse(fs.readFileSync(healthFile, 'utf8'));
+        assert.ok(Date.now() - Date.parse(snapshot.at) < 60_000, 'the file says when it was taken');
+        assert.equal(snapshot.pid, process.pid);
+        const fromFile = snapshot.auto_approval_budget.find(entry => entry.currency === 'USD');
+        assert.deepEqual(
+            fromFile,
+            daemon.getDaemonHealth().auto_approval_budget.find(entry => entry.currency === 'USD'),
+            'the file carries the figures the cap compares, not a second accounting'
+        );
+        assert.equal(fromFile.cycle.approved, 19);
+        assert.equal(fromFile.day.approved, 59);
+        assert.equal(fromFile.day.remaining, 91);
+    });
+
+    // An idle cycle still republishes it, and an explicit path wins over the
+    // default beside the claim store.
+    const explicit = path.join(tmp, 'operator-budget.json');
+    await withEnvVars({ SETTLEMENT_HEALTH_FILE: explicit }, async () => {
+        await daemon.performSettlementCycle();
+
+        const snapshot = JSON.parse(fs.readFileSync(explicit, 'utf8'));
+        assert.equal(
+            snapshot.auto_approval_budget.find(entry => entry.currency === 'USD').cycle.approved,
+            0,
+            'a cycle that approved nothing publishes the room the next one starts with'
+        );
+    });
+});
+
+test('a cycle that cannot read the claims publishes no budget', async () => {
+    resetStop();
+    resetClaims();
+    fs.rmSync(exportsDir, { recursive: true, force: true });
+    fs.mkdirSync(exportsDir, { recursive: true });
+    const healthFile = path.join(path.dirname(claimStore), 'daemon-health.json');
+    // A snapshot from an earlier, healthy cycle. Its `at` is the only thing a
+    // reader has to tell a stale budget from a fresh one.
+    const earlier = `${JSON.stringify({
+        at: '2026-11-25T00:00:00.000Z',
+        pid: 1,
+        auto_approval_budget: []
+    }, null, 2)}\n`;
+    fs.mkdirSync(path.dirname(healthFile), { recursive: true });
+    fs.writeFileSync(healthFile, earlier);
+    writeEvents([revenueEvent('evt-health-unreadable-1', 19)]);
+    // The day's total cannot be read, so the cycle must not guess one.
+    fs.writeFileSync(claimStore, '{ not json');
+
+    await daemon.performSettlementCycle();
+
+    assert.equal(
+        fs.readFileSync(healthFile, 'utf8'),
+        earlier,
+        'a cycle that never read the day leaves the previous snapshot, and its `at`, alone'
+    );
+    assert.equal(readEvents()[0].status, 'VERIFIED', 'nothing is paid on a day total it could not read');
+});
+
 test('a declared currency is batched separately under its own ceiling', async () => {
     resetClaims();
     fs.rmSync(exportsDir, { recursive: true, force: true });

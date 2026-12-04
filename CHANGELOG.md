@@ -1,6 +1,37 @@
 # Changelog
 
 ## 2026-11-25
+- The payout sentinel now reads the daemon's published budget. `daemon-health.json`
+  was written but nothing consumed it, so a daemon that stopped after a clean
+  cycle stayed invisible: `SETTLEMENT_DAEMON_ERROR` needs a failing cycle to
+  record anything, and the audit only ever saw a readable claim store and a
+  quiet log. The audit now reads the snapshot (the same default location, or
+  `SETTLEMENT_HEALTH_FILE`) and raises `SETTLEMENT_DAEMON_STALE` (high) when it
+  is missing, unreadable, dated in the future, or older than the
+  `stale_after_ms` the daemon now records (six check intervals, at least an
+  hour); it raises `SETTLEMENT_AUTO_APPROVAL_EXHAUSTED` (medium) when a fresh
+  snapshot shows a currency whose UTC-day cap is spent, so the warning arrives
+  before the next batch is held rather than after. A currency with no ceiling
+  (cap 0) is not reported, and the check only runs where the payout claim store
+  exists, so a CI checkout that never runs settlement is not accused of an
+  unwatched daemon. `test/silent-failure.test.mjs` writes snapshots to a temp
+  root and covers a fresh budget, a stale one, an exhausted currency and a
+  missing file.
+- The auto-approval budget is now readable from outside the daemon's process.
+  `getDaemonHealth()` was the only place those figures existed, so an operator
+  — or the payout sentinel, which runs on the settlement host but not inside
+  the daemon — could not watch the room left until a batch was already held.
+  Every cycle that got as far as reading the day's claims now writes the same
+  per-currency figures (approved, cap and remaining for the cycle and the UTC
+  day, from the same functions the cap compares) to `SETTLEMENT_HEALTH_FILE`,
+  by default `daemon-health.json` beside the payout claim store, together with
+  the time and pid that took the snapshot. A cycle that failed before it read
+  the claims writes nothing, so an old `at` is the reader's signal that the
+  figures are stale rather than clean; a file that cannot be written is
+  reported to stderr and to daemon health and never fails a cycle that may
+  already have paid. `test/auto-settlement-daemon.test.mjs` reads the file back
+  offline, compares it with `getDaemonHealth()`, and covers an idle cycle that
+  republishes it and an explicit path.
 - The settlement daemon now bounds the money it approves by itself in
   aggregate, not only per batch. On top of the per-batch ceiling, one cycle may
   not auto-approve more than `AUTO_APPROVE_CYCLE_CAP` in a currency (default:

@@ -1113,6 +1113,57 @@ test('the audit finds no budget disagreement in the snapshot a cycle wrote itsel
     });
 });
 
+test('the audit raises SETTLEMENT_CYCLE_REBUILT from the daemon\'s own file', async () => {
+    resetStop();
+    resetClaims();
+
+    // The cycle record is gone, but an auto-approved claim from a moment ago
+    // is still in the store, so the daemon must rebuild the window around it
+    // rather than granting a fresh budget. No revenue is due, so the cycle
+    // only opens, publishes its health, and closes.
+    const cycleFile = settlementCyclePath(process.cwd());
+    fs.rmSync(cycleFile, { force: true });
+    const claimTime = new Date(Date.now() - 20_000).toISOString();
+    writeClaims([
+        claimRecord({
+            batch_id: 'BATCH_PAYONEER_cccccccccccccccccccccccc',
+            revenue_event_ids: ['evt-rebuild-e2e'],
+            amount: 40,
+            currency: 'USD',
+            status: 'closed',
+            approval: 'auto',
+            claimed_at: claimTime
+        })
+    ]);
+    writeEvents([]);
+
+    await daemon.performSettlementCycle();
+
+    const healthFile = path.join(path.dirname(claimStore), 'daemon-health.json');
+    const snapshot = JSON.parse(fs.readFileSync(healthFile, 'utf8'));
+    assert.equal(snapshot.cycle_started_at, claimTime,
+        'the rebuilt window starts at the earliest recent approval');
+    assert.ok(snapshot.cycle_rebuilt_at, 'the daemon recorded the repair in its own file');
+
+    // The audit is given no claim store or snapshot of its own: it reads
+    // the files the daemon wrote and raises the rebuild from them.
+    const audit = () => detectSilentFailures({ root: process.cwd(), env: process.env, now: new Date() });
+    const result = audit();
+    assert.equal(result.evidence.settlement_health?.path, healthFile,
+        'the audit looked at the snapshot the cycle wrote');
+    const rebuilt = result.findings.find(finding => finding.code === 'SETTLEMENT_CYCLE_REBUILT');
+    assert.ok(rebuilt, `no rebuild finding: ${result.findings.map(f => f.code).join(', ')}`);
+    assert.equal(rebuilt.severity, 'medium');
+    assert.match(rebuilt.detail, /rebuilt from the payout claims/);
+    assert.match(rebuilt.detail, /no cycle record existed/);
+    assert.equal(rebuilt.evidence.cycle_started_at, claimTime);
+
+    // The rebuilt window owns the unstamped claim, so the store and the
+    // published figure agree: no budget mismatch on top of the rebuild.
+    assert.ok(!result.findings.some(finding => finding.code === 'SETTLEMENT_BUDGET_MISMATCH'),
+        result.findings.map(f => f.code).join(', '));
+});
+
 test('a cycle that cannot read the claims publishes no budget', async () => {
     resetStop();
     resetClaims();

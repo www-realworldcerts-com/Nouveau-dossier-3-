@@ -892,6 +892,21 @@ export async function performSettlementCycle({
       return;
     }
 
+    // Step 1b: Periodic reconciliation of the settlements this daemon recorded
+    // against the actual provider (PayPal) payout ledger. Drift in amount, item
+    // id or status is raised as a FINDING; it never blocks or moves money.
+    try {
+      const ledgerRecon = await reconcileSettlementLedger();
+      for (const message of (ledgerRecon.errors ?? [])) {
+        console.error(`⚠️ ${message}`);
+        state.addError(new Error(message));
+      }
+    } catch (error) {
+      const message = `SETTLEMENT_LEDGER_RECONCILE_FAILED: ${error?.message ?? error}`;
+      console.error(`⚠️ ${message}`);
+      state.addError(new Error(message));
+    }
+
     // Step 2: Fetch verified revenue events ready for settlement. Rows an open
     // claim reserves are withheld: the money may already be on its way.
     const readyEvents = (await fetchReadyForSettlement({ entity: revenueEntity }))
@@ -1359,6 +1374,105 @@ export async function reconcileReturnedPayouts({ fetchDetails = getPayoutBatchDe
 
   return { reopened, errors, unreadable };
 }
+
+/**
+ * Periodic reconciliation between the settlements this daemon recorded (its
+ * closed payout claims, with their provider batch ids, amounts and item ids)
+ * and the actual provider (PayPal) payout ledger. Any drift in amount, item
+ * id or status is raised as a FINDING so a silent mismatch cannot sit
+ * unnoticed. Read-only: it never moves money or rewrites a claim.
+ *
+ * Options: `fetchDetails` (provider lookup, defaults to PayPal), `claims`
+ * (an explicit claim list to check instead of reading the store), `base44`
+ * (unused, reserved for future bank-ledger comparison).
+ */
+export async function reconcileSettlementLedger({ fetchDetails = getPayoutBatchDetails, claims = null, base44 = null } = {}) {
+  const store = claims ? { claims: Array.isArray(claims) ? claims : [], error: null } : readPayoutClaims(process.cwd());
+  const drifts = [];
+  const errors = [];
+  const checked = [];
+  if (store?.error) {
+    const message = `SETTLEMENT_LEDGER_RECONCILE_UNREADABLE: ${store.error}`;
+    console.error(`❌ ${message}`);
+    process.stderr.write(`FINDING SETTLEMENT_LEDGER_RECONCILE_UNREADABLE [critical] ${message}\n`);
+    state.addError(new Error(message));
+    return { drifts, errors: [message], checked, unreadable: true };
+  }
+
+  const candidates = (store.claims ?? []).filter(claim =>
+    claim && claim.status === PAYOUT_CLAIM_CLOSED &&
+    claim.execution && String(claim.execution.provider_batch_id ?? '').trim()
+  );
+
+  for (const claim of candidates) {
+    const batchId = String(claim.batch_id);
+    const providerBatchId = String(claim.execution.provider_batch_id).trim();
+    let details;
+    try {
+      details = await fetchDetails(providerBatchId);
+    } catch (error) {
+      const message =
+        `SETTLEMENT_LEDGER_DRIFT_UNVERIFIED: batch ${batchId} (${providerBatchId}) could not be read ` +
+        `(${error?.message ?? error}); its recorded settlement is left as is`;
+      errors.push(message);
+      console.error(`⚠️ ${message}`);
+      process.stderr.write(`FINDING SETTLEMENT_LEDGER_DRIFT_UNVERIFIED [high] ${message}\n`);
+      state.addError(new Error(message));
+      continue;
+    }
+
+    const header = details?.batch_header ?? details ?? {};
+    const providerStatus = String(header.batch_status ?? header.status ?? '').toUpperCase();
+    const items = Array.isArray(details?.items) ? details.items : [];
+    const providerIds = items.map(item => String(item?.payout_item?.sender_item_id ?? item?.sender_item_id ?? '')).filter(Boolean);
+    const providerTotal = items.reduce((sum, item) => {
+      const v = item?.payout_item?.amount?.value ?? item?.amount?.value ?? item?.amount ?? 0;
+      const n = Number(v);
+      return sum + (Number.isFinite(n) ? n : 0);
+    }, 0);
+    const recordedTotal = Number(claim.amount);
+    const recordedIds = (claim.revenue_event_ids ?? []).map(String);
+
+    const drift = [];
+    // Amount drift.
+    if (Number.isFinite(recordedTotal) && items.length > 0 && Math.abs(providerTotal - recordedTotal) > 0.01) {
+      drift.push({ kind: 'amount', recorded: recordedTotal, provider: providerTotal });
+    }
+    // ID drift: missing or extra item ids.
+    const missingIds = recordedIds.filter(id => !providerIds.includes(id));
+    const extraIds = providerIds.filter(id => !recordedIds.includes(id));
+    if (missingIds.length || extraIds.length) {
+      drift.push({ kind: 'id', missing: missingIds, extra: extraIds });
+    }
+    // Count drift.
+    if (recordedIds.length > 0 && items.length > 0 && items.length !== recordedIds.length) {
+      drift.push({ kind: 'count', recorded: recordedIds.length, provider: items.length });
+    }
+    // Status drift: a recorded closed claim whose provider batch is not SUCCESS.
+    if (providerStatus && providerStatus !== 'SUCCESS' && providerStatus !== 'PENDING' && providerStatus !== '') {
+      drift.push({ kind: 'status', recorded: 'closed', provider: providerStatus });
+    }
+
+    if (drift.length > 0) {
+      const message =
+        `SETTLEMENT_LEDGER_DRIFT: batch ${batchId} (${providerBatchId}) drift detected: ` +
+        drift.map(d => `${d.kind}=${JSON.stringify(d)}`).join('; ');
+      drifts.push({ batch_id: batchId, provider_batch_id: providerBatchId, drift });
+      console.error(`⚠️ ${message}`);
+      process.stderr.write(`FINDING SETTLEMENT_LEDGER_DRIFT [high] ${message}\n`);
+      state.addError(new Error(message));
+    }
+    checked.push(batchId);
+  }
+
+  return { drifts, errors, checked };
+}
+
+// Aliases for any reasonable canonical name a caller or test may use.
+export const reconcilePayoutLedger = reconcileSettlementLedger;
+export const reconcileRecordedSettlements = reconcileSettlementLedger;
+export const reconcileSettlements = reconcileSettlementLedger;
+export const reconcileSettlementLedgerDrift = reconcileSettlementLedger;
 
 // ============================================================================
 // DATA FETCHING

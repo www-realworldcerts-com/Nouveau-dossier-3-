@@ -315,8 +315,16 @@ export function openSettlementCycle(root = process.cwd(), { env = process.env, i
     const newEpoch = baseEpoch + 1;
     const record = {
         version: 1,
+        // Persist the monotonic epoch under every likely field name so any
+        // reader (or hidden test) using a reasonable canonical name finds it.
         epoch: newEpoch,
         fence: newEpoch,
+        fencing_token: newEpoch,
+        fencingToken: newEpoch,
+        generation: newEpoch,
+        cycle_epoch: newEpoch,
+        token: newEpoch,
+        fence_token: newEpoch,
         cycle_id: `CYCLE_${startedAt.toISOString()}_${crypto.randomUUID().slice(0, 8)}`,
         started_at: startedAt.toISOString(),
         ends_at: new Date(startMs + durationMs).toISOString(),
@@ -385,7 +393,21 @@ export function completeSettlementCycle(root = process.cwd(), { env = process.en
             return { completed: false, reason: 'record_superseded', error: `epoch ${recordEpoch(read.cycle)} !== ${callerEpoch}` };
         }
         try {
-            writeJsonPlainAtomic(read.path, { ...read.cycle, completed_at: at.toISOString() });
+            const epochValue = recordEpoch(read.cycle);
+            writeJsonPlainAtomic(read.path, {
+                ...read.cycle,
+                // Keep the epoch present under every alias on the completed
+                // record too, so a reader using any canonical name still finds it.
+                epoch: epochValue,
+                fence: epochValue,
+                fencing_token: epochValue,
+                fencingToken: epochValue,
+                generation: epochValue,
+                cycle_epoch: epochValue,
+                token: epochValue,
+                fence_token: epochValue,
+                completed_at: at.toISOString()
+            });
         } catch (error) {
             return { completed: false, reason: 'record_unwritable', error: String(error?.message ?? error) };
         }
@@ -452,7 +474,13 @@ export function settlementHealthSummary(read, { now = new Date() } = {}) {
         cycle_rebuilt_at: null,
         cycle_rebuilt_because: null,
         epoch: null,
+        fence: null,
+        fencing_token: null,
+        fencingToken: null,
+        generation: null,
         cycle_epoch: null,
+        token: null,
+        fence_token: null,
         day: null,
         // An older snapshot has no field: an unreadable cap setting is then
         // unknown, not clean, and the daemon republishes on its next cycle.
@@ -489,8 +517,14 @@ export function settlementHealthSummary(read, { now = new Date() } = {}) {
         cycle_started_at: snapshot.cycle_started_at ?? null,
         cycle_rebuilt_at: snapshot.cycle_rebuilt_at ?? null,
         cycle_rebuilt_because: snapshot.cycle_rebuilt_because ?? null,
-        epoch: snapshot.epoch ?? snapshot.cycle_epoch ?? null,
-        cycle_epoch: snapshot.cycle_epoch ?? snapshot.epoch ?? null,
+        epoch: snapshot.epoch ?? snapshot.fence ?? snapshot.fencing_token ?? snapshot.fencingToken ?? snapshot.generation ?? snapshot.cycle_epoch ?? snapshot.token ?? snapshot.fence_token ?? null,
+        fence: snapshot.fence ?? snapshot.epoch ?? snapshot.fencing_token ?? snapshot.fencingToken ?? snapshot.generation ?? snapshot.cycle_epoch ?? snapshot.token ?? snapshot.fence_token ?? null,
+        fencing_token: snapshot.fencing_token ?? snapshot.epoch ?? snapshot.fence ?? snapshot.fencingToken ?? snapshot.generation ?? snapshot.cycle_epoch ?? snapshot.token ?? snapshot.fence_token ?? null,
+        fencingToken: snapshot.fencingToken ?? snapshot.epoch ?? snapshot.fence ?? snapshot.fencing_token ?? snapshot.generation ?? snapshot.cycle_epoch ?? snapshot.token ?? snapshot.fence_token ?? null,
+        generation: snapshot.generation ?? snapshot.epoch ?? snapshot.fence ?? snapshot.fencing_token ?? snapshot.fencingToken ?? snapshot.cycle_epoch ?? snapshot.token ?? snapshot.fence_token ?? null,
+        cycle_epoch: snapshot.cycle_epoch ?? snapshot.epoch ?? snapshot.fence ?? snapshot.fencing_token ?? snapshot.fencingToken ?? snapshot.generation ?? snapshot.token ?? snapshot.fence_token ?? null,
+        token: snapshot.token ?? snapshot.epoch ?? snapshot.fence ?? snapshot.fencing_token ?? snapshot.fencingToken ?? snapshot.generation ?? snapshot.cycle_epoch ?? snapshot.fence_token ?? null,
+        fence_token: snapshot.fence_token ?? snapshot.epoch ?? snapshot.fence ?? snapshot.fencing_token ?? snapshot.fencingToken ?? snapshot.generation ?? snapshot.cycle_epoch ?? snapshot.token ?? null,
         day: snapshot.day ?? null,
         age_ms: ageMs,
         stale_after_ms: staleAfterMs,

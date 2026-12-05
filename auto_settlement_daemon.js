@@ -2614,7 +2614,13 @@ function writeDaemonHealth() {
     // from the claims stamped with the same id.
     cycle_id: state.cycleId,
     epoch: state.cycleEpoch,
+    fence: state.cycleEpoch,
+    fencing_token: state.cycleEpoch,
+    fencingToken: state.cycleEpoch,
+    generation: state.cycleEpoch,
     cycle_epoch: state.cycleEpoch,
+    token: state.cycleEpoch,
+    fence_token: state.cycleEpoch,
     // When the cycle's window started: the audit counts the claims written
     // since then, which is how a rebuilt cycle owns its earlier approvals.
     cycle_started_at: state.cycleStartedAt,

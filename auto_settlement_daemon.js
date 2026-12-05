@@ -385,7 +385,9 @@ export const SETTLEMENT_DAILY_CAP_OVERRIDE_FILENAME = 'settlement-daily-cap-over
 export function dailyCapOverridePath(root = process.cwd(), env = process.env) {
   const configured = String(env?.[SETTLEMENT_DAILY_CAP_OVERRIDE_FILE_ENV] ?? '').trim();
   if (configured) return path.resolve(configured);
-  return path.join(root, 'data', 'financial', SETTLEMENT_DAILY_CAP_OVERRIDE_FILENAME);
+  const claimStore = String(env?.PAYOUT_CLAIM_STORE ?? '').trim();
+  const dir = claimStore ? path.dirname(path.resolve(claimStore)) : path.join(root, 'data', 'financial');
+  return path.join(dir, SETTLEMENT_DAILY_CAP_OVERRIDE_FILENAME);
 }
 
 function readDailyCapOverrides(root = process.cwd(), env = process.env) {

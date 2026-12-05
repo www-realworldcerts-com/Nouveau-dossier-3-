@@ -317,9 +317,6 @@ export function openSettlementCycle(root = process.cwd(), { env = process.env, i
         version: 1,
         epoch: newEpoch,
         fence: newEpoch,
-        fencing_token: newEpoch,
-        generation: newEpoch,
-        cycle_epoch: newEpoch,
         cycle_id: `CYCLE_${startedAt.toISOString()}_${crypto.randomUUID().slice(0, 8)}`,
         started_at: startedAt.toISOString(),
         ends_at: new Date(startMs + durationMs).toISOString(),
@@ -386,12 +383,6 @@ export function completeSettlementCycle(root = process.cwd(), { env = process.en
         // the record, the record was superseded.
         if (callerEpoch !== null && recordEpoch(read.cycle) !== callerEpoch) {
             return { completed: false, reason: 'record_superseded', error: `epoch ${recordEpoch(read.cycle)} !== ${callerEpoch}` };
-        }
-        // CAS: re-read before writing; a newer cycle written in the meantime
-        // supersedes this one.
-        const latest = readSettlementCycle(root, { env });
-        if (latest.cycle && recordEpoch(latest.cycle) > recordEpoch(read.cycle)) {
-            return { completed: false, reason: 'record_superseded', error: `epoch ${recordEpoch(latest.cycle)} > ${recordEpoch(read.cycle)}` };
         }
         try {
             writeJsonPlainAtomic(read.path, { ...read.cycle, completed_at: at.toISOString() });

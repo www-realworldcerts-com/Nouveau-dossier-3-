@@ -1,7 +1,9 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
 import { writeJsonPlainAtomic } from '../security/data-at-rest.mjs';
+import { normalizeCurrency } from './currency.mjs';
 
 /**
  * Persisted in-flight payout claims.
@@ -93,6 +95,159 @@ export function settlementHealthPath(root = process.cwd(), env = process.env) {
     return path.join(path.dirname(payoutClaimStorePath(root, env)), SETTLEMENT_HEALTH_FILENAME);
 }
 
+export const SETTLEMENT_CYCLE_FILE_ENV = 'SETTLEMENT_CYCLE_FILE';
+export const SETTLEMENT_CYCLE_FILENAME = 'settlement-cycle.json';
+
+/**
+ * Where the daemon records the settlement cycle it is in.
+ *
+ * Default: beside the payout claim store, like the budget snapshot, so a host
+ * that moved the store moves this with it.
+ */
+export function settlementCyclePath(root = process.cwd(), env = process.env) {
+    const configured = String(env?.[SETTLEMENT_CYCLE_FILE_ENV] ?? '').trim();
+    if (configured) return path.resolve(configured);
+    return path.join(path.dirname(payoutClaimStorePath(root, env)), SETTLEMENT_CYCLE_FILENAME);
+}
+
+/**
+ * The persisted cycle record. A missing file is `cycle: null` with no error;
+ * one that cannot be parsed, or that carries no `cycle_id`, is an error the
+ * caller must treat as unknown rather than as a new cycle.
+ */
+export function readSettlementCycle(root = process.cwd(), { env = process.env } = {}) {
+    const file = settlementCyclePath(root, env);
+    let text;
+    try {
+        text = fs.readFileSync(file, 'utf8');
+    } catch (error) {
+        if (error?.code === 'ENOENT') return { path: file, cycle: null, error: null };
+        return { path: file, cycle: null, error: String(error?.message ?? error) };
+    }
+    try {
+        const parsed = JSON.parse(text);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            return { path: file, cycle: null, error: 'the cycle record is not an object' };
+        }
+        if (!String(parsed.cycle_id ?? '').trim()) {
+            return { path: file, cycle: null, error: 'the cycle record carries no cycle_id' };
+        }
+        return { path: file, cycle: parsed, error: null };
+    } catch (error) {
+        return { path: file, cycle: null, error: String(error?.message ?? error) };
+    }
+}
+
+// A clock a few minutes behind the record still belongs to the same cycle.
+const SETTLEMENT_CYCLE_SKEW_MS = 5 * 60 * 1000;
+const DEFAULT_SETTLEMENT_CYCLE_MS = 5 * 60 * 1000;
+
+/**
+ * The settlement cycle this run belongs to.
+ *
+ * A cycle has to outlive the process that started it: the aggregate per-cycle
+ * cap lives in memory, so a crash-loop or a supervisor restart would otherwise
+ * begin a fresh cycle budget each time and the cap would bound nothing. The
+ * record is written before any batch is approved and names the cycle id and the
+ * window it stays open for. A run that starts inside an open window keeps that
+ * cycle's id; the budget it has already spent is the claims stamped with the
+ * same `cycle_id`, so the caller rebuilds it from the store instead of trusting
+ * a counter. Once the window ends — or the cycle is marked complete by
+ * `completeSettlementCycle` — the next run starts a new cycle with a fresh
+ * budget.
+ *
+ * A record that cannot be read, or cannot be written, throws: it is the only
+ * memory that this cycle's budget was already spent, so refusing to settle is
+ * the safe answer to a file the daemon cannot understand.
+ */
+export function openSettlementCycle(root = process.cwd(), { env = process.env, intervalMs, now = new Date() } = {}) {
+    const at = now instanceof Date ? now : new Date(now);
+    if (!Number.isFinite(at.getTime())) throw new Error('the settlement cycle needs a valid time');
+    const configured = Number(intervalMs);
+    const durationMs = Number.isFinite(configured) && configured > 0 ? configured : DEFAULT_SETTLEMENT_CYCLE_MS;
+
+    const read = readSettlementCycle(root, { env });
+    const current = read.cycle;
+    // A finished cycle does not lend its budget to the next run, even when that
+    // run lands inside the old window: back-to-back cycles each get their own
+    // cap. Only a record still open — a run that was interrupted mid-cycle — is
+    // joined, so a crash-loop is throttled while normal cycles are not.
+    if (current && !current.completed_at) {
+        const startedMs = Date.parse(current.started_at ?? '');
+        const endsMs = Date.parse(current.ends_at ?? '');
+        const inWindow = Number.isFinite(startedMs) && Number.isFinite(endsMs) &&
+            startedMs <= endsMs &&
+            at.getTime() < endsMs &&
+            at.getTime() >= startedMs - SETTLEMENT_CYCLE_SKEW_MS;
+        if (inWindow) {
+            return {
+                cycle_id: String(current.cycle_id),
+                started_at: current.started_at,
+                ends_at: current.ends_at,
+                path: read.path
+            };
+        }
+    }
+
+    // No usable record: either none was ever written, or the one there cannot
+    // be read. A new cycle is only safe in the first case.
+    if (read.error) {
+        throw new Error(
+            `the settlement cycle record at ${read.path} cannot be read (${read.error}); ` +
+            'refusing to start a cycle whose budget is unknown'
+        );
+    }
+    const startMs = at.getTime();
+    const startedAt = new Date(startMs);
+    const record = {
+        version: 1,
+        cycle_id: `CYCLE_${startedAt.toISOString()}_${crypto.randomUUID().slice(0, 8)}`,
+        started_at: startedAt.toISOString(),
+        ends_at: new Date(startMs + durationMs).toISOString()
+    };
+    try {
+        fs.mkdirSync(path.dirname(read.path), { recursive: true });
+        writeJsonPlainAtomic(read.path, record);
+    } catch (error) {
+        throw new Error(
+            `the settlement cycle record at ${read.path} cannot be written (${error?.message ?? error}); ` +
+            'a cycle budget that cannot be persisted would reset on the next restart'
+        );
+    }
+    return { ...record, path: read.path };
+}
+
+/**
+ * Mark the cycle a run was given as finished.
+ *
+ * The window alone cannot tell a restart from the next scheduled cycle: both
+ * can land inside it. A completed marker is what separates them. A cycle that
+ * reaches its end writes one, so the next run opens a new cycle and keeps its
+ * own budget; a run that dies before this leaves the record open, and the next
+ * run joins it — so a crash-loop keeps spending the same cycle's budget instead
+ * of getting a fresh one per restart.
+ *
+ * A missing record, or one naming another cycle, is left alone: this run did
+ * not own it. A write that fails is returned, never thrown — a cycle that may
+ * already have paid must not fail over its own bookkeeping, and an unmarked
+ * record only makes the next run more conservative.
+ */
+export function completeSettlementCycle(root = process.cwd(), { env = process.env, cycleId = null, now = new Date() } = {}) {
+    const at = now instanceof Date ? now : new Date(now);
+    const read = readSettlementCycle(root, { env });
+    if (read.error) return { completed: false, reason: 'record_unreadable', error: read.error };
+    if (!read.cycle) return { completed: false, reason: 'record_missing', error: null };
+    if (!cycleId || String(read.cycle.cycle_id) !== String(cycleId)) {
+        return { completed: false, reason: 'cycle_changed', error: null };
+    }
+    try {
+        writeJsonPlainAtomic(read.path, { ...read.cycle, completed_at: at.toISOString() });
+    } catch (error) {
+        return { completed: false, reason: 'record_unwritable', error: String(error?.message ?? error) };
+    }
+    return { completed: true, path: read.path, cycle_id: String(read.cycle.cycle_id) };
+}
+
 /**
  * The published budget snapshot. A missing file is `snapshot: null` with no
  * error; one that cannot be parsed, or that carries no budget, is an error the
@@ -144,7 +299,12 @@ export function settlementHealthSummary(read, { now = new Date() } = {}) {
         pid: null,
         age_ms: null,
         stale_after_ms: null,
-        currencies: []
+        currencies: [],
+        cycle_id: null,
+        day: null,
+        // An older snapshot has no field: an unreadable cap setting is then
+        // unknown, not clean, and the daemon republishes on its next cycle.
+        aggregate_approval_cap_issues: []
     };
     if (!read?.snapshot) {
         return { ...base, status: read?.error ? 'unreadable' : 'missing' };
@@ -173,13 +333,24 @@ export function settlementHealthSummary(read, { now = new Date() } = {}) {
         status,
         at: snapshot.at ?? null,
         pid: snapshot.pid ?? null,
+        cycle_id: snapshot.cycle_id ?? null,
+        day: snapshot.day ?? null,
         age_ms: ageMs,
         stale_after_ms: staleAfterMs,
         currencies: (snapshot.auto_approval_budget || []).map(entry => ({
             currency: entry?.currency ?? null,
             cycle: figure(entry?.cycle),
             day: figure(entry?.day)
-        }))
+        })),
+        aggregate_approval_cap_issues: Array.isArray(snapshot.aggregate_approval_cap_issues)
+            ? snapshot.aggregate_approval_cap_issues.map(issue => ({
+                name: issue?.name ?? null,
+                kind: issue?.kind ?? null,
+                currency: issue?.currency ?? null,
+                value: issue?.value ?? null,
+                issue: issue?.issue ?? null
+            }))
+            : []
     };
 }
 
@@ -251,7 +422,62 @@ function acquirePayoutClaimLock(file, { env = process.env } = {}) {
     }
 }
 
-/** Claims whose money may already have moved. */
+/**
+ * A claim the daemon approved by itself, with the fields the budget uses, or
+ * null when it does not count.
+ *
+ * Only the daemon writes claims, so one without an approval marker was written
+ * by the daemon too — including every claim written before the field existed.
+ * Counting it as auto-approved closes the first-day gap where those claims
+ * would be invisible and the day cap exceeded; a human-approved claim says so
+ * explicitly.
+ */
+function autoApprovedClaim(claim) {
+    const approval = claim?.approval;
+    if (approval && approval !== 'auto') return null;
+    const currency = normalizeCurrency(claim?.currency);
+    const amount = Number(claim?.amount);
+    if (!currency || !Number.isFinite(amount) || amount <= 0) return null;
+    const claimedAt = String(claim?.claimed_at ?? claim?.created_at ?? '');
+    return { currency, amount, claimedAt, claimedMs: Date.parse(claimedAt) };
+}
+
+/** A moment as milliseconds, or null when none was given. */
+function asMs(value) {
+    if (value === null || value === undefined) return null;
+    return Date.parse(value instanceof Date ? value.toISOString() : value);
+}
+
+/**
+ * What the daemon approved by itself, per currency, from its payout claims.
+ *
+ * One definition for the two readers that have to agree: the daemon builds the
+ * cycle's budget from it, and the audit compares that published budget with it.
+ * A claim counts from the moment it is written — before the rail is called —
+ * because by then the request may already have left. `day` counts a UTC date,
+ * the cycle counts claims stamped with `cycleId`, and `asOf` ignores claims
+ * written after a moment, so a snapshot can be checked against the store as it
+ * stood when the snapshot was taken.
+ */
+export function autoApprovedTotals(claims = [], { day = null, cycleId = null, asOf = null } = {}) {
+    const cutoffMs = asMs(asOf);
+    const totals = { day: new Map(), cycle: new Map() };
+    for (const claim of claims ?? []) {
+        const approved = autoApprovedClaim(claim);
+        if (!approved) continue;
+        // A claim that cannot be dated may have been written after the snapshot,
+        // so it is not counted against it.
+        if (cutoffMs !== null && (!Number.isFinite(approved.claimedMs) || approved.claimedMs > cutoffMs)) continue;
+        if (day && approved.claimedAt.startsWith(String(day))) {
+            totals.day.set(approved.currency, (totals.day.get(approved.currency) ?? 0) + approved.amount);
+        }
+        if (cycleId && String(claim?.cycle_id ?? '') === String(cycleId)) {
+            totals.cycle.set(approved.currency, (totals.cycle.get(approved.currency) ?? 0) + approved.amount);
+        }
+    }
+    return totals;
+}
+
 export function openPayoutClaims(claims = []) {
     return (Array.isArray(claims) ? claims : []).filter(claim => OPEN_STATUSES.has(claim?.status));
 }

@@ -17,6 +17,7 @@ import { probeVerdictHint } from './webhook-probe.mjs';
 import { storefrontVerdictHint } from './storefront-probe.mjs';
 import { isCompensationReversal, readLedgerRecords } from '../real/ledger/reversals.mjs';
 import {
+    autoApprovedTotals,
     exportedClaimsAwaitingConfirmation,
     openPayoutClaims,
     payoutClaimStorePath,
@@ -57,6 +58,10 @@ export const DEFAULT_STALL_DAYS = 7;
 export const DEFAULT_EXPORT_CONFIRM_DAYS = 3;
 export const DEFAULT_SILENCE_BUDGET_HOURS = 24;
 export const DEFAULT_REVERSAL_WINDOW_DAYS = 30;
+// Two figures for the same money can differ by float noise when the amounts are
+// summed in another order; half a cent is not a disagreement about what the
+// daemon approved.
+const BUDGET_MISMATCH_TOLERANCE = 0.005;
 
 export const FINDING_CATALOG = {
     LOOP_HEARTBEAT_MISSING: {
@@ -305,6 +310,45 @@ export const FINDING_CATALOG = {
         verification: 'The currency has room left for the day, or its held batches are approved, and the next audit reports no SETTLEMENT_AUTO_APPROVAL_EXHAUSTED finding.',
         owner_action: 'Approve the held batches that are legitimate and review whether the day cap matches the currency\'s expected volume.',
         sla_hours: 24
+    },
+    SETTLEMENT_APPROVAL_CAP_INVALID: {
+        domain: 'revenue',
+        severity: 'high',
+        title: 'An aggregate auto-approval cap cannot be used as configured',
+        impact: 'The daemon reads `AUTO_APPROVE_CYCLE_CAP` / `AUTO_APPROVE_DAY_CAP` (or a `_<CCY>` form) to bound what it pays without a human. A value that is not a non-negative number used to be treated as absent, so the cap silently became the derived default — one batch ceiling per cycle, five per day — and the daemon kept approving money under a figure nobody configured. It now approves none in that window instead, so batches wait for manual approval until the variable is fixed.',
+        containment: 'Do not approve the waiting batches in bulk to drain the queue, and do not replace the value with a guess: confirm what the window should spend before setting it.',
+        obligation: 'Set each named variable to the figure the operator intends, or to 0 to disable auto-approval in that window deliberately.',
+        remedy: 'Read the variable, its value and the currency and window in the evidence. Fix the number (a comma, a currency symbol or a stray unit makes it invalid), or remove the variable to return to the derived cap. The daemon does not fall back by itself: that fallback is what used to approve under the default.',
+        mitigation: 'The daemon reports each unusable cap at startup (`FINDING SETTLEMENT_APPROVAL_CAP_INVALID`) and publishes it in its health snapshot; the audit raises it from that snapshot on a host where nobody reads the daemon console.',
+        verification: 'The published snapshot carries no issue for the variable, its budget shows a non-zero cap for the currency, and the next audit reports no SETTLEMENT_APPROVAL_CAP_INVALID finding.',
+        owner_action: 'Correct the named `AUTO_APPROVE_*_CAP` variable on the settlement host, restart the daemon, and confirm the snapshot carries the intended figure.',
+        sla_hours: 4
+    },
+    SETTLEMENT_AUTO_APPROVAL_DISABLED: {
+        domain: 'revenue',
+        severity: 'medium',
+        title: 'Auto-approval is switched off by a zero aggregate cap',
+        impact: 'A `...=0` used to be ignored and the derived default took its place, so an operator who set 0 to stop automatic payouts got the opposite. It is now honoured: the daemon approves no batch in that currency and window, and every batch waits for manual approval. Nothing is lost and nothing pays by itself until it is raised, so a queue that looks idle is the only sign.',
+        containment: 'Do not raise the cap to clear a queue without checking that the waiting batches are the ones the ledger should have produced.',
+        obligation: 'Confirm the disable is intended and keep approving by hand, or restore a figure that matches the volume the daemon may pay itself.',
+        remedy: 'Read the variable, currency and window in the evidence. If auto-approval should stay off, leave it and approve legitimate batches through the operator path; otherwise raise the variable or remove it to use the derived cap (one batch ceiling per cycle, five per day).',
+        mitigation: 'Reported at daemon startup (`FINDING SETTLEMENT_AUTO_APPROVAL_DISABLED`), published in the health snapshot beside the per-currency budget, and raised by the audit from that snapshot.',
+        verification: 'Either the variable is removed or positive and the budget shows room, or the batches waiting under it have been approved deliberately; the next audit reports no SETTLEMENT_AUTO_APPROVAL_DISABLED finding.',
+        owner_action: 'Decide whether the daemon should pay by itself in that currency, and set the cap accordingly.',
+        sla_hours: 24
+    },
+    SETTLEMENT_BUDGET_MISMATCH: {
+        domain: 'revenue',
+        severity: 'high',
+        title: 'The published auto-approval budget disagrees with the claim store',
+        impact: 'The per-cycle and per-day caps are enforced against the budget the daemon publishes, and that budget has to be the sum of the claims it wrote. A total published above the store spends budget on money no claim agrees with, so legitimate batches are held; one published below it lets the cap approve more than the operator configured. Either way the figure being enforced is not reproducible from the store.',
+        containment: 'Do not raise a cap to make a held batch fit while the two disagree: the budget, not the cap, is what is in question.',
+        obligation: 'Reconcile the published figures with the claims they should count, and correct whichever is wrong.',
+        remedy: 'Read the currency, the window and both figures in the evidence. A published total above the store usually means an approval counted before its claim was written (the gross before a re-plan, a batch a check refused) or a claim removed or edited behind the daemon; one below it means a claim the daemon wrote is missing from its total, which a restart rebuilds from the store. Confirm the claims in the store are the ones the ledger should have produced, let the next cycle republish, and if the store itself is wrong reconcile it with the provider first.',
+        mitigation: 'The daemon records an approval only once its claim is written and publishes the claims-derived totals every cycle; the audit rebuilds the same totals from the store as of the snapshot time and reports any figure that differs.',
+        verification: 'A fresh snapshot\'s cycle and day totals equal the claim store\'s auto-approved totals for the same cycle id and UTC day, and the next audit reports no SETTLEMENT_BUDGET_MISMATCH finding.',
+        owner_action: 'Compare the listed figures with the claims in the payout claim store and correct the one that is wrong before changing any cap.',
+        sla_hours: 12
     },
     SETTLEMENT_EVIDENCE_UNBOUND: {
         domain: 'revenue',
@@ -1599,6 +1643,13 @@ export function detectSilentFailures({
     // settlement host has and a fresh CI checkout does not — so no tick reports
     // an unwatched daemon. An injected snapshot is an explicit check, so it is
     // used as given.
+    // The claim store is read before the snapshot is judged, because the
+    // snapshot's budget is checked against it below and the claim findings need
+    // the same read.
+    const payoutClaimStore = payoutClaims === undefined
+        ? readPayoutClaims(root, { env })
+        : payoutClaims;
+
     const healthRead = settlementHealth !== undefined
         ? settlementHealth
         : (fs.existsSync(payoutClaimStorePath(root, env)) ? readSettlementHealth(root, { env }) : null);
@@ -1659,6 +1710,71 @@ export function detectSilentFailures({
                 );
             }
         }
+
+        // The aggregate caps decide what the daemon pays without a human. A
+        // snapshot that publishes a value it could not use is reported here,
+        // because the startup line exists only on a host nobody is watching.
+        for (const issue of health.aggregate_approval_cap_issues) {
+            const disabled = issue.issue === 'disabled';
+            const window = issue.kind === 'day' ? 'UTC day' : 'cycle';
+            const detail = disabled
+                ? `${issue.name}=0 turns auto-approval off for ${issue.currency}: the daemon approves no ${issue.currency} batch this ${window}, and every batch waits for manual approval. Raise the variable, or remove it to use the derived cap.`
+                : `${issue.name}="${issue.value}" is not a non-negative number, so the daemon approves no ${issue.currency} batch this ${window} instead of falling back to the derived cap, which would approve money nobody configured.`;
+            add(
+                disabled ? 'SETTLEMENT_AUTO_APPROVAL_DISABLED' : 'SETTLEMENT_APPROVAL_CAP_INVALID',
+                detail,
+                { ...healthEvidence, cap_config: issue }
+            );
+        }
+
+        // The published budget is the daemon's own arithmetic over its claims.
+        // A process that counted an approval it never claimed — the gross
+        // before a re-plan, a batch a check refused — or a store whose claims
+        // were removed behind it leaves the two disagreeing, and the cap is
+        // enforced on a figure nobody can reproduce from the store. Only a
+        // current snapshot is checked: an old one is already reported as stale,
+        // and comparing it with today's claims would report the age twice.
+        if (health.status === 'fresh' && !payoutClaimStore.error) {
+            // The keys are the snapshot's own: the cycle it names, and the UTC
+            // day its figures were counted on. A snapshot written before the
+            // day was published used its own timestamp's date, so that is the
+            // fallback for one.
+            const expected = autoApprovedTotals(payoutClaimStore.claims || [], {
+                day: health.day ?? String(health.at ?? '').slice(0, 10),
+                cycleId: health.cycle_id,
+                asOf: health.at
+            });
+            // A cycle figure can only be rebuilt when the snapshot names the
+            // cycle its claims carry; without one, the day figure is compared
+            // alone rather than a total nothing can corroborate.
+            const windows = health.cycle_id ? ['cycle', 'day'] : ['day'];
+            const mismatches = [];
+            for (const entry of health.currencies) {
+                for (const window of windows) {
+                    const published = Number(entry[window]?.approved ?? 0);
+                    const claimed = expected[window].get(entry.currency) ?? 0;
+                    if (Math.abs(published - claimed) <= BUDGET_MISMATCH_TOLERANCE) continue;
+                    mismatches.push({
+                        currency: entry.currency,
+                        window,
+                        published,
+                        claim_store: round(claimed, 6),
+                        difference: round(published - claimed, 6)
+                    });
+                }
+            }
+            if (mismatches.length) {
+                const detail = mismatches
+                    .map(row => `${row.currency} ${row.window}: published ${row.published}, claim store ${row.claim_store}`)
+                    .join('; ');
+                add(
+                    'SETTLEMENT_BUDGET_MISMATCH',
+                    `The daemon's published auto-approval budget disagrees with its claim store for ${mismatches.length} figure(s): ${detail}. ` +
+                        'The cap holds batches against the snapshot, so until the two agree it is bounding an amount the claims do not support.',
+                    { ...healthEvidence, cycle_id: health.cycle_id, mismatches }
+                );
+            }
+        }
     }
 
     // A claim the daemon could not reconcile is money whose fate is unknown: the
@@ -1666,9 +1782,6 @@ export function detectSilentFailures({
     // daemon withholds those rows rather than pay twice. The claim store is the
     // state, so closing the claim (provider payout items or an owner
     // confirmation) removes the finding.
-    const payoutClaimStore = payoutClaims === undefined
-        ? readPayoutClaims(root, { env })
-        : payoutClaims;
     const openClaims = openPayoutClaims(payoutClaimStore.claims || []).map(claim => {
         const claimedMs = Date.parse(claim.claimed_at || '');
         return {

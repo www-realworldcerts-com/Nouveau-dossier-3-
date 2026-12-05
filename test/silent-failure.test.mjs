@@ -1212,6 +1212,142 @@ test('a stale or exhausted daemon budget is a finding, read from the published f
     assert.equal(unchecked.evidence.settlement_health, null, 'the audit says it did not look');
 });
 
+test('an unusable aggregate cap published by the daemon is a finding of its own', () => {
+    const root = tempRoot();
+    const store = path.join(root, 'data', 'financial', 'payout-claims.json');
+    const health = path.join(root, 'data', 'financial', 'daemon-health.json');
+    fs.mkdirSync(path.dirname(store), { recursive: true });
+    fs.writeFileSync(store, JSON.stringify({ version: 1, claims: [] }));
+    fs.writeFileSync(health, JSON.stringify({
+        at: new Date(NOW.getTime() - 60000).toISOString(),
+        pid: 42,
+        stale_after_ms: 3600000,
+        auto_approval_budget: [],
+        aggregate_approval_cap_issues: [
+            { name: 'AUTO_APPROVE_CYCLE_CAP', kind: 'cycle', currency: 'USD', value: '2,500', issue: 'invalid' },
+            { name: 'AUTO_APPROVE_DAY_CAP', kind: 'day', currency: 'USD', value: '0', issue: 'disabled' }
+        ]
+    }));
+
+    const { findings } = detectSilentFailures({ root, env: {}, now: NOW, ...cleanOptions() });
+    const codes = findings.map(finding => finding.code);
+
+    const invalid = findings.find(finding => finding.code === 'SETTLEMENT_APPROVAL_CAP_INVALID');
+    assert.ok(invalid, codes.join(', '));
+    assert.equal(invalid.severity, 'high');
+    assert.match(invalid.detail, /AUTO_APPROVE_CYCLE_CAP="2,500"/);
+    assert.match(invalid.detail, /falling back to the derived cap/);
+    assert.equal(invalid.evidence.cap_config.currency, 'USD');
+
+    const disabled = findings.find(finding => finding.code === 'SETTLEMENT_AUTO_APPROVAL_DISABLED');
+    assert.ok(disabled, 'a zero cap is surfaced too, not only parsed values');
+    assert.equal(disabled.severity, 'medium');
+    assert.match(disabled.detail, /AUTO_APPROVE_DAY_CAP=0 turns auto-approval off for USD/);
+
+    assert.ok(!codes.includes('SETTLEMENT_DAEMON_STALE'), 'the snapshot is fresh');
+
+    // The same snapshot with the caps left alone raises neither.
+    fs.writeFileSync(health, JSON.stringify({
+        at: new Date(NOW.getTime() - 60000).toISOString(),
+        pid: 42,
+        stale_after_ms: 3600000,
+        auto_approval_budget: [],
+        aggregate_approval_cap_issues: []
+    }));
+    const clean = detectSilentFailures({ root, env: {}, now: NOW, ...cleanOptions() });
+    assert.ok(!clean.findings.some(finding => finding.code === 'SETTLEMENT_APPROVAL_CAP_INVALID'));
+    assert.ok(!clean.findings.some(finding => finding.code === 'SETTLEMENT_AUTO_APPROVAL_DISABLED'));
+});
+
+test('a published budget that disagrees with the claim store is a finding', () => {
+    const root = tempRoot();
+    const store = path.join(root, 'data', 'financial', 'payout-claims.json');
+    const health = path.join(root, 'data', 'financial', 'daemon-health.json');
+    fs.mkdirSync(path.dirname(store), { recursive: true });
+    const claim = (amount, claimedAt, cycleId = 'CYCLE_TEST_1') => ({
+        batch_id: `BATCH_PAYONEER_aaaaaaaaaaaaaaaaaaaaaa${amount === 37 ? '01' : '02'}`,
+        rail: 'PAYONEER',
+        revenue_event_ids: [`evt-budget-${amount}`],
+        amount,
+        currency: 'USD',
+        status: 'closed',
+        approval: 'auto',
+        cycle_id: cycleId,
+        claimed_at: claimedAt
+    });
+    fs.writeFileSync(store, JSON.stringify({
+        version: 1,
+        claims: [
+            // 37 was approved before the snapshot; the 19 in the same cycle
+            // was claimed after it and must not be counted against it.
+            claim(37, new Date(NOW.getTime() - 120000).toISOString()),
+            claim(19, new Date(NOW.getTime() + 5000).toISOString())
+        ]
+    }));
+
+    const publish = (approved, cycleId = 'CYCLE_TEST_1', day = null) => fs.writeFileSync(health, JSON.stringify({
+        at: new Date(NOW.getTime() - 60000).toISOString(),
+        pid: 42,
+        stale_after_ms: 3600000,
+        cycle_id: cycleId,
+        ...(day ? { day } : {}),
+        auto_approval_budget: [{
+            currency: 'USD',
+            cycle: { approved, cap: 100, remaining: 100 - approved },
+            day: { approved, cap: 500, remaining: 500 - approved }
+        }]
+    }));
+    const audit = () => detectSilentFailures({ root, env: {}, now: NOW, ...cleanOptions() });
+
+    // The bug this guards against: the daemon counted the gross it scanned, so
+    // the published total is above what the claims say was approved.
+    publish(44);
+    let findings = audit().findings;
+    const mismatch = findings.find(finding => finding.code === 'SETTLEMENT_BUDGET_MISMATCH');
+    assert.ok(mismatch, findings.map(finding => finding.code).join(', '));
+    assert.equal(mismatch.severity, 'high');
+    assert.match(mismatch.detail, /USD cycle: published 44, claim store 37/);
+    assert.equal(mismatch.evidence.mismatches.length, 2, 'the cycle and the day figures are both checked');
+    assert.deepEqual(
+        mismatch.evidence.mismatches.map(row => [row.window, row.published, row.claim_store, row.difference]),
+        [['cycle', 44, 37, 7], ['day', 44, 37, 7]]
+    );
+    assert.equal(mismatch.evidence.cycle_id, 'CYCLE_TEST_1');
+
+    // The figures the claims support, as of the snapshot, are clean: the claim
+    // written after the snapshot is not counted against it.
+    publish(37);
+    findings = audit().findings;
+    assert.ok(!findings.some(finding => finding.code === 'SETTLEMENT_BUDGET_MISMATCH'),
+        findings.map(finding => finding.code).join(', '));
+
+    // A snapshot whose cycle id does not match the claims has no cycle figure
+    // they can support.
+    publish(37, 'CYCLE_TEST_OTHER');
+    findings = audit().findings;
+    const cycleOnly = findings.find(finding => finding.code === 'SETTLEMENT_BUDGET_MISMATCH');
+    assert.ok(cycleOnly, 'a cycle total no claim belongs to is reported');
+    assert.deepEqual(
+        cycleOnly.evidence.mismatches.map(row => row.window),
+        ['cycle'],
+        'the day figure still agrees, so only the cycle is reported'
+    );
+
+    // The day is the one the snapshot names, not the date in its timestamp: a
+    // figure counted for the previous UTC day is compared with that day's
+    // claims, which is what the daemon counted.
+    publish(37, 'CYCLE_TEST_1', '2026-11-10');
+    findings = audit().findings;
+    const dayOnly = findings.find(finding => finding.code === 'SETTLEMENT_BUDGET_MISMATCH');
+    assert.ok(dayOnly, 'a day figure keyed on another date is reported');
+    assert.deepEqual(
+        dayOnly.evidence.mismatches.map(row => [row.window, row.published, row.claim_store]),
+        [['day', 37, 0]],
+        'the cycle figure still agrees, so only the day is reported'
+    );
+});
+
+
 test('a hold left by the late-refund re-check is explained by its catalog entry', () => {
     const { findings } = detectSilentFailures({
         now: NOW,

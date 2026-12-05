@@ -9,9 +9,16 @@ import { fileURLToPath } from 'node:url';
 import { latchEmergencyStop } from '../src/financial/settlement-emergency-stop.mjs';
 
 import { startStub } from '../scripts/lib/http-stub.mjs';
-import { releasedPayoutAttempts, resolvePayoutClaim } from '../src/financial/payout-claims.mjs';
+import {
+    completeSettlementCycle,
+    openSettlementCycle,
+    readSettlementCycle,
+    releasedPayoutAttempts,
+    resolvePayoutClaim,
+    settlementCyclePath
+} from '../src/financial/payout-claims.mjs';
 import { openSettlementBlocks, readSettlementBlocks } from '../src/resilience/settlement-blocks.mjs';
-import { FINDING_CATALOG } from '../src/resilience/silent-failure.mjs';
+import { FINDING_CATALOG, detectSilentFailures } from '../src/resilience/silent-failure.mjs';
 import { OWNER_ACCOUNTS } from '../src/owner-directive.mjs';
 import { EvidenceIntegrityChain } from '../src/real/evidence-integrity.mjs';
 import { MoneyMovedGate } from '../src/real/money-moved-gate.mjs';
@@ -175,9 +182,22 @@ function csvText() {
     return exportFiles().map(name => fs.readFileSync(path.join(exportsDir, name), 'utf8')).join('\n');
 }
 
-/** The claim store is the daemon's only memory that a payout may have left. */
+/**
+ * A clean host: no claims, and a finished cycle record. The record matters as
+ * much as the empty store — a test that seeds a claim starts a new cycle rather
+ * than joining the record a previous test left open.
+ */
 function resetClaims() {
     fs.rmSync(claimStore, { force: true });
+    const cycleFile = settlementCyclePath(process.cwd());
+    fs.mkdirSync(path.dirname(cycleFile), { recursive: true });
+    fs.writeFileSync(cycleFile, JSON.stringify({
+        version: 1,
+        cycle_id: `CYCLE_TEST_${Date.now()}`,
+        started_at: new Date(Date.now() - 120_000).toISOString(),
+        ends_at: new Date(Date.now() - 60_000).toISOString(),
+        completed_at: new Date(Date.now() - 60_000).toISOString()
+    }));
 }
 
 function claims() {
@@ -462,6 +482,70 @@ test('a currency with no ceiling has no auto-approved budget', () => {
     assert.equal(daemon.getAggregateApprovalCap('day', 'EUR'), 0);
 });
 
+test('a zero aggregate cap disables auto-approval instead of becoming the default', async () => {
+    await withEnvVars({ AUTO_APPROVE_CYCLE_CAP: '0', AUTO_APPROVE_DAY_CAP: '0' }, async () => {
+        assert.equal(daemon.getAggregateApprovalCap('cycle', 'USD'), 0);
+        assert.equal(daemon.getAggregateApprovalCap('day', 'USD'), 0);
+
+        assert.deepEqual(
+            daemon.aggregateApprovalCapIssues(process.env).map(issue => [issue.name, issue.issue]),
+            [
+                ['AUTO_APPROVE_CYCLE_CAP', 'disabled'],
+                ['AUTO_APPROVE_DAY_CAP', 'disabled']
+            ],
+            'the zero is surfaced, not treated as an absent variable'
+        );
+
+        const held = daemon.aggregateApprovalHold({ currency: 'USD', amount: 19 });
+        assert.equal(held?.reason, 'CYCLE_PAYOUT_CAP_REACHED', 'nothing is approved by itself');
+        assert.equal(held?.cap, 0);
+    });
+});
+
+test('an unparseable aggregate cap is reported and approves nothing, never the default', async () => {
+    await withEnvVars({ AUTO_APPROVE_CYCLE_CAP: '2,500', AUTO_APPROVE_DAY_CAP: '-1' }, async () => {
+        assert.equal(daemon.getAggregateApprovalCap('cycle', 'USD'), 0);
+        assert.equal(daemon.getAggregateApprovalCap('day', 'USD'), 0);
+        assert.equal(daemon.aggregateApprovalHold({ currency: 'USD', amount: 19 })?.cap, 0);
+
+        const issues = daemon.aggregateApprovalCapIssues(process.env);
+        assert.deepEqual(
+            issues.map(issue => [issue.name, issue.value, issue.issue]),
+            [
+                ['AUTO_APPROVE_CYCLE_CAP', '2,500', 'invalid'],
+                ['AUTO_APPROVE_DAY_CAP', '-1', 'invalid']
+            ]
+        );
+
+        const lines = [];
+        const reported = daemon.reportAggregateApprovalCapConfig({
+            stderr: { write: chunk => lines.push(String(chunk)) }
+        });
+        assert.equal(reported.length, 2);
+        assert.match(lines[0], /^FINDING SETTLEMENT_APPROVAL_CAP_INVALID \[high\] AUTO_APPROVE_CYCLE_CAP="2,500"/);
+        assert.match(lines[0], /does not fall back to the derived cycle cap/);
+        assert.match(lines.join(''), /AUTO_APPROVE_DAY_CAP="-1"/);
+    });
+
+    // A zero is its own finding: it is a decision, not a typo.
+    await withEnvVars({ AUTO_APPROVE_CYCLE_CAP: '0', AUTO_APPROVE_DAY_CAP: '100' }, async () => {
+        const lines = [];
+        daemon.reportAggregateApprovalCapConfig({ stderr: { write: chunk => lines.push(String(chunk)) } });
+        assert.equal(lines.length, 1);
+        assert.match(lines[0], /^FINDING SETTLEMENT_AUTO_APPROVAL_DISABLED \[medium\] AUTO_APPROVE_CYCLE_CAP=0/);
+    });
+});
+
+test('an unset cap still derives from the currency ceiling', async () => {
+    await withEnvVars({ AUTO_APPROVE_CYCLE_CAP: undefined, AUTO_APPROVE_DAY_CAP: undefined }, async () => {
+        const cycleCap = daemon.getAggregateApprovalCap('cycle', 'USD');
+        const dayCap = daemon.getAggregateApprovalCap('day', 'USD');
+        assert.ok(cycleCap > 0, 'the derived cycle cap is the per-batch ceiling');
+        assert.equal(dayCap, cycleCap * 5);
+        assert.deepEqual(daemon.aggregateApprovalCapIssues(process.env), []);
+    });
+});
+
 test('a cycle that would approve above its aggregate cap records the hold and pays nothing', async () => {
     resetStop();
     resetClaims();
@@ -641,6 +725,120 @@ test('a transfer a human approved does not spend the daemon\'s day budget', asyn
     assert.equal(auto?.amount, 19);
 });
 
+test('a run that joins an open cycle spends the budget its claims already carry', async () => {
+    resetStop();
+    resetClaims();
+    fs.rmSync(exportsDir, { recursive: true, force: true });
+    fs.mkdirSync(exportsDir, { recursive: true });
+
+    // A cycle a previous process opened and did not finish: its record is still
+    // inside its window, and it already approved 40 USD that the restart must
+    // count. Nothing of that process is in memory here.
+    const cycleFile = settlementCyclePath(process.cwd());
+    fs.mkdirSync(path.dirname(cycleFile), { recursive: true });
+    const cycleId = 'CYCLE_RESTART_TEST_0001';
+    fs.writeFileSync(cycleFile, JSON.stringify({
+        version: 1,
+        cycle_id: cycleId,
+        started_at: hoursAgo(0.05),
+        ends_at: new Date(Date.now() + 3_600_000).toISOString(),
+        interval_ms: 60_000
+    }));
+    writeClaims([
+        claimRecord({
+            batch_id: 'BATCH_PAYONEER_ffffffffffffffffffffff01',
+            revenue_event_ids: ['evt-restart-earlier'],
+            amount: 40,
+            currency: 'USD',
+            status: 'closed',
+            approval: 'auto',
+            cycle_id: cycleId,
+            claimed_at: hoursAgo(0.04)
+        })
+    ]);
+    writeEvents([revenueEvent('evt-restart-1', 19)]);
+
+    await withEnvVars({ AUTO_APPROVE_CYCLE_CAP: '50', AUTO_APPROVE_DAY_CAP: '100000' }, async () => {
+        await daemon.performSettlementCycle();
+    });
+
+    assert.equal(readEvents()[0].status, 'VERIFIED', 'the restart does not get a fresh cycle budget');
+    assert.deepEqual(claims().map(claim => claim.batch_id), ['BATCH_PAYONEER_ffffffffffffffffffffff01'],
+        'the held batch claims nothing');
+    const line = readSettlementBlocks(process.cwd(), { env: process.env }).records
+        .filter(entry => entry.reason === 'CYCLE_PAYOUT_CAP_REACHED')
+        .at(-1);
+    assert.equal(line?.outcome, 'held');
+    assert.equal(line?.cap, 50);
+    assert.equal(line?.approved_so_far, 40, 'the spent budget is read from the claim store, not from memory');
+});
+
+
+test('an approved batch is stamped with the cycle it was approved in', async () => {
+    resetStop();
+    resetClaims();
+    fs.rmSync(exportsDir, { recursive: true, force: true });
+    fs.mkdirSync(exportsDir, { recursive: true });
+    writeEvents([revenueEvent('evt-cycle-stamp-1', 19)]);
+
+    await withEnvVars({ AUTO_APPROVE_CYCLE_CAP: '1000', AUTO_APPROVE_DAY_CAP: '1000' }, async () => {
+        await daemon.performSettlementCycle();
+    });
+
+    const [claimed] = claims();
+    const record = readSettlementCycle(process.cwd());
+    assert.ok(record.cycle?.cycle_id, 'the cycle record is what a restart reads');
+    assert.equal(claimed.cycle_id, record.cycle.cycle_id,
+        'the claim names the cycle, so its budget can be rebuilt');
+    assert.ok(record.cycle.completed_at, 'a finished cycle is marked, so the next run is not throttled');
+
+    // The snapshot names the same keys the audit will rebuild the figures
+    // from: the cycle, and the UTC day the day total counts.
+    const snapshot = JSON.parse(fs.readFileSync(path.join(path.dirname(claimStore), 'daemon-health.json'), 'utf8'));
+    assert.equal(snapshot.cycle_id, record.cycle.cycle_id);
+    assert.equal(snapshot.day, claimed.claimed_at.slice(0, 10));
+});
+
+test('the cycle record is joined inside its window and rotated after it', () => {
+    const env = { SETTLEMENT_CYCLE_FILE: path.join(tmp, 'cycle-window.json') };
+    const first = openSettlementCycle(tmp, { env, intervalMs: 60_000, now: new Date('2026-12-05T10:00:00.000Z') });
+    assert.match(first.cycle_id, /^CYCLE_/);
+
+    // A restart seconds later belongs to the same cycle: same id, same budget.
+    const joined = openSettlementCycle(tmp, { env, intervalMs: 60_000, now: new Date('2026-12-05T10:00:10.000Z') });
+    assert.equal(joined.cycle_id, first.cycle_id);
+    assert.equal(joined.started_at, first.started_at, 'the window start is the one the first run wrote');
+
+    // After the window the next run is a new cycle with a fresh cap.
+    const next = openSettlementCycle(tmp, { env, intervalMs: 60_000, now: new Date('2026-12-05T10:01:01.000Z') });
+    assert.notEqual(next.cycle_id, first.cycle_id);
+
+    // A cycle that finished is not joined, even inside its own window: the next
+    // run gets its own budget, which is what separates a restart from the next
+    // scheduled cycle.
+    assert.equal(
+        completeSettlementCycle(tmp, { env, cycleId: next.cycle_id, now: new Date('2026-12-05T10:01:10.000Z') }).completed,
+        true
+    );
+    assert.ok(readSettlementCycle(tmp, { env }).cycle.completed_at);
+    const afterFinish = openSettlementCycle(tmp, { env, intervalMs: 60_000, now: new Date('2026-12-05T10:01:20.000Z') });
+    assert.notEqual(afterFinish.cycle_id, next.cycle_id, 'a completed cycle is not joined');
+
+    // Completing a cycle the record no longer names is refused instead of
+    // stamping the current one.
+    const stale = completeSettlementCycle(tmp, { env, cycleId: 'CYCLE_NOT_THIS_ONE', now: new Date('2026-12-05T10:01:30.000Z') });
+    assert.deepEqual({ completed: stale.completed, reason: stale.reason }, { completed: false, reason: 'cycle_changed' });
+    assert.equal(readSettlementCycle(tmp, { env }).cycle.completed_at, undefined);
+
+    // A record that cannot be read fails the cycle closed instead of silently
+    // becoming a new cycle — the reset this exists to prevent.
+    fs.writeFileSync(env.SETTLEMENT_CYCLE_FILE, '{not json');
+    assert.throws(
+        () => openSettlementCycle(tmp, { env, intervalMs: 60_000, now: new Date('2026-12-05T10:02:00.000Z') }),
+        /cannot be read/
+    );
+});
+
 test('health reports the auto-approved budget the cap holds against', async () => {
     resetStop();
     resetClaims();
@@ -658,6 +856,7 @@ test('health reports the auto-approved budget the cap holds against', async () =
         })
     ]);
     writeEvents([revenueEvent('evt-budget-1', 19)]);
+    const healthFile = path.join(path.dirname(claimStore), 'daemon-health.json');
     const budget = () => daemon.getDaemonHealth()
         .auto_approval_budget.find(entry => entry.currency === 'USD');
 
@@ -672,6 +871,7 @@ test('health reports the auto-approved budget the cap holds against', async () =
         assert.equal(usd.day.approved, 59, 'the earlier auto-approved claim plus this cycle');
         assert.equal(usd.day.cap, 100);
         assert.equal(usd.day.remaining, 41);
+        const firstCycleId = JSON.parse(fs.readFileSync(healthFile, 'utf8')).cycle_id;
 
         // A batch that no longer fits is held, and the total the hold reports
         // as already approved is the day figure health reported: one number.
@@ -686,9 +886,17 @@ test('health reports the auto-approved budget the cap holds against', async () =
         assert.equal(line?.cap, usd.day.cap);
 
         usd = budget();
-        assert.equal(usd.cycle.approved, 0, 'the cycle that held everything approved nothing');
+        // The first cycle finished, so the second opened its own cycle and its
+        // own budget even though it began inside the first window; the batch it
+        // held adds nothing.
+        assert.equal(usd.cycle.approved, 0, 'a finished cycle does not spend the next one');
         assert.equal(usd.cycle.remaining, 100);
         assert.equal(usd.day.approved, 59, 'a held batch adds nothing to the day');
+        assert.notEqual(
+            JSON.parse(fs.readFileSync(healthFile, 'utf8')).cycle_id,
+            firstCycleId,
+            'the next run is a new cycle, not a join'
+        );
 
         process.env.AUTO_APPROVE_DAY_CAP = '50';
         assert.equal(budget().day.remaining, 0, 'a cap below today\'s approvals leaves no room');
@@ -710,7 +918,10 @@ test('the budget is published to a file an operator can read out-of-process', as
             currency: 'USD',
             status: 'closed',
             approval: 'auto',
-            claimed_at: new Date().toISOString()
+            // Before this cycle opens: the window counts a claim dated at or
+            // after its start, and a claim written in the same millisecond as
+            // the record would be ambiguous.
+            claimed_at: new Date(Date.now() - 1000).toISOString()
         })
     ]);
     writeEvents([revenueEvent('evt-health-1', 19)]);
@@ -742,7 +953,68 @@ test('the budget is published to a file an operator can read out-of-process', as
         assert.equal(
             snapshot.auto_approval_budget.find(entry => entry.currency === 'USD').cycle.approved,
             0,
-            'a cycle that approved nothing publishes the room the next one starts with'
+            'a finished cycle gives the next run its own budget'
+        );
+    });
+});
+
+test('the audit finds no budget disagreement in the snapshot a cycle wrote itself', async () => {
+    resetStop();
+    resetClaims();
+    fs.rmSync(exportsDir, { recursive: true, force: true });
+    fs.mkdirSync(exportsDir, { recursive: true });
+    // Two rails in one cycle, so both the cycle and the day figures are more
+    // than a single batch's amount.
+    writeEvents([
+        revenueEvent('evt-e2e-budget-1', 19),
+        revenueEvent('evt-e2e-budget-2', 2500, {
+            verification_proof: {
+                type: 'paypal_capture',
+                psp_id: '5O190127TN364715H',
+                amount: 2500,
+                currency: 'USD',
+                timestamp: hoursAgo(48)
+            }
+        })
+    ]);
+
+    await withEnvVars({ AUTO_APPROVE_CYCLE_CAP: '3000', AUTO_APPROVE_DAY_CAP: '3000' }, async () => {
+        await daemon.performSettlementCycle();
+
+        // The snapshot is the one the cycle wrote, not one built here, and the
+        // audit is given no claim store or snapshot of its own: it reads these
+        // files from the paths the daemon and the audit share.
+        const healthFile = path.join(path.dirname(claimStore), 'daemon-health.json');
+        const snapshot = JSON.parse(fs.readFileSync(healthFile, 'utf8'));
+        const usd = snapshot.auto_approval_budget.find(entry => entry.currency === 'USD');
+        assert.equal(usd.cycle.approved, 2519);
+        assert.equal(usd.day.approved, 2519);
+        assert.equal(claims().length, 2, 'both batches were claimed');
+
+        const audit = () => detectSilentFailures({ root: process.cwd(), env: process.env, now: new Date() });
+        const result = audit();
+        assert.equal(result.evidence.settlement_health?.path, healthFile,
+            'the audit looked at the snapshot the cycle wrote');
+        assert.ok(result.evidence.settlement_health.budget);
+        const mismatch = result.findings.find(finding => finding.code === 'SETTLEMENT_BUDGET_MISMATCH');
+        assert.equal(mismatch, undefined,
+            `published budget and claim store disagree: ${JSON.stringify(mismatch?.evidence?.mismatches)}`);
+
+        // A figure the store does not support is reported from this same file,
+        // which is what makes the clean result above meaningful.
+        fs.writeFileSync(healthFile, JSON.stringify({
+            ...snapshot,
+            auto_approval_budget: [{
+                currency: 'USD',
+                cycle: { approved: 9999, cap: 3000, remaining: 0 },
+                day: { approved: 9999, cap: 3000, remaining: 0 }
+            }]
+        }));
+        const tampered = audit().findings.find(finding => finding.code === 'SETTLEMENT_BUDGET_MISMATCH');
+        assert.ok(tampered, 'the audit reads this snapshot, not a cached copy');
+        assert.deepEqual(
+            tampered.evidence.mismatches.map(row => [row.window, row.published, row.claim_store]),
+            [['cycle', 9999, 2519], ['day', 9999, 2519]]
         );
     });
 });
@@ -1895,6 +2167,13 @@ test('a refund that lands after the batch scan re-prices its row and pays the re
     assert.deepEqual(claim.revenue_event_ids.slice().sort(),
         ['evt-replan-refunded', 'evt-replan-untouched']);
     assert.equal(claim.amount, 37, 'the claim covers what was paid, not what was scanned');
+
+    // The budget is spent by what the claim covers: 12 + 25, not the scanned
+    // 19 + 25. Counting the gross published a total no claim agreed with.
+    const snapshot = JSON.parse(fs.readFileSync(path.join(path.dirname(claimStore), 'daemon-health.json'), 'utf8'));
+    const usd = snapshot.auto_approval_budget.find(entry => entry.currency === 'USD');
+    assert.equal(usd.cycle.approved, 37, 'the cycle budget is the claimed amount');
+    assert.equal(usd.day.approved, 37, 'and so is the day budget');
 });
 
 test('a capture its refunds now cover is dropped and the rest of the batch is paid', async () => {
@@ -1944,6 +2223,11 @@ test('a capture its refunds now cover is dropped and the rest of the batch is pa
     assert.equal(claim.status, 'closed');
     assert.deepEqual(claim.revenue_event_ids, ['evt-replan-kept']);
     assert.equal(claim.amount, 25);
+
+    // The dropped row was never claimed, so it spends none of the budget.
+    const snapshot = JSON.parse(fs.readFileSync(path.join(path.dirname(claimStore), 'daemon-health.json'), 'utf8'));
+    const usd = snapshot.auto_approval_budget.find(entry => entry.currency === 'USD');
+    assert.equal(usd.cycle.approved, 25, 'the budget counts the claim, not the scanned batch');
 });
 
 test('the batch a re-plan rebuilt is checked against the owner directive before it is claimed', async () => {

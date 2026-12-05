@@ -44,11 +44,14 @@ import {
   readEmergencyStop
 } from './src/financial/settlement-emergency-stop.mjs';
 import {
+  autoApprovedTotals as claimAutoApprovedTotals,
   claimPayoutBatch,
   claimedRevenueEventIds,
+  completeSettlementCycle,
   confirmPayoutBatch,
   exportedClaimsAwaitingConfirmation,
   openPayoutClaims,
+  openSettlementCycle,
   payoutClaimStorePath,
   readPayoutClaims,
   settlementHealthPath,
@@ -242,25 +245,122 @@ export function getCurrentAutoApproveThreshold(currency = 'USD') {
   return value;
 }
 
+const AGGREGATE_APPROVAL_CAP_BASE = {
+  cycle: 'AUTO_APPROVE_CYCLE_CAP',
+  day: 'AUTO_APPROVE_DAY_CAP'
+};
+
+/**
+ * The variable an aggregate cap is read from: the currency's `_<CCY>` form when
+ * that is set, otherwise the base one for USD (and only that one elsewhere).
+ * Reading the scoped form for USD too means `AUTO_APPROVE_CYCLE_CAP_USD` is
+ * either honoured or reported, never quietly ignored beside the base name.
+ */
+function aggregateApprovalCapName(kind, code, env = process.env) {
+  const base = AGGREGATE_APPROVAL_CAP_BASE[kind] ?? AGGREGATE_APPROVAL_CAP_BASE.cycle;
+  const scoped = `${base}_${code}`;
+  if (env?.[scoped] !== undefined) return scoped;
+  return code === 'USD' ? base : scoped;
+}
+
+/**
+ * One aggregate cap as the operator wrote it, or null when it is not set.
+ *
+ * `0` is a figure, not an absent one: it says the daemon may approve nothing by
+ * itself in that window, which is how auto-approval is turned off. Any other
+ * value that is not a non-negative number keeps the cap at 0 as well, with the
+ * reason returned as `issue` — the daemon refuses rather than quietly using the
+ * derived default, because that default approves money nobody chose.
+ */
+function aggregateApprovalCapSetting(kind, code, env = process.env) {
+  if (!code) return null;
+  const name = aggregateApprovalCapName(kind, code, env);
+  const raw = env?.[name];
+  if (raw === undefined || raw === null) return null;
+  const text = String(raw).trim();
+  const value = Number(text);
+  const setting = { name, kind, currency: code, value: text, cap: 0, issue: null };
+  if (text === '' || !Number.isFinite(value) || value < 0) {
+    return { ...setting, issue: 'invalid' };
+  }
+  if (value === 0) return { ...setting, issue: 'disabled' };
+  return { ...setting, cap: value };
+}
+
 /**
  * The most this daemon may auto-approve by itself in one currency.
  *
  * `kind` is `cycle` (one settlement cycle) or `day` (one UTC day). An explicit
  * `AUTO_APPROVE_CYCLE_CAP` / `AUTO_APPROVE_DAY_CAP` (or the `_<CCY>` form for
- * another currency) wins; otherwise the cap scales from that currency's own
- * per-batch ceiling — one ceiling-sized batch per cycle, five per day — so the
- * bound follows the deployment tier without another knob and is never compared
- * across currencies. A currency with no ceiling has no auto-approved budget:
- * the daemon already holds its batches at the ceiling check, before this one.
+ * any currency, USD included) wins; otherwise the cap scales from that
+ * currency's own per-batch ceiling — one ceiling-sized batch per cycle, five per
+ * day — so the bound follows the deployment tier without another knob and is
+ * never compared across currencies. A currency with no ceiling has no
+ * auto-approved budget: the daemon already holds its batches at the ceiling
+ * check, before this one.
+ *
+ * A configured value that is not a non-negative number yields 0, not the
+ * derived default: an operator who sets 0 to stop auto-approval must not get
+ * the opposite, and a typo must not approve money nobody configured.
  */
 export function getAggregateApprovalCap(kind, currency = 'USD') {
   const code = normalizeCurrency(currency);
+  const setting = aggregateApprovalCapSetting(kind, code);
+  if (setting) return setting.cap;
   const ceiling = code ? Number(getCurrentAutoApproveThreshold(code)) : 0;
-  const baseName = kind === 'day' ? 'AUTO_APPROVE_DAY_CAP' : 'AUTO_APPROVE_CYCLE_CAP';
-  const configured = Number(process.env[code === 'USD' ? baseName : `${baseName}_${code}`]);
-  if (Number.isFinite(configured) && configured > 0) return configured;
   if (!Number.isFinite(ceiling) || ceiling <= 0) return 0;
   return kind === 'day' ? ceiling * 5 : ceiling;
+}
+
+/**
+ * Every configured aggregate cap the daemon cannot use as written.
+ *
+ * Both cases used to be silent: a value that did not parse was treated as
+ * absent and became the derived default, and `0` fell through the same way, so
+ * an operator who set 0 to disable auto-approval got the opposite. Only the
+ * variables the daemon actually reads are examined — a `_<CCY>` form that a
+ * more specific setting shadows is not reported as if it were in force.
+ */
+export function aggregateApprovalCapIssues(env = process.env) {
+  const issues = [];
+  for (const name of Object.keys(env ?? {})) {
+    const match = /^AUTO_APPROVE_(CYCLE|DAY)_CAP(?:_([A-Za-z0-9]+))?$/.exec(String(name));
+    if (!match) continue;
+    const kind = match[1].toLowerCase();
+    const currency = normalizeCurrency(match[2] ?? 'USD');
+    const setting = aggregateApprovalCapSetting(kind, currency, env);
+    if (!setting?.issue || setting.name !== name) continue;
+    issues.push(setting);
+  }
+  return issues.sort((a, b) => a.name.localeCompare(b.name));
+}
+
+const AGGREGATE_APPROVAL_CAP_FINDINGS = {
+  invalid: { code: 'SETTLEMENT_APPROVAL_CAP_INVALID', severity: 'high' },
+  disabled: { code: 'SETTLEMENT_AUTO_APPROVAL_DISABLED', severity: 'medium' }
+};
+
+/**
+ * Reports the configured aggregate caps the daemon cannot use as written.
+ *
+ * Run at startup, so the operator sees it in the process log rather than only
+ * as batches that never move. The same issues are published in the daemon's
+ * health snapshot, because a finding that exists only on the settlement host's
+ * console is exactly the silent failure this repository keeps closing.
+ * Returns the issues so a caller can report them in its own words too.
+ */
+export function reportAggregateApprovalCapConfig({ env = process.env, stderr = process.stderr } = {}) {
+  const issues = aggregateApprovalCapIssues(env);
+  for (const issue of issues) {
+    const finding = AGGREGATE_APPROVAL_CAP_FINDINGS[issue.issue];
+    if (!finding) continue;
+    const window = issue.kind === 'day' ? 'UTC day' : 'cycle';
+    const message = issue.issue === 'invalid'
+      ? `${issue.name}="${issue.value}" is not a non-negative number, so the daemon approves no ${issue.currency} batch this ${window}. It does not fall back to the derived ${issue.kind} cap: that default approves money the operator did not choose. Fix the value, or set it to 0 to disable auto-approval on purpose.`
+      : `${issue.name}=0 disables auto-approval for ${issue.currency}: no ${issue.currency} batch is approved by the daemon this ${window}, and every batch waits for manual approval. Remove the variable to use the derived cap again.`;
+    stderr.write(`FINDING ${finding.code} [${finding.severity}] ${message}\n`);
+  }
+  return issues;
 }
 
 /** Amounts this close are the same money when a cap is compared. */
@@ -350,13 +450,37 @@ class SettlementState {
     // Auto-approved money this cycle, and the day's total read when the cycle
     // started. Both bound what the daemon may pay by itself; see the
     // aggregate caps in `aggregateApprovalHold`.
+    //
+    // `cycleApproved` counts only what this process approved; `cycleBaseline`
+    // is what the same cycle's claims already carry when a restart joins a
+    // cycle that is still open. The two are kept apart because the day total
+    // read at cycle start already includes the baseline, so adding it again
+    // would count the same money twice against the day cap.
+    this.cycleId = null;
+    // The UTC day the day figure is keyed on. Published in the snapshot, so a
+    // reader does not have to derive it from the snapshot's own timestamp.
+    this.budgetDay = null;
     this.cycleApproved = new Map();
+    this.cycleBaseline = new Map();
     this.dayApproved = new Map();
+    // Approvals this process made whose claim is dated `budgetDay`. A claim
+    // written just after midnight belongs to the next day and is counted when
+    // the next cycle reads the store, so the published day figure is exactly
+    // the claims the store dates that day.
+    this.dayApprovedRun = new Map();
   }
 
-  beginHoldCycle() {
+  /**
+   * Start a cycle's holds and budget. `cycleId` names the persisted cycle this
+   * run belongs to and `approved` is what its claims already spent, so a
+   * restart continues the cycle instead of granting a fresh cap.
+   */
+  beginHoldCycle({ cycleId = null, approved = null } = {}) {
     this.held.clear();
+    this.cycleId = cycleId ? String(cycleId) : null;
+    this.cycleBaseline = approved instanceof Map ? new Map(approved) : new Map();
     this.cycleApproved.clear();
+    this.dayApprovedRun.clear();
     this.holdCycle = true;
   }
 
@@ -376,25 +500,38 @@ class SettlementState {
   }
 
   /** The day's auto-approved totals read from the claim store at cycle start. */
-  setDayApprovals(totals) {
+  setDayApprovals(totals, day = null) {
     this.dayApproved = totals instanceof Map ? new Map(totals) : new Map();
+    this.budgetDay = day ? String(day) : null;
   }
 
   approvedThisCycle(currency) {
-    return this.cycleApproved.get(String(currency ?? '').toUpperCase()) ?? 0;
+    const code = String(currency ?? '').toUpperCase();
+    return (this.cycleBaseline.get(code) ?? 0) + (this.cycleApproved.get(code) ?? 0);
   }
 
   approvedToday(currency) {
     const code = String(currency ?? '').toUpperCase();
-    return (this.dayApproved.get(code) ?? 0) + this.approvedThisCycle(code);
+    // The day total read at cycle start already includes `cycleBaseline`.
+    return (this.dayApproved.get(code) ?? 0) + (this.dayApprovedRun.get(code) ?? 0);
   }
 
-  /** Count a batch the daemon approved by itself against this cycle's cap. */
-  recordAutoApproval(currency, amount) {
+  /**
+   * Count a batch the daemon approved by itself against this cycle's cap, and
+   * against the day when its claim is dated the day the day figure counts.
+   * The claim's own timestamp is what the audit will filter the store by, so
+   * using it here is what keeps the two figures equal.
+   */
+  recordAutoApproval(currency, amount, claimedAt = null) {
     const code = String(currency ?? '').toUpperCase();
     const value = Number(amount);
     if (!code || !Number.isFinite(value) || value <= 0) return;
-    this.cycleApproved.set(code, this.approvedThisCycle(code) + value);
+    // Only the run map: `approvedThisCycle` already adds the baseline, so
+    // storing the sum back into it would count the cycle's earlier approvals
+    // again on every batch.
+    this.cycleApproved.set(code, (this.cycleApproved.get(code) ?? 0) + value);
+    if (this.budgetDay && claimedAt && !String(claimedAt).startsWith(this.budgetDay)) return;
+    this.dayApprovedRun.set(code, (this.dayApprovedRun.get(code) ?? 0) + value);
   }
 
   markCheck() {
@@ -483,40 +620,34 @@ function reportSettlementFailure(error, meta) {
 }
 
 /**
- * What this daemon auto-approved earlier today, per currency.
+ * What the daemon auto-approved earlier today, and already in this cycle, per
+ * currency.
  *
  * Read from the payout claims rather than kept in memory: a restart, a second
- * process and a duplicated queue all have to count against the same day, and a
- * total that lived only in this process would reset with the process it is
- * meant to bound. A claim counts from the moment it is written — before the
- * rail is called — because by then the request may already have left.
+ * process and a duplicated queue all have to count against the same day and the
+ * same cycle, and a total that lived only in this process would reset with the
+ * process it is meant to bound. A claim counts from the moment it is written —
+ * before the rail is called — because by then the request may already have
+ * left.
+ *
+ * The cycle total is what makes a restart safe for the per-cycle cap. The cycle
+ * id comes from the persisted cycle record (`openSettlementCycle`), and each
+ * claim is stamped with it, so a process that joins a cycle in progress spends
+ * the budget its predecessor already approved instead of a fresh one. Claims
+ * written before the field existed carry no cycle id and cannot be attributed
+ * to a cycle; they still count against the day.
  */
-function autoApprovedToday() {
+function readAutoApprovedTotals(cycleId, day) {
   const store = readPayoutClaims(process.cwd());
   if (store.error) {
     // The cycle's claim reconciliation already refuses to pay on an unreadable
     // store; a read that fails here is reported as the cycle failure it is,
     // never as an empty day that approves everything.
-    throw new Error(`today's auto-approved total is unknown: the payout claims could not be read (${store.error})`);
+    throw new Error(`the auto-approved totals are unknown: the payout claims could not be read (${store.error})`);
   }
-  const day = new Date().toISOString().slice(0, 10);
-  const totals = new Map();
-  for (const claim of store.claims ?? []) {
-    // Only the daemon writes claims, so one without an approval marker was
-    // written by the daemon too — including every claim written before the
-    // field existed. Counting it as auto-approved closes the first-day gap
-    // where those claims would be invisible and the day cap exceeded; a
-    // human-approved claim says so explicitly.
-    const approval = claim?.approval;
-    if (approval && approval !== 'auto') continue;
-    const claimedAt = String(claim?.claimed_at ?? claim?.created_at ?? '');
-    if (!claimedAt.startsWith(day)) continue;
-    const currency = normalizeCurrency(claim?.currency);
-    const amount = Number(claim?.amount);
-    if (!currency || !Number.isFinite(amount) || amount <= 0) continue;
-    totals.set(currency, (totals.get(currency) ?? 0) + amount);
-  }
-  return totals;
+  // The counting itself is shared with the audit, which checks the published
+  // budget against the same claims; two definitions would let them disagree.
+  return claimAutoApprovedTotals(store.claims ?? [], { day, cycleId });
 }
 
 // ============================================================================
@@ -657,15 +788,27 @@ export async function performSettlementCycle({
     const readyEvents = (await fetchReadyForSettlement({ entity: revenueEntity }))
       .filter(event => !claims.claimedEventIds.has(String(event.id)));
 
-    // The day's auto-approved total is read once per cycle, before the cycle is
-    // marked as one that read its claims: a read that fails leaves no budget
-    // for the finally to publish as if it were the day's.
-    state.setDayApprovals(autoApprovedToday());
+    // The cycle this run belongs to. A run that starts inside an open cycle
+    // window joins it, so a crash-loop or a supervisor restart continues the
+    // cycle budget instead of approving a fresh one each time; its spent budget
+    // is the claims stamped with the same cycle id. A record that cannot be
+    // read or written throws, which fails the cycle closed.
+    const cycle = openSettlementCycle(process.cwd(), { intervalMs: CONFIG.CHECK_INTERVAL_MS });
+
+    // The day's and the cycle's auto-approved totals are read once per cycle,
+    // before the cycle is marked as one that read its claims: a read that fails
+    // leaves no budget for the finally to publish as if it were the day's.
+    // The day the day figure is keyed on: read once, so the baseline and the
+    // claims this cycle writes are counted against the same UTC date, and the
+    // snapshot can publish that date instead of a reader deriving it.
+    const day = new Date().toISOString().slice(0, 10);
+    const approved = readAutoApprovedTotals(cycle.cycle_id, day);
+    state.setDayApprovals(approved.day, day);
 
     // From here the cycle knows the queue, so the holds it records replace the
     // previous cycle's set. A cycle that fails before this leaves old holds
     // untouched: it did not decide anything about the revenue.
-    state.beginHoldCycle();
+    state.beginHoldCycle({ cycleId: cycle.cycle_id, approved: approved.cycle });
 
     if (readyEvents.length === 0) {
       console.log('✅ No events ready for settlement');
@@ -713,6 +856,18 @@ export async function performSettlementCycle({
       // that failed before that leaves the previous file (and its `at`) alone
       // instead of publishing a budget it never checked.
       writeDaemonHealth();
+      // The cycle's pass is finished, so the next run opens a new budget even
+      // when it starts inside this window — normal back-to-back cycles keep
+      // their own cap. A run that dies before this leaves the record open and
+      // the next one joins it, which is what keeps a crash-loop throttled.
+      const completed = completeSettlementCycle(process.cwd(), { cycleId: state.cycleId });
+      if (!completed.completed) {
+        const message =
+          `the settlement cycle ${state.cycleId ?? '(unknown)'} could not be marked complete ` +
+          `(${completed.error ?? completed.reason}); the next run will join this cycle's budget`;
+        console.error(`❌ ${message}`);
+        state.addError(new Error(message));
+      }
       state.endHoldCycle();
     }
 
@@ -1412,7 +1567,9 @@ async function processRailBatch(rail, events, currency, base44Client = null, own
       return; // Wait for manual approval
     }
     console.log(`✅ Auto-approving batch (${totalAmount.toFixed(2)} ${batch.currency})`);
-    state.recordAutoApproval(batch.currency, totalAmount);
+    // The batch's amount is not final yet: the re-check below can re-price a
+    // row or drop it, and the budget is spent by what is actually claimed. The
+    // approval is recorded once the claim is written, not here.
     await approveBatch(batch.batch_id);
   } else {
     holdBatchForApproval(batch, totalAmount, `the batch is above the ${currentThreshold} ${batch.currency} auto-approve ceiling`);
@@ -1530,7 +1687,10 @@ async function processRailBatch(rail, events, currency, base44Client = null, own
     currency: batch.currency,
     // The day's aggregate cap counts only what the daemon approved by itself;
     // a transfer a human approved is their decision, not this budget's.
-    approval: 'auto'
+    approval: 'auto',
+    // The cycle this approval was made in, so the per-cycle cap can be rebuilt
+    // from the store when a restart joins the same cycle.
+    cycle_id: state.cycleId ?? undefined
   });
   if (!claim.claimed) {
     const detail = claim.reason === 'already_claimed'
@@ -1538,6 +1698,14 @@ async function processRailBatch(rail, events, currency, base44Client = null, own
       : (claim.error ?? claim.reason);
     throw new Error(`PAYOUT_CLAIM_REFUSED: ${claim.reason}${detail ? ` (${detail})` : ''}`);
   }
+
+  // The budget is spent by the amount this claim actually covers — after the
+  // re-plan — because that is the money about to move. Recording the scanned
+  // gross here published an approved total larger than any claim agreed with,
+  // so the budget looked spent when it was not. A claim is the record of the
+  // approval, so this runs only once the claim exists: a refused claim or a
+  // re-plan that drops every row spends nothing.
+  state.recordAutoApproval(batch.currency, totalAmount, claim.claim?.claimed_at ?? null);
 
   // Step 7: Execute settlement
   let executionResult;
@@ -2196,8 +2364,10 @@ async function markEventsSettled(events, batchId, executionResult) {
  *
  * The figures are the ones `aggregateApprovalHold` compares, not a second
  * accounting: `cycle` is what the cycle in progress (or the one that just
- * ended) approved by itself, `day` is that plus the claim store's total read
- * when this process's cycle started, and both caps are the currency's current
+ * ended) approved by itself — including what its claims already carried if
+ * this process joined the cycle after a restart — `day` is the day's total plus
+ * what this process approved whose claim is dated that day, and both caps are
+ * the currency's current
  * ones — the same functions the cap calls. `remaining` is never negative: a cap
  * below today's approvals (a lowered setting on a restart) has no room left,
  * and how far a batch would go over is its own amount in the hold line.
@@ -2318,7 +2488,18 @@ function writeDaemonHealth() {
     // cover a slow batch; the hour floor keeps a tight interval from calling a
     // daemon that is still mid-cycle dead.
     stale_after_ms: Math.max(6 * CONFIG.CHECK_INTERVAL_MS, 60 * 60 * 1000),
-    auto_approval_budget: autoApprovalBudget()
+    // Which cycle the cycle figures belong to, so the audit can rebuild them
+    // from the claims stamped with the same id.
+    cycle_id: state.cycleId,
+    // The UTC date the day figures count, so the audit rebuilds them from the
+    // same day rather than from this snapshot's `at` (which can fall on the
+    // other side of midnight).
+    day: state.budgetDay,
+    auto_approval_budget: autoApprovalBudget(),
+    // A cap this process cannot use is not only a startup line: it is
+    // published so the audit raises it where nobody is watching the daemon's
+    // console.
+    aggregate_approval_cap_issues: aggregateApprovalCapIssues(process.env)
   };
   try {
     writeJsonPlainAtomic(file, snapshot);
@@ -2511,6 +2692,10 @@ export async function triggerManualSettlement() {
 // ============================================================================
 
 if (import.meta.url === pathToFileURL(process.argv[1]).href) {
+  // Every mode starts here, so an unusable aggregate cap is reported before
+  // any of them acts on it — including a single cycle or a dry run.
+  reportAggregateApprovalCapConfig();
+
   if (process.argv.includes('--clear-emergency-stop')) {
     const result = clearEmergencyStop(process.cwd());
     if (result.cleared) {

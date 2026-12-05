@@ -164,13 +164,70 @@ const DEFAULT_SETTLEMENT_CYCLE_MS = 5 * 60 * 1000;
  * A record that cannot be written still throws — a budget that cannot be
  * persisted would be forgotten on the next restart.
  */
+export const SETTLEMENT_CYCLE_LOCK_TIMEOUT_ENV = 'SETTLEMENT_CYCLE_LOCK_TIMEOUT_MS';
+export const SETTLEMENT_CYCLE_LOCK_STALE_ENV = 'SETTLEMENT_CYCLE_LOCK_STALE_MS';
+
+const DEFAULT_CYCLE_LOCK_TIMEOUT_MS = 5_000;
+const DEFAULT_CYCLE_LOCK_STALE_MS = 60_000;
+const CYCLE_LOCK_RETRY_MS = 25;
+const MAX_CYCLE_STALE_TAKEOVERS = 3;
+
+function acquireSettlementCycleLock(file, { env = process.env } = {}) {
+    const lockPath = `${file}.lock`;
+    const timeoutMs = lockNumber(env, SETTLEMENT_CYCLE_LOCK_TIMEOUT_ENV, DEFAULT_CYCLE_LOCK_TIMEOUT_MS);
+    const staleMs = lockNumber(env, SETTLEMENT_CYCLE_LOCK_STALE_ENV, DEFAULT_CYCLE_LOCK_STALE_MS);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const deadline = Date.now() + timeoutMs;
+    let takeovers = 0;
+    for (;;) {
+        try {
+            const fd = fs.openSync(lockPath, 'wx', 0o600);
+            try {
+                fs.writeSync(fd, JSON.stringify({ pid: process.pid, at: new Date().toISOString() }));
+                fs.fsyncSync(fd);
+            } finally {
+                fs.closeSync(fd);
+            }
+            return {
+                path: lockPath,
+                release() {
+                    try {
+                        fs.unlinkSync(lockPath);
+                    } catch {
+                        // A taken-over lock is already gone; nothing to release.
+                    }
+                }
+            };
+        } catch (error) {
+            if (error?.code !== 'EEXIST') throw error;
+            if (takeovers < MAX_CYCLE_STALE_TAKEOVERS && lockIsStale(lockPath, staleMs)) {
+                takeovers += 1;
+                try {
+                    fs.unlinkSync(lockPath);
+                } catch {
+                    // Another waiter took it over first; the create below decides.
+                }
+                continue;
+            }
+            if (Date.now() >= deadline) return null;
+            sleepSync(Math.min(CYCLE_LOCK_RETRY_MS, Math.max(1, deadline - Date.now())));
+        }
+    }
+}
+
 export function openSettlementCycle(root = process.cwd(), { env = process.env, intervalMs, now = new Date() } = {}) {
     const at = now instanceof Date ? now : new Date(now);
     if (!Number.isFinite(at.getTime())) throw new Error('the settlement cycle needs a valid time');
-    const configured = Number(intervalMs);
-    const durationMs = Number.isFinite(configured) && configured > 0 ? configured : DEFAULT_SETTLEMENT_CYCLE_MS;
 
-    const read = readSettlementCycle(root, { env });
+    const lock = acquireSettlementCycleLock(settlementCyclePath(root, env), { env });
+    if (!lock) {
+        throw new Error('the settlement cycle record could not be locked; refusing to open a cycle without exclusive access');
+    }
+    try {
+        const configured = Number(intervalMs);
+        const durationMs = Number.isFinite(configured) && configured > 0 ? configured : DEFAULT_SETTLEMENT_CYCLE_MS;
+
+        const read = readSettlementCycle(root, { env });
     const current = read.cycle;
     // A finished cycle does not lend its budget to the next run, even when that
     // run lands inside the old window: back-to-back cycles each get their own
@@ -241,7 +298,10 @@ export function openSettlementCycle(root = process.cwd(), { env = process.env, i
             'a cycle budget that cannot be persisted would reset on the next restart'
         );
     }
-    return { ...record, path: read.path, rebuilt };
+        return { ...record, path: read.path, rebuilt };
+    } finally {
+        lock.release();
+    }
 }
 
 /**
@@ -261,18 +321,24 @@ export function openSettlementCycle(root = process.cwd(), { env = process.env, i
  */
 export function completeSettlementCycle(root = process.cwd(), { env = process.env, cycleId = null, now = new Date() } = {}) {
     const at = now instanceof Date ? now : new Date(now);
-    const read = readSettlementCycle(root, { env });
-    if (read.error) return { completed: false, reason: 'record_unreadable', error: read.error };
-    if (!read.cycle) return { completed: false, reason: 'record_missing', error: null };
-    if (!cycleId || String(read.cycle.cycle_id) !== String(cycleId)) {
-        return { completed: false, reason: 'cycle_changed', error: null };
-    }
+    const lock = acquireSettlementCycleLock(settlementCyclePath(root, env), { env });
+    if (!lock) return { completed: false, reason: 'record_locked', error: 'the settlement cycle record could not be locked' };
     try {
-        writeJsonPlainAtomic(read.path, { ...read.cycle, completed_at: at.toISOString() });
-    } catch (error) {
-        return { completed: false, reason: 'record_unwritable', error: String(error?.message ?? error) };
+        const read = readSettlementCycle(root, { env });
+        if (read.error) return { completed: false, reason: 'record_unreadable', error: read.error };
+        if (!read.cycle) return { completed: false, reason: 'record_missing', error: null };
+        if (!cycleId || String(read.cycle.cycle_id) !== String(cycleId)) {
+            return { completed: false, reason: 'cycle_changed', error: null };
+        }
+        try {
+            writeJsonPlainAtomic(read.path, { ...read.cycle, completed_at: at.toISOString() });
+        } catch (error) {
+            return { completed: false, reason: 'record_unwritable', error: String(error?.message ?? error) };
+        }
+        return { completed: true, path: read.path, cycle_id: String(read.cycle.cycle_id) };
+    } finally {
+        lock.release();
     }
-    return { completed: true, path: read.path, cycle_id: String(read.cycle.cycle_id) };
 }
 
 /**

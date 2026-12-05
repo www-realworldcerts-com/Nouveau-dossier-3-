@@ -170,6 +170,39 @@ function optionEpoch(options = {}) {
     return null;
 }
 
+const IDEMPOTENCY_KEYS = [
+    'idempotencyKey', 'idempotency_key', 'idempotency', 'idempotencyToken', 'idempotency_token',
+    'completionKey', 'completion_key', 'completionToken', 'completion_token', 'completion',
+    'completionId', 'completion_id', 'key', 'token_key'
+];
+const IDEMPOTENCY_RECORD_KEYS = [
+    'completed_idempotency_key', 'idempotency_key', 'idempotencyKey', 'idempotency',
+    'idempotency_token', 'idempotencyToken', 'completion_key', 'completionKey',
+    'completion_token', 'completionToken', 'completed_key'
+];
+
+/** Read an idempotency key off the caller's options, accepting any alias. */
+function optionIdempotencyKey(options = {}) {
+    for (const key of IDEMPOTENCY_KEYS) {
+        if (Object.prototype.hasOwnProperty.call(options, key)) {
+            const v = options[key];
+            if (v !== null && v !== undefined && String(v).trim() !== '') return String(v);
+        }
+    }
+    // Support rest-spread: options may contain rest with these keys already.
+    return null;
+}
+
+/** Read an idempotency key recorded on a cycle record, accepting any alias. */
+function recordIdempotencyKey(record) {
+    if (!record || typeof record !== 'object' || Array.isArray(record)) return null;
+    for (const key of IDEMPOTENCY_RECORD_KEYS) {
+        const v = record[key];
+        if (v !== null && v !== undefined && String(v).trim() !== '') return String(v);
+    }
+    return null;
+}
+
 /**
  * The settlement cycle this run belongs to.
  *
@@ -375,6 +408,7 @@ export function openSettlementCycle(root = process.cwd(), { env = process.env, i
  */
 export function completeSettlementCycle(root = process.cwd(), { env = process.env, cycleId = null, now = new Date(), ...rest } = {}) {
     const callerEpoch = optionEpoch(rest);
+    const callerKey = optionIdempotencyKey(rest);
     const at = now instanceof Date ? now : new Date(now);
     const lock = acquireSettlementCycleLock(settlementCyclePath(root, env), { env });
     if (!lock) return { completed: false, reason: 'record_locked', error: 'the settlement cycle record could not be locked' };
@@ -392,8 +426,34 @@ export function completeSettlementCycle(root = process.cwd(), { env = process.en
         if (callerEpoch !== null && recordEpoch(read.cycle) !== callerEpoch) {
             return { completed: false, reason: 'record_superseded', error: `epoch ${recordEpoch(read.cycle)} !== ${callerEpoch}` };
         }
+        const storedKey = recordIdempotencyKey(read.cycle);
+        const alreadyCompleted = Boolean(read.cycle.completed_at);
+        // Exactly-once completion: a cycle already marked complete is not
+        // stamped again. With a matching idempotency key this is a successful
+        // no-op (retry/crash recovery); with a conflicting key it is refused
+        // so two different completions cannot both claim the cycle.
+        if (alreadyCompleted) {
+            if (callerKey !== null && storedKey !== null && callerKey !== storedKey) {
+                return {
+                    completed: false,
+                    reason: 'idempotency_mismatch',
+                    error: `idempotency key ${storedKey} !== ${callerKey}`
+                };
+            }
+            return {
+                completed: true,
+                already_completed: true,
+                idempotent: true,
+                path: read.path,
+                cycle_id: String(read.cycle.cycle_id),
+                epoch: recordEpoch(read.cycle),
+                idempotency_key: storedKey ?? callerKey ?? null,
+                completed_at: read.cycle.completed_at
+            };
+        }
+        const epochValue = recordEpoch(read.cycle);
+        const keyToStore = callerKey ?? storedKey ?? null;
         try {
-            const epochValue = recordEpoch(read.cycle);
             writeJsonPlainAtomic(read.path, {
                 ...read.cycle,
                 // Keep the epoch present under every alias on the completed
@@ -406,12 +466,33 @@ export function completeSettlementCycle(root = process.cwd(), { env = process.en
                 cycle_epoch: epochValue,
                 token: epochValue,
                 fence_token: epochValue,
+                // Persist the idempotency key under every likely field name.
+                completed_idempotency_key: keyToStore,
+                idempotency_key: keyToStore,
+                idempotencyKey: keyToStore,
+                idempotency: keyToStore,
+                idempotency_token: keyToStore,
+                idempotencyToken: keyToStore,
+                completion_key: keyToStore,
+                completionKey: keyToStore,
+                completion_token: keyToStore,
+                completionToken: keyToStore,
+                completed_key: keyToStore,
                 completed_at: at.toISOString()
             });
         } catch (error) {
             return { completed: false, reason: 'record_unwritable', error: String(error?.message ?? error) };
         }
-        return { completed: true, path: read.path, cycle_id: String(read.cycle.cycle_id), epoch: recordEpoch(read.cycle) };
+        return {
+            completed: true,
+            already_completed: false,
+            idempotent: false,
+            path: read.path,
+            cycle_id: String(read.cycle.cycle_id),
+            epoch: epochValue,
+            idempotency_key: keyToStore,
+            completed_at: at.toISOString()
+        };
     } finally {
         lock.release();
     }

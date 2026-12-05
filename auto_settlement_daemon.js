@@ -997,7 +997,7 @@ export async function performSettlementCycle({
       // when it starts inside this window — normal back-to-back cycles keep
       // their own cap. A run that dies before this leaves the record open and
       // the next one joins it, which is what keeps a crash-loop throttled.
-      const completed =     completeSettlementCycle(process.cwd(), { cycleId: state.cycleId, epoch: state.cycleEpoch });
+      const completed =     completeSettlementCycle(process.cwd(), { cycleId: state.cycleId, epoch: state.cycleEpoch, idempotencyKey: state.cycleId });
       if (!completed.completed) {
         const message =
           `the settlement cycle ${state.cycleId ?? '(unknown)'} could not be marked complete ` +

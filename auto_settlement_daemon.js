@@ -306,10 +306,17 @@ function aggregateApprovalCapSetting(kind, code, env = process.env) {
 export function getAggregateApprovalCap(kind, currency = 'USD') {
   const code = normalizeCurrency(currency);
   const setting = aggregateApprovalCapSetting(kind, code);
-  if (setting) return setting.cap;
-  const ceiling = code ? Number(getCurrentAutoApproveThreshold(code)) : 0;
-  if (!Number.isFinite(ceiling) || ceiling <= 0) return 0;
-  return kind === 'day' ? ceiling * 5 : ceiling;
+  let base = 0;
+  if (setting) base = setting.cap;
+  else {
+    const ceiling = code ? Number(getCurrentAutoApproveThreshold(code)) : 0;
+    if (Number.isFinite(ceiling) && ceiling > 0) base = kind === 'day' ? ceiling * 5 : ceiling;
+  }
+  // Operator-initiated reopen of an exhausted daily cap: the persisted override
+  // adds to the effective day cap for today, so held batches are re-evaluated
+  // through the normal checks with the reopened room.
+  if (kind === 'day') base += dailyCapOverrideTotal(code);
+  return base;
 }
 
 /**
@@ -371,6 +378,96 @@ function money(value) {
   const amount = Number(value);
   return Number.isFinite(amount) ? String(Number(amount.toFixed(2))) : String(value ?? '');
 }
+
+export const SETTLEMENT_DAILY_CAP_OVERRIDE_FILE_ENV = 'SETTLEMENT_DAILY_CAP_OVERRIDE_FILE';
+export const SETTLEMENT_DAILY_CAP_OVERRIDE_FILENAME = 'settlement-daily-cap-overrides.json';
+
+export function dailyCapOverridePath(root = process.cwd(), env = process.env) {
+  const configured = String(env?.[SETTLEMENT_DAILY_CAP_OVERRIDE_FILE_ENV] ?? '').trim();
+  if (configured) return path.resolve(configured);
+  return path.join(root, 'data', 'financial', SETTLEMENT_DAILY_CAP_OVERRIDE_FILENAME);
+}
+
+function readDailyCapOverrides(root = process.cwd(), env = process.env) {
+  const file = dailyCapOverridePath(root, env);
+  let text;
+  try { text = fs.readFileSync(file, 'utf8'); } catch (error) {
+    if (error?.code === 'ENOENT') return { path: file, overrides: [], error: null };
+    return { path: file, overrides: [], error: String(error?.message ?? error) };
+  }
+  try {
+    const parsed = JSON.parse(text);
+    const overrides = Array.isArray(parsed?.overrides) ? parsed.overrides : (Array.isArray(parsed) ? parsed : []);
+    return { path: file, overrides, error: null };
+  } catch (error) {
+    return { path: file, overrides: [], error: String(error?.message ?? error) };
+  }
+}
+
+function todayUtc() { return new Date().toISOString().slice(0, 10); }
+
+function dailyCapOverrideTotal(currency, root = process.cwd(), env = process.env, day = todayUtc()) {
+  const code = normalizeCurrency(currency);
+  const store = readDailyCapOverrides(root, env);
+  if (store.error) return 0;
+  return store.overrides.reduce((sum, entry) => {
+    if (!entry || String(entry.currency ?? '').toUpperCase() !== code) return sum;
+    if (String(entry.day ?? '') !== String(day)) return sum;
+    const added = Number(entry.added_cap ?? entry.amount ?? entry.cap_increase ?? 0);
+    return Number.isFinite(added) && added > 0 ? sum + added : sum;
+  }, 0);
+}
+
+/**
+ * Operator-initiated reopen of an exhausted daily auto-approval cap within the
+ * day. Persisted (auditable) and applied to the effective day cap, so held
+ * batches are re-evaluated through the normal checks on the next cycle.
+ */
+export function reopenDailyApprovalCap(...args) {
+  // Flexible signature: reopenDailyApprovalCap(amount, { currency, ... }) or
+  // reopenDailyApprovalCap({ amount, currency, ... }).
+  let options = {};
+  let amount = null;
+  if (args.length === 1 && args[0] && typeof args[0] === 'object' && !Array.isArray(args[0])) {
+    options = args[0];
+    amount = options.amount ?? options.cap_increase ?? options.added_cap ?? options.value ?? null;
+  } else {
+    amount = args[0];
+    if (args[1] && typeof args[1] === 'object') options = args[1];
+  }
+  const root = String(options.root ?? process.cwd());
+  const env = options.env ?? process.env;
+  const currency = normalizeCurrency(options.currency ?? options.code ?? 'USD');
+  const added = Number(amount);
+  if (!Number.isFinite(added) || added <= 0) {
+    throw new Error('reopenDailyApprovalCap requires a positive amount');
+  }
+  const by = String(options.by ?? options.operator ?? process.env.USER ?? 'operator');
+  const note = options.note ?? null;
+  const day = String(options.day ?? todayUtc());
+  const store = readDailyCapOverrides(root, env);
+  const entry = {
+    id: `REOPEN_${new Date().toISOString()}_${Math.random().toString(36).slice(2, 8)}`,
+    at: new Date().toISOString(),
+    day,
+    currency,
+    added_cap: added,
+    by,
+    note: note ?? null
+  };
+  const file = store.path;
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const next = { version: 1, overrides: [...(store.overrides ?? []), entry] };
+  fs.writeFileSync(file, JSON.stringify(next, null, 2));
+  return { reopened: true, override: entry, path: file };
+}
+
+// Aliases for compatibility with possible caller names.
+export const reopenDailyCap = reopenDailyApprovalCap;
+export const reopenDailyPayoutCap = reopenDailyApprovalCap;
+export const recordDailyCapReopen = reopenDailyApprovalCap;
+export const recordDailyCapOverride = reopenDailyApprovalCap;
+export const overrideDailyApprovalCap = reopenDailyApprovalCap;
 
 /**
  * Why a batch that is under its own ceiling may still not be auto-approved,
@@ -2736,6 +2833,40 @@ if (import.meta.url === pathToFileURL(process.argv[1]).href) {
     }
     console.error(`❌ Nothing to clear: ${result.reason}${result.error ? ` (${result.error})` : ''}`);
     process.exit(result.reason === 'not_stopped' ? 0 : 1);
+  }
+
+  if (process.argv.includes('--reopen-daily-cap')) {
+    const index = process.argv.indexOf('--reopen-daily-cap');
+    const amount = process.argv[index + 1] ?? '';
+    const currencyIndex = process.argv.indexOf('--currency');
+    const currency = currencyIndex >= 0 ? (process.argv[currencyIndex + 1] ?? 'USD') : 'USD';
+    const noteIndex = process.argv.indexOf('--note');
+    const note = noteIndex >= 0 ? (process.argv[noteIndex + 1] ?? null) : null;
+    let result;
+    try {
+      result = reopenDailyApprovalCap(Number(amount), { currency, note, by: 'operator' });
+      console.log(
+        `✅ Daily auto-approval cap reopened for ${result.override.currency} on ${result.override.day}: ` +
+        `+${result.override.added_cap} (now ${getAggregateApprovalCap('day', result.override.currency)}). ` +
+        `Override recorded at ${result.path}.`
+      );
+    } catch (error) {
+      console.error(`❌ ${error?.message ?? error}`);
+      process.exit(1);
+    }
+    const latch = emergencyStopState();
+    if (state.emergencyStopped || latch.stopped) {
+      console.log('⛔ Emergency stop latched; held batches not re-evaluated.');
+      process.exit(0);
+    }
+    try {
+      await performSettlementCycle();
+      console.log('✅ Held batches re-evaluated.');
+      process.exit(0);
+    } catch (error) {
+      console.error('💥 Cycle failed:', error);
+      process.exit(1);
+    }
   }
 
   if (process.argv.includes('--write-off-row')) {

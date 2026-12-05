@@ -49,6 +49,7 @@ import {
   autoApprovedTotals as claimAutoApprovedTotals,
   claimPayoutBatch,
   claimedRevenueEventIds,
+  claimSettlementCyclePayouts,
   completeSettlementCycle,
   confirmPayoutBatch,
   exportedClaimsAwaitingConfirmation,
@@ -958,6 +959,27 @@ export async function performSettlementCycle({
     const day = new Date().toISOString().slice(0, 10);
     const approved = readAutoApprovedTotals(cycle.cycle_id, day, cycle.started_at);
     state.setDayApprovals(approved.day, day);
+
+    // Before any payout runs, record and check a completion key for this cycle.
+    // A cycle that already carries one has already paid (or is paying) and is
+    // not paid again, so a crash-loop or a second process joining the open
+    // window cannot duplicate a payout. Epoch fencing is preserved.
+    const payoutClaim = claimSettlementCyclePayouts(process.cwd(), {
+      cycleId: cycle.cycle_id,
+      epoch: cycle.epoch,
+      idempotencyKey: state.cycleId ?? cycle.cycle_id,
+      env: process.env
+    });
+    if (!payoutClaim.allowed) {
+      console.log(`⏭️ Settlement cycle ${cycle.cycle_id} payouts already claimed (${payoutClaim.reason}); skipping duplicate run.`);
+      const completed = completeSettlementCycle(process.cwd(), { cycleId: cycle.cycle_id, epoch: cycle.epoch, idempotencyKey: state.cycleId ?? cycle.cycle_id });
+      if (!completed.completed && completed.reason !== 'already_completed') {
+        const message = `the settlement cycle ${cycle.cycle_id} could not be closed after a skipped run (${completed.error ?? completed.reason})`;
+        console.error(`❌ ${message}`);
+        state.addError(new Error(message));
+      }
+      return;
+    }
 
     // From here the cycle knows the queue, so the holds it records replace the
     // previous cycle's set. A cycle that fails before this leaves old holds

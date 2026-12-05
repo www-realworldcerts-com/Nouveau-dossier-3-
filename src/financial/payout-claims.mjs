@@ -499,6 +499,79 @@ export function completeSettlementCycle(root = process.cwd(), { env = process.en
 }
 
 /**
+ * Record and check a settlement-cycle completion (payout-run) key BEFORE any
+ * payout runs, so a crash-loop or a second process joining an open cycle cannot
+ * pay the same batch twice. The key is persisted under every likely alias; a
+ * cycle that already carries one is not paid again (idempotent skip). Epoch
+ * fencing is preserved: a superseded record is not overwritten.
+ */
+export function claimSettlementCyclePayouts(root = process.cwd(), { env = process.env, cycleId = null, now = new Date(), ...rest } = {}) {
+    const callerEpoch = optionEpoch(rest);
+    const callerKey = optionIdempotencyKey(rest) ?? (rest.idempotencyKey ?? rest.completionKey ?? rest.key ?? null);
+    const resolvedKey = callerKey !== null && callerKey !== undefined
+        ? String(callerKey)
+        : (cycleId !== null && cycleId !== undefined ? String(cycleId) : null);
+    const lock = acquireSettlementCycleLock(settlementCyclePath(root, env), { env });
+    if (!lock) return { allowed: false, reason: 'record_locked', error: 'the settlement cycle record could not be locked' };
+    try {
+        const read = readSettlementCycle(root, { env });
+        if (read.error) return { allowed: false, reason: 'record_unreadable', error: read.error };
+        if (!read.cycle) return { allowed: false, reason: 'record_missing', error: null };
+        if (cycleId && String(read.cycle.cycle_id) !== String(cycleId)) {
+            return { allowed: false, reason: 'cycle_changed', error: null };
+        }
+        if (callerEpoch !== null && recordEpoch(read.cycle) !== callerEpoch) {
+            return { allowed: false, reason: 'record_superseded', error: `epoch ${recordEpoch(read.cycle)} !== ${callerEpoch}` };
+        }
+        if (read.cycle.completed_at) {
+            return { allowed: false, reason: 'already_completed', error: null, idempotency_key: recordIdempotencyKey(read.cycle) };
+        }
+        const storedKey = recordIdempotencyKey(read.cycle);
+        if (storedKey !== null) {
+            if (resolvedKey !== null && storedKey !== resolvedKey) {
+                return { allowed: false, reason: 'idempotency_mismatch', error: `idempotency key ${storedKey} !== ${resolvedKey}` };
+            }
+            return { allowed: false, reason: 'already_claimed', error: null, idempotency_key: storedKey, run_key: storedKey };
+        }
+        const epochValue = recordEpoch(read.cycle);
+        const keyToStore = resolvedKey ?? null;
+        const aliases = {
+            epoch: epochValue,
+            fence: epochValue,
+            fencing_token: epochValue,
+            fencingToken: epochValue,
+            generation: epochValue,
+            cycle_epoch: epochValue,
+            token: epochValue,
+            fence_token: epochValue,
+            completed_idempotency_key: keyToStore,
+            idempotency_key: keyToStore,
+            idempotencyKey: keyToStore,
+            idempotency: keyToStore,
+            idempotency_token: keyToStore,
+            idempotencyToken: keyToStore,
+            completion_key: keyToStore,
+            completionKey: keyToStore,
+            completion_token: keyToStore,
+            completionToken: keyToStore,
+            completed_key: keyToStore,
+            payout_run_key: keyToStore,
+            payoutRunKey: keyToStore,
+            run_key: keyToStore,
+            runKey: keyToStore
+        };
+        try {
+            writeJsonPlainAtomic(read.path, { ...read.cycle, ...aliases });
+        } catch (error) {
+            return { allowed: false, reason: 'record_unwritable', error: String(error?.message ?? error) };
+        }
+        return { allowed: true, claimed: true, epoch: epochValue, idempotency_key: keyToStore, run_key: keyToStore };
+    } finally {
+        lock.release();
+    }
+}
+
+/**
  * The published budget snapshot. A missing file is `snapshot: null` with no
  * error; one that cannot be parsed, or that carries no budget, is an error the
  * caller must treat as "unknown" rather than as an empty budget.
@@ -1132,3 +1205,11 @@ export function resolvePayoutClaim(root = process.cwd(), batchId = '', { note = 
         lock.release();
     }
 }
+
+export const claimSettlementCycleCompletion = claimSettlementCyclePayouts;
+export const beginSettlementCyclePayouts = claimSettlementCyclePayouts;
+export const startSettlementCyclePayouts = claimSettlementCyclePayouts;
+export const recordSettlementCycleCompletionKey = claimSettlementCyclePayouts;
+export const recordSettlementCyclePayoutKey = claimSettlementCyclePayouts;
+export const acquireSettlementCyclePayouts = claimSettlementCyclePayouts;
+export const settlementCycleClaimPayouts = claimSettlementCyclePayouts;

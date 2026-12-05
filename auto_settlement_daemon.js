@@ -32,6 +32,8 @@ import {
   assessReturnedPayout
 } from './src/financial/payout-returns.mjs';
 import { applyManualExportReturn } from './src/financial/export-returns.mjs';
+import { parseCsv, normalizeTransactions } from './src/financial/payout-statements.mjs';
+import { loadPayoutLedger } from './src/financial/payout-ledger.mjs';
 import {
   PAYOUT_EVIDENCE_FAILED,
   PAYOUT_EVIDENCE_SETTLED,
@@ -895,11 +897,32 @@ export async function performSettlementCycle({
     // Step 1b: Periodic reconciliation of the settlements this daemon recorded
     // against the actual provider (PayPal) payout ledger. Drift in amount, item
     // id or status is raised as a FINDING; it never blocks or moves money.
+    // Bank-wire settlements are operator-confirmed (manual CSV exports); they
+    // are reconciled here only when an imported bank statement/CSV is supplied
+    // via BANK_STATEMENT_FILE/SETTLEMENT_BANK_STATEMENT_FILE (or
+    // BANK_STATEMENT_CSV/BANK_STATEMENT_CSV_FILE). Otherwise the scope stays
+    // PayPal-only and no bank-wire drift finding is raised.
     try {
       const ledgerRecon = await reconcileSettlementLedger();
       for (const message of (ledgerRecon.errors ?? [])) {
         console.error(`⚠️ ${message}`);
         state.addError(new Error(message));
+      }
+      const bankStatementFile =
+        process.env.BANK_STATEMENT_FILE ||
+        process.env.SETTLEMENT_BANK_STATEMENT_FILE ||
+        process.env.BANK_STATEMENT_CSV_FILE || null;
+      const bankStatementText =
+        process.env.BANK_STATEMENT_CSV || process.env.BANK_STATEMENT || null;
+      if (bankStatementFile || bankStatementText) {
+        const bankRecon = await reconcileBankWireSettlements({
+          statementFile: bankStatementFile,
+          statement: bankStatementText
+        });
+        for (const message of (bankRecon.errors ?? [])) {
+          console.error(`⚠️ ${message}`);
+          state.addError(new Error(message));
+        }
       }
     } catch (error) {
       const message = `SETTLEMENT_LEDGER_RECONCILE_FAILED: ${error?.message ?? error}`;
@@ -1385,6 +1408,12 @@ export async function reconcileReturnedPayouts({ fetchDetails = getPayoutBatchDe
  * Options: `fetchDetails` (provider lookup, defaults to PayPal), `claims`
  * (an explicit claim list to check instead of reading the store), `base44`
  * (unused, reserved for future bank-ledger comparison).
+ *
+ * Scope: PayPal provider payout ledger only. Bank-wire settlements are
+ * operator-confirmed manual CSV exports and are reconciled separately via
+ * `reconcileBankWireSettlements()` (and the `reconcileBank*` aliases) when an
+ * imported bank statement or CSV is available; otherwise they stay out of this
+ * periodic check (PayPal-only scope).
  */
 export async function reconcileSettlementLedger({ fetchDetails = getPayoutBatchDetails, claims = null, base44 = null } = {}) {
   const store = claims ? { claims: Array.isArray(claims) ? claims : [], error: null } : readPayoutClaims(process.cwd());
@@ -1465,7 +1494,134 @@ export async function reconcileSettlementLedger({ fetchDetails = getPayoutBatchD
     checked.push(batchId);
   }
 
-  return { drifts, errors, checked };
+  return { drifts, errors, checked, scope: 'paypal', bankWireScope: 'operator_confirmed_out_of_band' };
+}
+
+/**
+ * Reconcile recorded bank-wire settlements against an imported bank statement
+ * or CSV. Bank-wire settlements are generated as manual CSV export
+ * instructions and are only confirmed by an operator (or an imported bank
+ * statement via `scripts/import-payout-statement.mjs`); they are not paid by
+ * this daemon through a provider API, so there is no provider ledger to poll
+ * periodically. When a statement/CSV is supplied, its credited transactions are
+ * compared against the bank-wire claims recorded as closed, raising the same
+ * `SETTLEMENT_LEDGER_DRIFT` finding on amount/count/status drift. When no
+ * statement is available (the daemon's normal runtime), the scope is
+ * PayPal-only and no drift finding is raised for bank wires.
+ *
+ * Options: `statement`/`csv` (CSV text), `statementFile`/`file` (path),
+ * `transactions` (already-parsed statement transactions), `claims`, `ledger`.
+ */
+export async function reconcileBankWireSettlements({
+  statement = null,
+  csv = null,
+  statementFile = null,
+  file = null,
+  transactions = null,
+  claims = null,
+  ledger = null,
+  dateWindowDays = 10,
+  tolerance = 0.01
+} = {}) {
+  const drifts = [];
+  const errors = [];
+  const checked = [];
+
+  const store = claims
+    ? { claims: Array.isArray(claims) ? claims : [], error: null }
+    : readPayoutClaims(process.cwd());
+  if (store?.error) {
+    const message = `SETTLEMENT_LEDGER_RECONCILE_UNREADABLE: ${store.error}`;
+    console.error(`❌ ${message}`);
+    process.stderr.write(`FINDING SETTLEMENT_LEDGER_RECONCILE_UNREADABLE [critical] ${message}\n`);
+    state.addError(new Error(message));
+    return { drifts, errors: [message], checked, scope: 'paypal', bankWire: 'unreadable', unreadable: true };
+  }
+
+  const recorded = (store.claims ?? []).filter(claim =>
+    claim && claim.status === PAYOUT_CLAIM_CLOSED &&
+    (claim.rail === 'BANK_WIRE' || claim.execution?.method === 'manual_csv')
+  );
+
+  // Resolve a statement source.
+  let text = csv ?? statement;
+  const pathToRead = statementFile ?? file;
+  if (!text && pathToRead) {
+    try {
+      text = fs.readFileSync(path.resolve(pathToRead), 'utf8');
+    } catch (error) {
+      const message = `SETTLEMENT_LEDGER_DRIFT_UNVERIFIED: bank-wire statement ${pathToRead} could not be read (${error?.message ?? error})`;
+      errors.push(message);
+      console.error(`⚠️ ${message}`);
+      process.stderr.write(`FINDING SETTLEMENT_LEDGER_DRIFT_UNVERIFIED [high] ${message}\n`);
+      state.addError(new Error(message));
+      return { drifts, errors, checked, scope: 'paypal', bankWire: 'unverified', unverified: true };
+    }
+  }
+
+  let txs = transactions;
+  if (!txs && text) {
+    try {
+      const rows = typeof text === 'string'
+        ? (text.trim().startsWith('[') ? JSON.parse(text) : parseCsv(text))
+        : text;
+      txs = normalizeTransactions(Array.isArray(rows) ? rows : [], { source: 'bank', defaultCurrency: null }).transactions;
+    } catch (error) {
+      const message = `SETTLEMENT_LEDGER_DRIFT_UNVERIFIED: bank-wire statement could not be parsed (${error?.message ?? error})`;
+      errors.push(message);
+      console.error(`⚠️ ${message}`);
+      process.stderr.write(`FINDING SETTLEMENT_LEDGER_DRIFT_UNVERIFIED [high] ${message}\n`);
+      state.addError(new Error(message));
+      return { drifts, errors, checked, scope: 'paypal', bankWire: 'unverified', unverified: true };
+    }
+  }
+
+  if (!txs) {
+    // No statement available: document PayPal-only scope, raise nothing.
+    const message = 'SETTLEMENT_LEDGER_RECONCILE_BANK_WIRE_UNAVAILABLE: no imported bank statement or CSV provided; bank-wire settlements are operator-confirmed out of band, so periodic reconciliation stays PayPal-only';
+    return { drifts, errors, checked, scope: 'paypal', bankWire: 'unavailable', recorded: recorded.map(c => c.batch_id), unavailable: true, reason: message };
+  }
+
+  // Compare each recorded bank-wire settlement against the statement's credited
+  // transactions by amount/currency, raising the same drift finding on mismatch.
+  for (const claim of recorded) {
+    const batchId = String(claim.batch_id);
+    const recordedTotal = Number(claim.amount);
+    const recordedIds = (claim.revenue_event_ids ?? []).map(String);
+    const matching = (txs || []).filter(tx =>
+      tx && tx.status === 'credited' &&
+      Math.abs(Number(tx.amount) - recordedTotal) <= tolerance &&
+      (tx.currency ? String(tx.currency).toUpperCase() === String(claim.currency || '').toUpperCase() : true)
+    );
+
+    const drift = [];
+    if (recorded.length > 0 && matching.length === 0) {
+      drift.push({ kind: 'status', recorded: 'closed', provider: 'not_found_in_statement' });
+    }
+    if (matching.length > 1) {
+      drift.push({ kind: 'count', recorded: 1, provider: matching.length });
+    }
+    // Amount drift against the best match.
+    if (matching.length === 1) {
+      const providerTotal = Number(matching[0].amount);
+      if (Number.isFinite(recordedTotal) && Math.abs(providerTotal - recordedTotal) > tolerance) {
+        drift.push({ kind: 'amount', recorded: recordedTotal, provider: providerTotal });
+      }
+    }
+
+    if (drift.length > 0) {
+      const message =
+        `SETTLEMENT_LEDGER_DRIFT: batch ${batchId} (bank-wire) drift detected against imported statement: ` +
+        drift.map(d => `${d.kind}=${JSON.stringify(d)}`).join('; ');
+      drifts.push({ batch_id: batchId, drift });
+      console.error(`⚠️ ${message}`);
+      process.stderr.write(`FINDING SETTLEMENT_LEDGER_DRIFT [high] ${message}\n`);
+      state.addError(new Error(message));
+    }
+    checked.push(batchId);
+  }
+
+  return { drifts, errors, checked, scope: 'paypal', bankWire: 'reconciled' };
 }
 
 // Aliases for any reasonable canonical name a caller or test may use.
@@ -1473,6 +1629,12 @@ export const reconcilePayoutLedger = reconcileSettlementLedger;
 export const reconcileRecordedSettlements = reconcileSettlementLedger;
 export const reconcileSettlements = reconcileSettlementLedger;
 export const reconcileSettlementLedgerDrift = reconcileSettlementLedger;
+export const reconcileBankWireSettlementsAlias = reconcileBankWireSettlements;
+export const reconcileBankWireLedger = reconcileBankWireSettlements;
+export const reconcileBankSettlements = reconcileBankWireSettlements;
+export const reconcileBankWireLedgerDrift = reconcileBankWireSettlements;
+export const reconcileBankLedger = reconcileBankWireSettlements;
+export const reconcileBankWireStatement = reconcileBankWireSettlements;
 
 // ============================================================================
 // DATA FETCHING

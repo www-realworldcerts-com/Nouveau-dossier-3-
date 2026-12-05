@@ -350,6 +350,19 @@ export const FINDING_CATALOG = {
         owner_action: 'Compare the listed figures with the claims in the payout claim store and correct the one that is wrong before changing any cap.',
         sla_hours: 12
     },
+    SETTLEMENT_CYCLE_REBUILT: {
+        domain: 'revenue',
+        severity: 'medium',
+        title: 'The settlement cycle record was rebuilt from the payout claims',
+        impact: 'The cycle record is what keeps a crash-loop from spending a fresh per-cycle budget on every restart. When it is missing or unreadable the daemon rebuilds its window from the claims already approved in the last interval, so settlement continues and the cap is counted from the store — but the file that would have held that window is gone, and the repair is the only trace of it. Nothing is lost by the rebuild itself; what it signals (a deleted state file, a corrupt write, a state directory that is not durable) may also affect the claim store.',
+        containment: 'Do not delete the rebuilt record or the claim store to "start clean": another rebuild would follow, and a deletion while the store still holds approvals is exactly the reset this repair avoids.',
+        obligation: 'Find why the record was missing or unreadable and make the state directory durable before relying on the empty-window case.',
+        remedy: 'Read the reason and the window start in the evidence. A missing file points at a cleanup job, a deploy that replaces the state directory, or `SETTLEMENT_CYCLE_FILE` pointing somewhere transient; an unreadable one at a partial write or a full disk. Confirm the claim store beside it is intact, check that the daemon and the audit resolve the same `SETTLEMENT_CYCLE_FILE`, then let the next cycle write a normal record — this finding clears with it.',
+        mitigation: 'A missing or unreadable record is rebuilt from the earliest auto-approved claim in the last interval, written atomically, and published in the health snapshot (`cycle_rebuilt_at`, `cycle_rebuilt_because`) for the audit to raise.',
+        verification: 'The rebuilt window has ended and the next snapshot carries no `cycle_rebuilt_at`, with the per-cycle budget unchanged by the repair.',
+        owner_action: 'Check why the cycle record disappeared or could not be read, confirm the claim file beside it is healthy, and confirm the next cycle writes a fresh record.',
+        sla_hours: 24
+    },
     SETTLEMENT_EVIDENCE_UNBOUND: {
         domain: 'revenue',
         severity: 'critical',
@@ -1727,6 +1740,26 @@ export function detectSilentFailures({
             );
         }
 
+        // The cycle record is the crash-loop throttle. A daemon that could not
+        // read it rebuilt the window from the claims instead of stalling or
+        // resetting the cap — a repair, but one the operator should know about,
+        // because the file it stands for was lost, deleted or unreadable.
+        if (health.cycle_rebuilt_at) {
+            add(
+                'SETTLEMENT_CYCLE_REBUILT',
+                `The settlement cycle record was rebuilt from the payout claims at ${health.cycle_rebuilt_at} ` +
+                    `(${health.cycle_rebuilt_because || 'no reason recorded'}). The cycle window starts at ` +
+                    `${health.cycle_started_at ?? 'an unknown time'}, so this cycle's cap counts the approvals the claims ` +
+                    'already carry; the record that would have said so is gone.',
+                {
+                    ...healthEvidence,
+                    cycle_id: health.cycle_id,
+                    cycle_started_at: health.cycle_started_at,
+                    rebuilt: { at: health.cycle_rebuilt_at, because: health.cycle_rebuilt_because }
+                }
+            );
+        }
+
         // The published budget is the daemon's own arithmetic over its claims.
         // A process that counted an approval it never claimed — the gross
         // before a re-plan, a batch a check refused — or a store whose claims
@@ -1742,11 +1775,13 @@ export function detectSilentFailures({
             const expected = autoApprovedTotals(payoutClaimStore.claims || [], {
                 day: health.day ?? String(health.at ?? '').slice(0, 10),
                 cycleId: health.cycle_id,
+                since: health.cycle_started_at,
                 asOf: health.at
             });
             // A cycle figure can only be rebuilt when the snapshot names the
-            // cycle its claims carry; without one, the day figure is compared
-            // alone rather than a total nothing can corroborate.
+            // cycle — or the window start — its claims belong to; without
+            // either, the day figure is compared alone rather than a total
+            // nothing can corroborate.
             const windows = health.cycle_id ? ['cycle', 'day'] : ['day'];
             const mismatches = [];
             for (const entry of health.currencies) {

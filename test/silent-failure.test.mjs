@@ -1347,6 +1347,56 @@ test('a published budget that disagrees with the claim store is a finding', () =
     );
 });
 
+test('a cycle record rebuilt from the claims is reported, and its window is what counts', () => {
+    const root = tempRoot();
+    const store = path.join(root, 'data', 'financial', 'payout-claims.json');
+    const health = path.join(root, 'data', 'financial', 'daemon-health.json');
+    fs.mkdirSync(path.dirname(store), { recursive: true });
+    const at = new Date(NOW.getTime() - 60000).toISOString();
+    // The claim predates the rebuilt cycle's id, so only the window the daemon
+    // published can attribute it to the cycle.
+    fs.writeFileSync(store, JSON.stringify({
+        version: 1,
+        claims: [{
+            batch_id: 'BATCH_PAYONEER_aaaaaaaaaaaaaaaaaaaaaa09',
+            rail: 'PAYONEER',
+            revenue_event_ids: ['evt-rebuilt-window'],
+            amount: 40,
+            currency: 'USD',
+            status: 'closed',
+            approval: 'auto',
+            claimed_at: new Date(NOW.getTime() - 90000).toISOString()
+        }]
+    }));
+    fs.writeFileSync(health, JSON.stringify({
+        at,
+        pid: 42,
+        stale_after_ms: 3600000,
+        cycle_id: 'CYCLE_REBUILT_1',
+        cycle_started_at: new Date(NOW.getTime() - 120000).toISOString(),
+        cycle_rebuilt_at: at,
+        cycle_rebuilt_because: 'no cycle record existed while the last interval had auto-approved claims',
+        day: at.slice(0, 10),
+        auto_approval_budget: [{
+            currency: 'USD',
+            cycle: { approved: 40, cap: 100, remaining: 60 },
+            day: { approved: 40, cap: 500, remaining: 460 }
+        }]
+    }));
+
+    const { findings } = detectSilentFailures({ root, env: {}, now: NOW, ...cleanOptions() });
+    const rebuilt = findings.find(finding => finding.code === 'SETTLEMENT_CYCLE_REBUILT');
+    assert.ok(rebuilt, findings.map(finding => finding.code).join(', '));
+    assert.equal(rebuilt.severity, 'medium');
+    assert.match(rebuilt.detail, /rebuilt from the payout claims/);
+    assert.match(rebuilt.detail, /no cycle record existed/);
+    assert.equal(rebuilt.evidence.cycle_started_at, new Date(NOW.getTime() - 120000).toISOString());
+
+    // The window counted the unstamped claim, so the published figure is the
+    // store's: a rebuild must not read as a budget mismatch.
+    assert.ok(!findings.some(finding => finding.code === 'SETTLEMENT_BUDGET_MISMATCH'),
+        findings.map(finding => finding.code).join(', '));
+});
 
 test('a hold left by the late-refund re-check is explained by its catalog entry', () => {
     const { findings } = detectSilentFailures({

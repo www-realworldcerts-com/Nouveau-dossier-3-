@@ -457,6 +457,12 @@ class SettlementState {
     // read at cycle start already includes the baseline, so adding it again
     // would count the same money twice against the day cap.
     this.cycleId = null;
+    // When the cycle's window started: its budget counts the claims written
+    // since then, which is how a rebuilt cycle owns approvals that predate its
+    // id.
+    this.cycleStartedAt = null;
+    // Set when the cycle record had to be rebuilt from the claims.
+    this.cycleRebuilt = null;
     // The UTC day the day figure is keyed on. Published in the snapshot, so a
     // reader does not have to derive it from the snapshot's own timestamp.
     this.budgetDay = null;
@@ -475,9 +481,11 @@ class SettlementState {
    * run belongs to and `approved` is what its claims already spent, so a
    * restart continues the cycle instead of granting a fresh cap.
    */
-  beginHoldCycle({ cycleId = null, approved = null } = {}) {
+  beginHoldCycle({ cycleId = null, approved = null, startedAt = null, rebuilt = null } = {}) {
     this.held.clear();
     this.cycleId = cycleId ? String(cycleId) : null;
+    this.cycleStartedAt = startedAt ? String(startedAt) : null;
+    this.cycleRebuilt = rebuilt ?? null;
     this.cycleBaseline = approved instanceof Map ? new Map(approved) : new Map();
     this.cycleApproved.clear();
     this.dayApprovedRun.clear();
@@ -637,7 +645,7 @@ function reportSettlementFailure(error, meta) {
  * written before the field existed carry no cycle id and cannot be attributed
  * to a cycle; they still count against the day.
  */
-function readAutoApprovedTotals(cycleId, day) {
+function readAutoApprovedTotals(cycleId, day, since) {
   const store = readPayoutClaims(process.cwd());
   if (store.error) {
     // The cycle's claim reconciliation already refuses to pay on an unreadable
@@ -647,7 +655,7 @@ function readAutoApprovedTotals(cycleId, day) {
   }
   // The counting itself is shared with the audit, which checks the published
   // budget against the same claims; two definitions would let them disagree.
-  return claimAutoApprovedTotals(store.claims ?? [], { day, cycleId });
+  return claimAutoApprovedTotals(store.claims ?? [], { day, cycleId, since });
 }
 
 // ============================================================================
@@ -792,8 +800,15 @@ export async function performSettlementCycle({
     // window joins it, so a crash-loop or a supervisor restart continues the
     // cycle budget instead of approving a fresh one each time; its spent budget
     // is the claims stamped with the same cycle id. A record that cannot be
-    // read or written throws, which fails the cycle closed.
+    // written, or a rebuild whose claim store cannot be read, throws and fails
+    // the cycle closed.
     const cycle = openSettlementCycle(process.cwd(), { intervalMs: CONFIG.CHECK_INTERVAL_MS });
+    if (cycle.rebuilt) {
+      console.warn(
+        `⚠️ Rebuilt the settlement cycle record from the claims: ${cycle.rebuilt.because}; ` +
+        `this cycle's window starts at ${cycle.started_at} instead of ${new Date().toISOString()}`
+      );
+    }
 
     // The day's and the cycle's auto-approved totals are read once per cycle,
     // before the cycle is marked as one that read its claims: a read that fails
@@ -802,13 +817,18 @@ export async function performSettlementCycle({
     // claims this cycle writes are counted against the same UTC date, and the
     // snapshot can publish that date instead of a reader deriving it.
     const day = new Date().toISOString().slice(0, 10);
-    const approved = readAutoApprovedTotals(cycle.cycle_id, day);
+    const approved = readAutoApprovedTotals(cycle.cycle_id, day, cycle.started_at);
     state.setDayApprovals(approved.day, day);
 
     // From here the cycle knows the queue, so the holds it records replace the
     // previous cycle's set. A cycle that fails before this leaves old holds
     // untouched: it did not decide anything about the revenue.
-    state.beginHoldCycle({ cycleId: cycle.cycle_id, approved: approved.cycle });
+    state.beginHoldCycle({
+      cycleId: cycle.cycle_id,
+      approved: approved.cycle,
+      startedAt: cycle.started_at,
+      rebuilt: cycle.rebuilt
+    });
 
     if (readyEvents.length === 0) {
       console.log('✅ No events ready for settlement');
@@ -2491,6 +2511,13 @@ function writeDaemonHealth() {
     // Which cycle the cycle figures belong to, so the audit can rebuild them
     // from the claims stamped with the same id.
     cycle_id: state.cycleId,
+    // When the cycle's window started: the audit counts the claims written
+    // since then, which is how a rebuilt cycle owns its earlier approvals.
+    cycle_started_at: state.cycleStartedAt,
+    // A record rebuilt from the claims is named here, because the repair is a
+    // finding and not something the next cycle's snapshot repeats.
+    cycle_rebuilt_at: state.cycleRebuilt?.at ?? null,
+    cycle_rebuilt_because: state.cycleRebuilt?.because ?? null,
     // The UTC date the day figures count, so the audit rebuilds them from the
     // same day rather than from this snapshot's `at` (which can fall on the
     // other side of midnight).

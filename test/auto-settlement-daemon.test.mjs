@@ -184,8 +184,9 @@ function csvText() {
 
 /**
  * A clean host: no claims, and a finished cycle record. The record matters as
- * much as the empty store — a test that seeds a claim starts a new cycle rather
- * than joining the record a previous test left open.
+ * much as the empty store — without it a test that seeds a claim looks like a
+ * host whose record was lost, and the daemon rebuilds a window around that
+ * claim (which is what the rebuild tests explicitly ask for).
  */
 function resetClaims() {
     fs.rmSync(claimStore, { force: true });
@@ -773,6 +774,50 @@ test('a run that joins an open cycle spends the budget its claims already carry'
     assert.equal(line?.approved_so_far, 40, 'the spent budget is read from the claim store, not from memory');
 });
 
+test('a missing cycle record is rebuilt from the claims instead of granting a fresh budget', async () => {
+    resetStop();
+    resetClaims();
+    fs.rmSync(exportsDir, { recursive: true, force: true });
+    fs.mkdirSync(exportsDir, { recursive: true });
+
+    // The cycle record is gone (a cleanup job, a replaced state directory) but
+    // the daemon approved 40 a moment ago, inside the last interval. Nothing of
+    // that is in memory here.
+    const cycleFile = settlementCyclePath(process.cwd());
+    fs.rmSync(cycleFile, { force: true });
+    const claimTime = new Date(Date.now() - 20_000).toISOString();
+    writeClaims([
+        claimRecord({
+            batch_id: 'BATCH_PAYONEER_ffffffffffffffffffffff02',
+            revenue_event_ids: ['evt-rebuild-earlier'],
+            amount: 40,
+            currency: 'USD',
+            status: 'closed',
+            approval: 'auto',
+            claimed_at: claimTime
+        })
+    ]);
+    writeEvents([revenueEvent('evt-rebuild-1', 19)]);
+
+    await withEnvVars({ AUTO_APPROVE_CYCLE_CAP: '50', AUTO_APPROVE_DAY_CAP: '100000' }, async () => {
+        await daemon.performSettlementCycle();
+    });
+
+    assert.equal(readEvents()[0].status, 'VERIFIED', 'the rebuilt window already holds 40 of its 50');
+    const line = readSettlementBlocks(process.cwd(), { env: process.env }).records
+        .filter(entry => entry.reason === 'CYCLE_PAYOUT_CAP_REACHED')
+        .at(-1);
+    assert.equal(line?.approved_so_far, 40, 'the budget comes from the claim, not a fresh window');
+
+    const record = readSettlementCycle(process.cwd());
+    assert.equal(record.cycle.started_at, claimTime, 'the window starts at the earliest recent approval');
+    assert.ok(record.cycle.rebuilt_at, 'the repair is recorded');
+    assert.match(record.cycle.rebuilt_because, /no cycle record existed/);
+
+    const snapshot = JSON.parse(fs.readFileSync(path.join(path.dirname(claimStore), 'daemon-health.json'), 'utf8'));
+    assert.equal(snapshot.cycle_started_at, claimTime, 'the snapshot lets the audit rebuild the same window');
+    assert.equal(snapshot.cycle_rebuilt_at, record.cycle.rebuilt_at, 'and names the repair');
+});
 
 test('an approved batch is stamped with the cycle it was approved in', async () => {
     resetStop();
@@ -830,12 +875,61 @@ test('the cycle record is joined inside its window and rotated after it', () => 
     assert.deepEqual({ completed: stale.completed, reason: stale.reason }, { completed: false, reason: 'cycle_changed' });
     assert.equal(readSettlementCycle(tmp, { env }).cycle.completed_at, undefined);
 
-    // A record that cannot be read fails the cycle closed instead of silently
-    // becoming a new cycle — the reset this exists to prevent.
-    fs.writeFileSync(env.SETTLEMENT_CYCLE_FILE, '{not json');
+    // A record that cannot be read, or is gone, is rebuilt from the claims the
+    // daemon approved in the last interval instead of stalling or resetting.
+    const rebuiltRoot = fs.mkdtempSync(path.join(tmp, 'cycle-rebuild-'));
+    const rebuiltEnv = {
+        SETTLEMENT_CYCLE_FILE: path.join(rebuiltRoot, 'settlement-cycle.json'),
+        PAYOUT_CLAIM_STORE: path.join(rebuiltRoot, 'payout-claims.json')
+    };
+    fs.writeFileSync(rebuiltEnv.PAYOUT_CLAIM_STORE, JSON.stringify({
+        version: 1,
+        claims: [{
+            batch_id: 'BATCH_PAYONEER_bbbbbbbbbbbbbbbbbbbbbb01',
+            rail: 'PAYONEER',
+            revenue_event_ids: ['evt-rebuild-window'],
+            amount: 40,
+            currency: 'USD',
+            status: 'closed',
+            approval: 'auto',
+            claimed_at: '2026-12-05T09:59:30.000Z'
+        }]
+    }));
+    fs.writeFileSync(rebuiltEnv.SETTLEMENT_CYCLE_FILE, '{not json');
+    const rebuilt = openSettlementCycle(rebuiltRoot, { env: rebuiltEnv, intervalMs: 60_000, now: new Date('2026-12-05T10:00:00.000Z') });
+    assert.equal(rebuilt.started_at, '2026-12-05T09:59:30.000Z', 'the window starts at the earliest approval');
+    assert.match(rebuilt.rebuilt.because, /could not be read/);
+    assert.match(readSettlementCycle(rebuiltRoot, { env: rebuiltEnv }).cycle.rebuilt_because, /could not be read/,
+        'the repair is persisted, so the next run joins the same window');
+
+    // A deleted record behaves the same while its interval is still open.
+    fs.rmSync(rebuiltEnv.SETTLEMENT_CYCLE_FILE);
+    const deleted = openSettlementCycle(rebuiltRoot, { env: rebuiltEnv, intervalMs: 60_000, now: new Date('2026-12-05T10:00:20.000Z') });
+    assert.equal(deleted.started_at, '2026-12-05T09:59:30.000Z');
+    assert.match(deleted.rebuilt.because, /no cycle record existed/);
+
+    // Past the interval there is nothing left to conserve: a window starting
+    // now is the normal next cycle, not a reset.
+    fs.rmSync(rebuiltEnv.SETTLEMENT_CYCLE_FILE);
+    const later = openSettlementCycle(rebuiltRoot, { env: rebuiltEnv, intervalMs: 60_000, now: new Date('2026-12-05T10:01:00.000Z') });
+    assert.equal(later.started_at, '2026-12-05T10:01:00.000Z');
+    assert.equal(later.rebuilt, null);
+
+    // Nothing to rebuild from, and nothing readable to rebuild with: only then
+    // does the cycle fail closed.
+    const emptyRoot = fs.mkdtempSync(path.join(tmp, 'cycle-empty-'));
+    const emptyEnv = {
+        SETTLEMENT_CYCLE_FILE: path.join(emptyRoot, 'settlement-cycle.json'),
+        PAYOUT_CLAIM_STORE: path.join(emptyRoot, 'payout-claims.json')
+    };
+    const firstRun = openSettlementCycle(emptyRoot, { env: emptyEnv, intervalMs: 60_000, now: new Date('2026-12-05T10:00:00.000Z') });
+    assert.equal(firstRun.rebuilt, null, 'a first run has no approvals to conserve');
+    fs.rmSync(emptyEnv.SETTLEMENT_CYCLE_FILE);
+    fs.writeFileSync(emptyEnv.SETTLEMENT_CYCLE_FILE, '{not json');
+    fs.writeFileSync(emptyEnv.PAYOUT_CLAIM_STORE, '{ not json');
     assert.throws(
-        () => openSettlementCycle(tmp, { env, intervalMs: 60_000, now: new Date('2026-12-05T10:02:00.000Z') }),
-        /cannot be read/
+        () => openSettlementCycle(emptyRoot, { env: emptyEnv, intervalMs: 60_000, now: new Date('2026-12-05T10:00:10.000Z') }),
+        /no cycle budget can be established/
     );
 });
 

@@ -113,7 +113,8 @@ export function settlementCyclePath(root = process.cwd(), env = process.env) {
 /**
  * The persisted cycle record. A missing file is `cycle: null` with no error;
  * one that cannot be parsed, or that carries no `cycle_id`, is an error the
- * caller must treat as unknown rather than as a new cycle.
+ * caller must treat as unknown and rebuild from the claims, never as a new
+ * cycle with a fresh budget.
  */
 export function readSettlementCycle(root = process.cwd(), { env = process.env } = {}) {
     const file = settlementCyclePath(root, env);
@@ -156,9 +157,12 @@ const DEFAULT_SETTLEMENT_CYCLE_MS = 5 * 60 * 1000;
  * `completeSettlementCycle` — the next run starts a new cycle with a fresh
  * budget.
  *
- * A record that cannot be read, or cannot be written, throws: it is the only
- * memory that this cycle's budget was already spent, so refusing to settle is
- * the safe answer to a file the daemon cannot understand.
+ * A record that is missing or cannot be read is rebuilt from the claims the
+ * daemon already approved in the last interval, and the run is told so
+ * (`rebuilt`): refusing to settle would turn one corrupt file into a payout
+ * outage, and starting a new budget would be the reset this exists to prevent.
+ * A record that cannot be written still throws — a budget that cannot be
+ * persisted would be forgotten on the next restart.
  */
 export function openSettlementCycle(root = process.cwd(), { env = process.env, intervalMs, now = new Date() } = {}) {
     const at = now instanceof Date ? now : new Date(now);
@@ -184,26 +188,49 @@ export function openSettlementCycle(root = process.cwd(), { env = process.env, i
                 cycle_id: String(current.cycle_id),
                 started_at: current.started_at,
                 ends_at: current.ends_at,
-                path: read.path
+                path: read.path,
+                rebuilt: null
             };
         }
     }
 
-    // No usable record: either none was ever written, or the one there cannot
-    // be read. A new cycle is only safe in the first case.
-    if (read.error) {
-        throw new Error(
-            `the settlement cycle record at ${read.path} cannot be read (${read.error}); ` +
-            'refusing to start a cycle whose budget is unknown'
-        );
+    // No usable record: none was ever written, or the one there cannot be read.
+    // Rebuilding the window from the claims already approved avoids both wrong
+    // answers — refusing to settle (a corrupt file stopping every payout) and
+    // starting a new budget (a deleted file resetting the cap).
+    let startMs = at.getTime();
+    let rebuilt = null;
+    if (!current) {
+        const store = readPayoutClaims(root, { env });
+        if (store.error) {
+            throw new Error(
+                `the settlement cycle record at ${read.path} ` +
+                `${read.error ? `cannot be read (${read.error})` : 'is missing'} and the payout claims could not be read either ` +
+                `(${store.error}); no cycle budget can be established`
+            );
+        }
+        const earliestMs = earliestAutoApprovedClaimAt(store.claims ?? [], at.getTime() - durationMs, at.getTime());
+        // Only an approval whose window is still open is adopted. One older than
+        // an interval means a new cycle is legitimate, and nothing is reset: the
+        // old window had already run out.
+        if (earliestMs !== null && earliestMs + durationMs > at.getTime()) {
+            startMs = earliestMs;
+            rebuilt = {
+                at: at.toISOString(),
+                because: read.error
+                    ? `the cycle record could not be read (${read.error})`
+                    : 'no cycle record existed while the last interval had auto-approved claims'
+            };
+        }
     }
-    const startMs = at.getTime();
+
     const startedAt = new Date(startMs);
     const record = {
         version: 1,
         cycle_id: `CYCLE_${startedAt.toISOString()}_${crypto.randomUUID().slice(0, 8)}`,
         started_at: startedAt.toISOString(),
-        ends_at: new Date(startMs + durationMs).toISOString()
+        ends_at: new Date(startMs + durationMs).toISOString(),
+        ...(rebuilt ? { rebuilt_at: rebuilt.at, rebuilt_because: rebuilt.because } : {})
     };
     try {
         fs.mkdirSync(path.dirname(read.path), { recursive: true });
@@ -214,7 +241,7 @@ export function openSettlementCycle(root = process.cwd(), { env = process.env, i
             'a cycle budget that cannot be persisted would reset on the next restart'
         );
     }
-    return { ...record, path: read.path };
+    return { ...record, path: read.path, rebuilt };
 }
 
 /**
@@ -301,6 +328,9 @@ export function settlementHealthSummary(read, { now = new Date() } = {}) {
         stale_after_ms: null,
         currencies: [],
         cycle_id: null,
+        cycle_started_at: null,
+        cycle_rebuilt_at: null,
+        cycle_rebuilt_because: null,
         day: null,
         // An older snapshot has no field: an unreadable cap setting is then
         // unknown, not clean, and the daemon republishes on its next cycle.
@@ -334,6 +364,9 @@ export function settlementHealthSummary(read, { now = new Date() } = {}) {
         at: snapshot.at ?? null,
         pid: snapshot.pid ?? null,
         cycle_id: snapshot.cycle_id ?? null,
+        cycle_started_at: snapshot.cycle_started_at ?? null,
+        cycle_rebuilt_at: snapshot.cycle_rebuilt_at ?? null,
+        cycle_rebuilt_because: snapshot.cycle_rebuilt_because ?? null,
         day: snapshot.day ?? null,
         age_ms: ageMs,
         stale_after_ms: staleAfterMs,
@@ -455,12 +488,16 @@ function asMs(value) {
  * cycle's budget from it, and the audit compares that published budget with it.
  * A claim counts from the moment it is written — before the rail is called —
  * because by then the request may already have left. `day` counts a UTC date,
- * the cycle counts claims stamped with `cycleId`, and `asOf` ignores claims
- * written after a moment, so a snapshot can be checked against the store as it
- * stood when the snapshot was taken.
+ * the cycle counts claims stamped with `cycleId` or written since `since` (its
+ * start), and `asOf` ignores claims written after a moment, so a snapshot can
+ * be checked against the store as it stood when the snapshot was taken.
+ *
+ * `since` is what a rebuilt cycle needs: its earlier approvals were written
+ * before its id existed, so only the window can attribute them to it.
  */
-export function autoApprovedTotals(claims = [], { day = null, cycleId = null, asOf = null } = {}) {
+export function autoApprovedTotals(claims = [], { day = null, cycleId = null, since = null, asOf = null } = {}) {
     const cutoffMs = asMs(asOf);
+    const sinceMs = asMs(since);
     const totals = { day: new Map(), cycle: new Map() };
     for (const claim of claims ?? []) {
         const approved = autoApprovedClaim(claim);
@@ -471,11 +508,25 @@ export function autoApprovedTotals(claims = [], { day = null, cycleId = null, as
         if (day && approved.claimedAt.startsWith(String(day))) {
             totals.day.set(approved.currency, (totals.day.get(approved.currency) ?? 0) + approved.amount);
         }
-        if (cycleId && String(claim?.cycle_id ?? '') === String(cycleId)) {
+        const byId = Boolean(cycleId) && String(claim?.cycle_id ?? '') === String(cycleId);
+        const byTime = sinceMs !== null && Number.isFinite(approved.claimedMs) && approved.claimedMs >= sinceMs;
+        if (byId || byTime) {
             totals.cycle.set(approved.currency, (totals.cycle.get(approved.currency) ?? 0) + approved.amount);
         }
     }
     return totals;
+}
+
+/** The earliest claim the daemon auto-approved between two moments, in ms. */
+function earliestAutoApprovedClaimAt(claims = [], fromMs, toMs) {
+    let earliestMs = null;
+    for (const claim of claims ?? []) {
+        const approved = autoApprovedClaim(claim);
+        if (!approved || !Number.isFinite(approved.claimedMs)) continue;
+        if (approved.claimedMs < fromMs || approved.claimedMs > toMs) continue;
+        if (earliestMs === null || approved.claimedMs < earliestMs) earliestMs = approved.claimedMs;
+    }
+    return earliestMs;
 }
 
 export function openPayoutClaims(claims = []) {

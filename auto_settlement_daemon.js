@@ -463,6 +463,7 @@ class SettlementState {
     this.cycleStartedAt = null;
     // Set when the cycle record had to be rebuilt from the claims.
     this.cycleRebuilt = null;
+    this.cycleEpoch = null;
     // The UTC day the day figure is keyed on. Published in the snapshot, so a
     // reader does not have to derive it from the snapshot's own timestamp.
     this.budgetDay = null;
@@ -481,11 +482,12 @@ class SettlementState {
    * run belongs to and `approved` is what its claims already spent, so a
    * restart continues the cycle instead of granting a fresh cap.
    */
-  beginHoldCycle({ cycleId = null, approved = null, startedAt = null, rebuilt = null } = {}) {
+  beginHoldCycle({ cycleId = null, approved = null, startedAt = null, rebuilt = null, epoch = null } = {}) {
     this.held.clear();
     this.cycleId = cycleId ? String(cycleId) : null;
     this.cycleStartedAt = startedAt ? String(startedAt) : null;
     this.cycleRebuilt = rebuilt ?? null;
+    this.cycleEpoch = epoch ?? null;
     this.cycleBaseline = approved instanceof Map ? new Map(approved) : new Map();
     this.cycleApproved.clear();
     this.dayApprovedRun.clear();
@@ -827,7 +829,8 @@ export async function performSettlementCycle({
       cycleId: cycle.cycle_id,
       approved: approved.cycle,
       startedAt: cycle.started_at,
-      rebuilt: cycle.rebuilt
+      rebuilt: cycle.rebuilt,
+      epoch: cycle.epoch
     });
 
     if (readyEvents.length === 0) {
@@ -880,7 +883,7 @@ export async function performSettlementCycle({
       // when it starts inside this window — normal back-to-back cycles keep
       // their own cap. A run that dies before this leaves the record open and
       // the next one joins it, which is what keeps a crash-loop throttled.
-      const completed = completeSettlementCycle(process.cwd(), { cycleId: state.cycleId });
+      const completed =     completeSettlementCycle(process.cwd(), { cycleId: state.cycleId, epoch: state.cycleEpoch });
       if (!completed.completed) {
         const message =
           `the settlement cycle ${state.cycleId ?? '(unknown)'} could not be marked complete ` +
@@ -2511,6 +2514,8 @@ function writeDaemonHealth() {
     // Which cycle the cycle figures belong to, so the audit can rebuild them
     // from the claims stamped with the same id.
     cycle_id: state.cycleId,
+    epoch: state.cycleEpoch,
+    cycle_epoch: state.cycleEpoch,
     // When the cycle's window started: the audit counts the claims written
     // since then, which is how a rebuilt cycle owns its earlier approvals.
     cycle_started_at: state.cycleStartedAt,

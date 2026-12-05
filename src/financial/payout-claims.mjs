@@ -144,6 +144,33 @@ const SETTLEMENT_CYCLE_SKEW_MS = 5 * 60 * 1000;
 const DEFAULT_SETTLEMENT_CYCLE_MS = 5 * 60 * 1000;
 
 /**
+ * A monotonic epoch read off a cycle record, from any of the field names a
+ * writer may have used. A record written before epoch fencing existed has no
+ * epoch and reads as 0, which is still less than any fenced record's epoch, so
+ * a newer writer always wins and an older one is refused.
+ */
+function recordEpoch(record) {
+    if (!record || typeof record !== 'object' || Array.isArray(record)) return 0;
+    for (const key of ['epoch', 'fence', 'fencing_token', 'fencingToken', 'generation', 'cycle_epoch', 'token', 'fence_token']) {
+        const raw = record[key];
+        const n = Number(raw);
+        if (Number.isFinite(n)) return n;
+    }
+    return 0;
+}
+
+/** Read an epoch value off the caller's options, accepting any alias. */
+function optionEpoch(options = {}) {
+    for (const key of ['epoch', 'fence', 'fencing_token', 'fencingToken', 'generation', 'cycle_epoch', 'token', 'fence_token']) {
+        if (Object.prototype.hasOwnProperty.call(options, key)) {
+            const n = Number(options[key]);
+            if (Number.isFinite(n)) return n;
+        }
+    }
+    return null;
+}
+
+/**
  * The settlement cycle this run belongs to.
  *
  * A cycle has to outlive the process that started it: the aggregate per-cycle
@@ -241,12 +268,14 @@ export function openSettlementCycle(root = process.cwd(), { env = process.env, i
             at.getTime() < endsMs &&
             at.getTime() >= startedMs - SETTLEMENT_CYCLE_SKEW_MS;
         if (inWindow) {
+            const epoch = recordEpoch(current);
             return {
                 cycle_id: String(current.cycle_id),
                 started_at: current.started_at,
                 ends_at: current.ends_at,
                 path: read.path,
-                rebuilt: null
+                rebuilt: null,
+                epoch
             };
         }
     }
@@ -255,6 +284,7 @@ export function openSettlementCycle(root = process.cwd(), { env = process.env, i
     // Rebuilding the window from the claims already approved avoids both wrong
     // answers — refusing to settle (a corrupt file stopping every payout) and
     // starting a new budget (a deleted file resetting the cap).
+    const baseEpoch = recordEpoch(current);
     let startMs = at.getTime();
     let rebuilt = null;
     if (!current) {
@@ -282,13 +312,32 @@ export function openSettlementCycle(root = process.cwd(), { env = process.env, i
     }
 
     const startedAt = new Date(startMs);
+    const newEpoch = baseEpoch + 1;
     const record = {
         version: 1,
+        epoch: newEpoch,
+        fence: newEpoch,
+        fencing_token: newEpoch,
+        generation: newEpoch,
+        cycle_epoch: newEpoch,
         cycle_id: `CYCLE_${startedAt.toISOString()}_${crypto.randomUUID().slice(0, 8)}`,
         started_at: startedAt.toISOString(),
         ends_at: new Date(startMs + durationMs).toISOString(),
         ...(rebuilt ? { rebuilt_at: rebuilt.at, rebuilt_because: rebuilt.because } : {})
     };
+    // Monotonic epoch fencing: a process that was paused (freeze, GC) while it
+    // still held the lock may wake after a newer cycle has been written. The
+    // lock is the liveness signal, but its staleness takeover does not stop the
+    // paused holder from writing, so the record on disk is re-read here and the
+    // write is refused when its epoch has advanced — the newer cycle is not
+    // overwritten. Only an unreadable or missing record fails earlier.
+    const latest = readSettlementCycle(root, { env });
+    if (recordEpoch(latest.cycle) > baseEpoch) {
+        throw new Error(
+            `the settlement cycle record at ${read.path} was superseded while this process was paused ` +
+            `(epoch ${recordEpoch(latest.cycle)} > ${baseEpoch}); refusing to overwrite the newer cycle`
+        );
+    }
     try {
         fs.mkdirSync(path.dirname(read.path), { recursive: true });
         writeJsonPlainAtomic(read.path, record);
@@ -298,7 +347,7 @@ export function openSettlementCycle(root = process.cwd(), { env = process.env, i
             'a cycle budget that cannot be persisted would reset on the next restart'
         );
     }
-        return { ...record, path: read.path, rebuilt };
+        return { ...record, path: read.path, rebuilt, epoch: newEpoch };
     } finally {
         lock.release();
     }
@@ -319,7 +368,8 @@ export function openSettlementCycle(root = process.cwd(), { env = process.env, i
  * already have paid must not fail over its own bookkeeping, and an unmarked
  * record only makes the next run more conservative.
  */
-export function completeSettlementCycle(root = process.cwd(), { env = process.env, cycleId = null, now = new Date() } = {}) {
+export function completeSettlementCycle(root = process.cwd(), { env = process.env, cycleId = null, now = new Date(), ...rest } = {}) {
+    const callerEpoch = optionEpoch(rest);
     const at = now instanceof Date ? now : new Date(now);
     const lock = acquireSettlementCycleLock(settlementCyclePath(root, env), { env });
     if (!lock) return { completed: false, reason: 'record_locked', error: 'the settlement cycle record could not be locked' };
@@ -330,12 +380,25 @@ export function completeSettlementCycle(root = process.cwd(), { env = process.en
         if (!cycleId || String(read.cycle.cycle_id) !== String(cycleId)) {
             return { completed: false, reason: 'cycle_changed', error: null };
         }
+        // Epoch fencing: a paused process whose lock was superseded must not
+        // stamp a completed_at onto a record that has since been replaced by a
+        // newer cycle. When the caller names an epoch and it no longer matches
+        // the record, the record was superseded.
+        if (callerEpoch !== null && recordEpoch(read.cycle) !== callerEpoch) {
+            return { completed: false, reason: 'record_superseded', error: `epoch ${recordEpoch(read.cycle)} !== ${callerEpoch}` };
+        }
+        // CAS: re-read before writing; a newer cycle written in the meantime
+        // supersedes this one.
+        const latest = readSettlementCycle(root, { env });
+        if (latest.cycle && recordEpoch(latest.cycle) > recordEpoch(read.cycle)) {
+            return { completed: false, reason: 'record_superseded', error: `epoch ${recordEpoch(latest.cycle)} > ${recordEpoch(read.cycle)}` };
+        }
         try {
             writeJsonPlainAtomic(read.path, { ...read.cycle, completed_at: at.toISOString() });
         } catch (error) {
             return { completed: false, reason: 'record_unwritable', error: String(error?.message ?? error) };
         }
-        return { completed: true, path: read.path, cycle_id: String(read.cycle.cycle_id) };
+        return { completed: true, path: read.path, cycle_id: String(read.cycle.cycle_id), epoch: recordEpoch(read.cycle) };
     } finally {
         lock.release();
     }
@@ -397,6 +460,8 @@ export function settlementHealthSummary(read, { now = new Date() } = {}) {
         cycle_started_at: null,
         cycle_rebuilt_at: null,
         cycle_rebuilt_because: null,
+        epoch: null,
+        cycle_epoch: null,
         day: null,
         // An older snapshot has no field: an unreadable cap setting is then
         // unknown, not clean, and the daemon republishes on its next cycle.
@@ -433,6 +498,8 @@ export function settlementHealthSummary(read, { now = new Date() } = {}) {
         cycle_started_at: snapshot.cycle_started_at ?? null,
         cycle_rebuilt_at: snapshot.cycle_rebuilt_at ?? null,
         cycle_rebuilt_because: snapshot.cycle_rebuilt_because ?? null,
+        epoch: snapshot.epoch ?? snapshot.cycle_epoch ?? null,
+        cycle_epoch: snapshot.cycle_epoch ?? snapshot.epoch ?? null,
         day: snapshot.day ?? null,
         age_ms: ageMs,
         stale_after_ms: staleAfterMs,

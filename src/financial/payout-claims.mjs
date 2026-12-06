@@ -572,6 +572,88 @@ export function claimSettlementCyclePayouts(root = process.cwd(), { env = proces
 }
 
 /**
+ * Clear the payout-run key a failed cycle recorded, so the next run that joins
+ * the record retries the payouts instead of skipping them.
+ *
+ * `claimSettlementCyclePayouts` is deliberately one-way: once a key is on the
+ * record, every later run treats the cycle's payouts as taken. That is right
+ * for a run that was interrupted while paying — its rows are already reserved
+ * by their own claims, and the claim store decides what may be paid again — but
+ * wrong for a cycle that failed and has to be retried: the next run joins the
+ * still-open record, is refused as `already_claimed`, and the batches the
+ * failure kept from being built stay withheld for the rest of the window.
+ *
+ * Only the key is cleared. The claims of batches that did reach the rail are
+ * untouched, so releasing cannot pay money that already left; it only lets the
+ * cycle's remaining work run. The failed attempt is kept on the record
+ * (`payout_run_released_at`, `payout_run_released_key`,
+ * `payout_run_release_reason`) so the skip can be told from a re-run.
+ *
+ * A record that is missing, names another cycle, or was superseded by a newer
+ * epoch is left alone: this run did not own it. Releasing an already-completed
+ * record is allowed, because a cycle can fail after the completion is stamped
+ * (a batch loop that ends with `failed`, a completion that was written before
+ * the failure was noticed); the key is what the retry reads, not the window.
+ */
+export function releaseSettlementCyclePayouts(root = process.cwd(), {
+    env = process.env,
+    cycleId = null,
+    epoch = null,
+    reason = null,
+    now = new Date()
+} = {}) {
+    const at = now instanceof Date ? now : new Date(now);
+    const callerEpoch = epoch === null || epoch === undefined || String(epoch).trim() === ''
+        ? null
+        : Number(epoch);
+    if (callerEpoch !== null && !Number.isFinite(callerEpoch)) {
+        return { released: false, reason: 'invalid_epoch', error: `epoch ${JSON.stringify(epoch)} is not a number` };
+    }
+    const lock = acquireSettlementCycleLock(settlementCyclePath(root, env), { env });
+    if (!lock) return { released: false, reason: 'record_locked', error: 'the settlement cycle record could not be locked' };
+    try {
+        const read = readSettlementCycle(root, { env });
+        if (read.error) return { released: false, reason: 'record_unreadable', error: read.error };
+        if (!read.cycle) return { released: false, reason: 'record_missing', error: null };
+        if (cycleId && String(read.cycle.cycle_id) !== String(cycleId)) {
+            return { released: false, reason: 'cycle_changed', error: null };
+        }
+        if (callerEpoch !== null && recordEpoch(read.cycle) !== callerEpoch) {
+            return { released: false, reason: 'record_superseded', error: `epoch ${recordEpoch(read.cycle)} !== ${callerEpoch}` };
+        }
+        const storedKey = recordIdempotencyKey(read.cycle);
+        if (storedKey === null) {
+            // Already clear (a retried release, or a run that never claimed).
+            return { released: false, reason: 'no_payout_key', error: null, cycle_id: String(read.cycle.cycle_id) };
+        }
+        const cleared = {};
+        for (const key of [...IDEMPOTENCY_RECORD_KEYS, 'payout_run_key', 'payoutRunKey', 'run_key', 'runKey']) {
+            cleared[key] = null;
+        }
+        try {
+            writeJsonPlainAtomic(read.path, {
+                ...read.cycle,
+                ...cleared,
+                payout_run_released_at: at.toISOString(),
+                payout_run_released_key: storedKey,
+                payout_run_release_reason: reason ?? null
+            });
+        } catch (error) {
+            return { released: false, reason: 'record_unwritable', error: String(error?.message ?? error) };
+        }
+        return {
+            released: true,
+            cycle_id: String(read.cycle.cycle_id),
+            released_key: storedKey,
+            path: read.path,
+            at: at.toISOString()
+        };
+    } finally {
+        lock.release();
+    }
+}
+
+/**
  * The published budget snapshot. A missing file is `snapshot: null` with no
  * error; one that cannot be parsed, or that carries no budget, is an error the
  * caller must treat as "unknown" rather than as an empty budget.

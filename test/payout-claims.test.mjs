@@ -8,11 +8,16 @@ import {
     PAYOUT_CLAIM_CLOSED,
     PAYOUT_CLAIM_EXECUTED,
     claimPayoutBatch,
+    claimSettlementCyclePayouts,
     claimedRevenueEventIds,
+    completeSettlementCycle,
     confirmPayoutBatch,
     openPayoutClaims,
+    openSettlementCycle,
     readPayoutClaims,
+    readSettlementCycle,
     recordPayoutOutcome,
+    releaseSettlementCyclePayouts,
     releasedPayoutAttempts,
     resolvePayoutClaim
 } from '../src/financial/payout-claims.mjs';
@@ -25,6 +30,14 @@ function tempStore(t) {
     const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'payout-claims-')), 'claims.json');
     t.after(() => fs.rmSync(path.dirname(file), { recursive: true, force: true }));
     return { file, env: { PAYOUT_CLAIM_STORE: file } };
+}
+
+/** A cycle record of its own, so the run-key tests never touch a real one. */
+function tempCycle(t) {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'settlement-cycle-'));
+    const file = path.join(root, 'cycle.json');
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    return { root, env: { SETTLEMENT_CYCLE_FILE: file } };
 }
 
 function claim(overrides = {}) {
@@ -301,4 +314,78 @@ test('a claim closed as never sent cannot be confirmed as paid', t => {
     assert.equal(refused.confirmed, false);
     assert.equal(refused.reason, 'never_sent');
     assert.equal(refused.claim.resolution.outcome, 'not_sent');
+});
+
+/**
+ * The payout-run key is cleared by a failed cycle so the next run retries its
+ * payouts. These pin the release, not the storage: a key that is gone lets the
+ * claim through, and a record this run did not own is left alone.
+ */
+test('a released payout-run key lets the same cycle be claimed again', t => {
+    const { root, env } = tempCycle(t);
+    const opened = openSettlementCycle(root, { env, intervalMs: 60_000 });
+
+    const first = claimSettlementCyclePayouts(root, { env, cycleId: opened.cycle_id, epoch: opened.epoch, idempotencyKey: 'run-A' });
+    assert.equal(first.allowed, true);
+    assert.equal(claimSettlementCyclePayouts(root, { env, cycleId: opened.cycle_id, epoch: opened.epoch, idempotencyKey: 'run-A' }).reason, 'already_claimed');
+
+    const released = releaseSettlementCyclePayouts(root, { env, cycleId: opened.cycle_id, epoch: opened.epoch, reason: 'cycle_failed' });
+    assert.equal(released.released, true);
+    assert.equal(released.released_key, 'run-A');
+
+    // The retry the release exists for: the same record, claimed again.
+    const retried = claimSettlementCyclePayouts(root, { env, cycleId: opened.cycle_id, epoch: opened.epoch, idempotencyKey: 'run-A' });
+    assert.equal(retried.allowed, true);
+    assert.equal(retried.reason, undefined);
+
+    // The failed attempt stays on the record, so a skip can be told from a re-run.
+    const record = readSettlementCycle(root, { env }).cycle;
+    assert.equal(record.payout_run_released_key, 'run-A');
+    assert.equal(record.payout_run_release_reason, 'cycle_failed');
+});
+
+test('a released key is cleared from every name a reader may use', t => {
+    const { root, env } = tempCycle(t);
+    const opened = openSettlementCycle(root, { env, intervalMs: 60_000 });
+    claimSettlementCyclePayouts(root, { env, cycleId: opened.cycle_id, idempotencyKey: 'run-B' });
+
+    releaseSettlementCyclePayouts(root, { env, cycleId: opened.cycle_id });
+
+    const record = readSettlementCycle(root, { env }).cycle;
+    for (const field of ['idempotency_key', 'idempotencyKey', 'completed_idempotency_key', 'payout_run_key', 'payoutRunKey', 'run_key', 'runKey']) {
+        assert.ok(!record[field], `${field} still carries the released key`);
+    }
+    assert.equal(releaseSettlementCyclePayouts(root, { env, cycleId: opened.cycle_id }).reason, 'no_payout_key');
+});
+
+test('a release does not touch a record this run did not own', t => {
+    const { root, env } = tempCycle(t);
+    const first = openSettlementCycle(root, { env, intervalMs: 60_000, now: new Date(Date.now() - 120_000) });
+    claimSettlementCyclePayouts(root, { env, cycleId: first.cycle_id, idempotencyKey: 'run-C' });
+    const second = openSettlementCycle(root, { env, intervalMs: 60_000 });
+
+    // A paused process from the old cycle must not clear the new cycle's record.
+    assert.equal(
+        releaseSettlementCyclePayouts(root, { env, cycleId: first.cycle_id }).reason,
+        'cycle_changed'
+    );
+    assert.equal(
+        releaseSettlementCyclePayouts(root, { env, cycleId: second.cycle_id, epoch: first.epoch }).reason,
+        'record_superseded'
+    );
+
+    claimSettlementCyclePayouts(root, { env, cycleId: second.cycle_id, idempotencyKey: 'run-D' });
+    assert.equal(releaseSettlementCyclePayouts(root, { env, cycleId: second.cycle_id }).released, true);
+});
+
+test('a completed cycle can still release its key when its pass failed', t => {
+    const { root, env } = tempCycle(t);
+    const opened = openSettlementCycle(root, { env, intervalMs: 60_000 });
+    claimSettlementCyclePayouts(root, { env, cycleId: opened.cycle_id, idempotencyKey: 'run-E' });
+    completeSettlementCycle(root, { env, cycleId: opened.cycle_id, idempotencyKey: 'run-E' });
+
+    // A batch loop can fail after the completion was stamped; the next run reads
+    // the key, not the window, so the release must still apply.
+    assert.equal(releaseSettlementCyclePayouts(root, { env, cycleId: opened.cycle_id }).released, true);
+    assert.equal(readSettlementCycle(root, { env }).cycle.payout_run_key, null);
 });

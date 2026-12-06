@@ -57,6 +57,7 @@ import {
   openSettlementCycle,
   payoutClaimStorePath,
   readPayoutClaims,
+  releaseSettlementCyclePayouts,
   settlementHealthPath,
   recordPayoutOutcome,
   recordPayoutReturn,
@@ -818,6 +819,53 @@ export async function startAutoSettlementDaemon() {
   return intervalId;
 }
 
+// How many times a locked cycle record is retried before the cycle fails. The
+// claim itself waits `SETTLEMENT_CYCLE_LOCK_TIMEOUT_MS` for the lock, so a
+// holder has to be well past that already for these to be used up.
+const PAYOUT_RUN_KEY_ATTEMPTS = 3;
+const PAYOUT_RUN_KEY_RETRY_MS = 250;
+
+/**
+ * Record the cycle's payout-run key, retrying a lock that is still held.
+ *
+ * The claim reports `record_locked` when it could not take the cycle record's
+ * lock within its own wait. Returning that as a refusal would skip the cycle's
+ * payouts over a writer that was only mid-write, so the wait is repeated a few
+ * times; every other answer (`already_claimed`, `record_unreadable`, …) is
+ * final and returned as it came, as is a lock that never frees.
+ *
+ * `claim` is the seam this retry is tested through. The real
+ * `claimSettlementCyclePayouts` takes the record's own lock and holds it for
+ * microseconds, and `openSettlementCycle` has already released it by the time
+ * the claim runs, so `record_locked` cannot be produced on demand there.
+ * Production passes nothing and gets the real claim; a test passes a stub that
+ * reports a lock and then frees it. `retryDelayMs: 0` keeps such a test from
+ * waiting out the real backoff.
+ */
+export async function claimSettlementCyclePayoutRun(cycle, {
+  claim = options => claimSettlementCyclePayouts(process.cwd(), options),
+  retryDelayMs = PAYOUT_RUN_KEY_RETRY_MS
+} = {}) {
+  let result = null;
+  for (let attempt = 1; attempt <= PAYOUT_RUN_KEY_ATTEMPTS; attempt += 1) {
+    result = await claim({
+      cycleId: cycle.cycle_id,
+      epoch: cycle.epoch,
+      idempotencyKey: state.cycleId ?? cycle.cycle_id,
+      env: process.env
+    });
+    if (result?.allowed || result?.reason !== 'record_locked') return result;
+    if (attempt < PAYOUT_RUN_KEY_ATTEMPTS) {
+      console.warn(
+        `⚠️ The payout-run key for settlement cycle ${cycle.cycle_id} is locked; ` +
+        `retrying (${attempt} of ${PAYOUT_RUN_KEY_ATTEMPTS}) in ${retryDelayMs}ms.`
+      );
+      await new Promise(resolve => setTimeout(resolve, retryDelayMs));
+    }
+  }
+  return { ...result, attempts: PAYOUT_RUN_KEY_ATTEMPTS };
+}
+
 /**
  * Main settlement cycle - runs periodically
  */
@@ -825,7 +873,11 @@ export async function performSettlementCycle({
   revenueEntity = null,
   base44: base44Override = null,
   ownerCheck = preExecutionOwnerCheck,
-  dryRun = false
+  dryRun = false,
+  // The seam the "completion cannot be written" case is tested through: the
+  // real record can only be made unwritable from a test by holding its lock,
+  // which `openSettlementCycle` would fail on first. Production passes nothing.
+  completeCycle = completeSettlementCycle
 } = {}) {
   const latch = emergencyStopState();
   if (state.emergencyStopped || latch.stopped) {
@@ -837,6 +889,11 @@ export async function performSettlementCycle({
   console.log(`\n🔄 [${new Date().toISOString()}] Starting settlement cycle...`);
 
   let failed = false;
+  // Set once this run owns the cycle's payout-run key, so a failed cycle can
+  // clear it and the next run that joins the record retries the payouts.
+  let payoutRunKeyClaimed = false;
+  let payoutRunCycleId = null;
+  let payoutRunEpoch = null;
 
   if (dryRun) {
     console.log('DRY RUN: no claims, exports or payouts will be made.');
@@ -964,12 +1021,24 @@ export async function performSettlementCycle({
     // A cycle that already carries one has already paid (or is paying) and is
     // not paid again, so a crash-loop or a second process joining the open
     // window cannot duplicate a payout. Epoch fencing is preserved.
-    const payoutClaim = claimSettlementCyclePayouts(process.cwd(), {
-      cycleId: cycle.cycle_id,
-      epoch: cycle.epoch,
-      idempotencyKey: state.cycleId ?? cycle.cycle_id,
-      env: process.env
-    });
+    //
+    // A locked record is not an answer about the payouts: it says another
+    // writer was mid-write, which is a moment, not a settled cycle. Treating it
+    // as `already_claimed` skipped a whole cycle's payouts over a lock a retry
+    // would have taken, so it is retried here and only a lock that stays held
+    // fails the cycle — leaving the record open for the next run, which joins it
+    // and tries again.
+    const payoutClaim = await claimSettlementCyclePayoutRun(cycle);
+    if (!payoutClaim.allowed && payoutClaim.reason === 'record_locked') {
+      failed = true;
+      const message =
+        `the payout-run key for settlement cycle ${cycle.cycle_id} stayed locked after ` +
+        `${PAYOUT_RUN_KEY_ATTEMPTS} attempts; no payout was sent this run, and the cycle is left ` +
+        `open so the next run retries it`;
+      console.error(`❌ ${message}`);
+      reportSettlementFailure(new Error(message), { phase: 'cycle' });
+      return;
+    }
     if (!payoutClaim.allowed) {
       console.log(`⏭️ Settlement cycle ${cycle.cycle_id} payouts already claimed (${payoutClaim.reason}); skipping duplicate run.`);
       const completed = completeSettlementCycle(process.cwd(), { cycleId: cycle.cycle_id, epoch: cycle.epoch, idempotencyKey: state.cycleId ?? cycle.cycle_id });
@@ -980,6 +1049,9 @@ export async function performSettlementCycle({
       }
       return;
     }
+    payoutRunKeyClaimed = true;
+    payoutRunCycleId = cycle.cycle_id;
+    payoutRunEpoch = cycle.epoch;
 
     // From here the cycle knows the queue, so the holds it records replace the
     // previous cycle's set. A cycle that fails before this leaves old holds
@@ -1038,19 +1110,61 @@ export async function performSettlementCycle({
       // that failed before that leaves the previous file (and its `at`) alone
       // instead of publishing a budget it never checked.
       writeDaemonHealth();
-      // The cycle's pass is finished, so the next run opens a new budget even
-      // when it starts inside this window — normal back-to-back cycles keep
-      // their own cap. A run that dies before this leaves the record open and
-      // the next one joins it, which is what keeps a crash-loop throttled.
-      const completed =     completeSettlementCycle(process.cwd(), { cycleId: state.cycleId, epoch: state.cycleEpoch, idempotencyKey: state.cycleId });
-      if (!completed.completed) {
-        const message =
-          `the settlement cycle ${state.cycleId ?? '(unknown)'} could not be marked complete ` +
-          `(${completed.error ?? completed.reason}); the next run will join this cycle's budget`;
-        console.error(`❌ ${message}`);
-        state.addError(new Error(message));
+      // A cycle that succeeded closes its record, so the next run opens its own
+      // budget even inside this window — normal back-to-back cycles keep their
+      // own cap. A cycle that failed does not: closing it handed the retry a
+      // brand-new cycle, and so a fresh per-cycle budget, which is the reset
+      // this record exists to prevent — and it made clearing the payout-run key
+      // pointless, because the next run opened a new record with no key instead
+      // of joining this one. Left open, the next run inside the window joins
+      // the same cycle, spends the budget it has already spent, and finds the
+      // key cleared below.
+      //
+      // A completion that cannot be written is reported and leaves the record
+      // open *with* its key: the payouts of a cycle that did not fail were
+      // made, so a later run that joins it must still skip them.
+      if (!failed) {
+        const completed = completeCycle(process.cwd(), {
+          cycleId: state.cycleId,
+          epoch: state.cycleEpoch,
+          idempotencyKey: state.cycleId
+        });
+        if (!completed.completed) {
+          const message =
+            `the settlement cycle ${state.cycleId ?? '(unknown)'} could not be marked complete ` +
+            `(${completed.error ?? completed.reason}); the next run will join this cycle's budget`;
+          console.error(`❌ ${message}`);
+          state.addError(new Error(message));
+        }
+      } else {
+        console.log(
+          `↩️ Settlement cycle ${state.cycleId ?? '(unknown)'} failed; leaving its record open ` +
+          `so the next run joins it and retries with the same budget`
+        );
       }
       state.endHoldCycle();
+    }
+
+    // A cycle that failed after its payout-run key was recorded is cleared here,
+    // so the next run that joins this record pays the batches the failure kept
+    // from being built instead of being refused as `already_claimed`. Only the
+    // key goes: the claims of batches that did reach the rail are untouched, so
+    // no money that already left can be paid again.
+    if (failed && payoutRunKeyClaimed) {
+      const released = releaseSettlementCyclePayouts(process.cwd(), {
+        cycleId: payoutRunCycleId,
+        epoch: payoutRunEpoch,
+        reason: 'cycle_failed'
+      });
+      if (released.released) {
+        console.log(`🔓 Cleared the payout-run key for settlement cycle ${released.cycle_id}; the next run will retry its payouts.`);
+      } else if (released.reason !== 'no_payout_key') {
+        const message =
+          `the payout-run key for settlement cycle ${payoutRunCycleId ?? '(unknown)'} could not be cleared ` +
+          `after a failed cycle (${released.error ?? released.reason}); the next run may skip this cycle's payouts`;
+        console.error(`⚠️ ${message}`);
+        state.addError(new Error(message));
+      }
     }
 
     // A cycle that ran without a cycle or batch failure closes the daemon line,

@@ -2711,6 +2711,90 @@ test('a capture refunded before settlement is exported net of the refund', async
     assert.doesNotMatch(csvText(), /,19,USD,/, 'the refunded 7 is never paid out');
 });
 
+test('a cycle that fails a batch clears its payout-run key so the next run retries', async () => {
+    resetStop();
+    resetClaims();
+    writeEvents([revenueEvent('evt-release-1', 19)]);
+
+    // The batch raises after the cycle's payout-run key was recorded: a file
+    // stands where the CSV export directory goes, so the export instruction
+    // cannot be written. That is the shape of a failed cycle the release exists
+    // for — the key is on the record but the payouts it guards were not made.
+    fs.rmSync(exportsDir, { recursive: true, force: true });
+    fs.writeFileSync(exportsDir, 'not a directory');
+    try {
+        await daemon.performSettlementCycle();
+    } finally {
+        fs.rmSync(exportsDir, { force: true });
+        fs.mkdirSync(exportsDir, { recursive: true });
+    }
+
+    const record = readSettlementCycle(process.cwd()).cycle;
+    assert.equal(record.payout_run_release_reason, 'cycle_failed');
+    assert.ok(record.payout_run_released_key, 'the failed cycle kept the key it had claimed');
+    assert.ok(!record.payout_run_key && !record.idempotency_key,
+        'the key is cleared, so a run that joins this record retries the payouts instead of skipping');
+    assert.ok(!record.completed_at, 'a failed cycle leaves its record open for the retry to join');
+});
+
+test('a failed cycle leaves its record open, so the next run joins it instead of opening a fresh budget', async () => {
+    resetStop();
+    resetClaims();
+    writeEvents([revenueEvent('evt-open-1', 19)]);
+
+    fs.rmSync(exportsDir, { recursive: true, force: true });
+    fs.writeFileSync(exportsDir, 'not a directory');
+    let completionCalls = 0;
+    try {
+        await daemon.performSettlementCycle({
+            completeCycle: () => {
+                completionCalls += 1;
+                throw new Error('a failed cycle must not close its record');
+            }
+        });
+    } finally {
+        fs.rmSync(exportsDir, { force: true });
+        fs.mkdirSync(exportsDir, { recursive: true });
+    }
+
+    assert.equal(completionCalls, 0, 'a failed cycle is never marked complete');
+    const failedRun = readSettlementCycle(process.cwd()).cycle;
+    assert.ok(!failedRun.completed_at, 'the failed record is left open');
+    const cycleId = failedRun.cycle_id;
+
+    // The queue still holds an unrelated row, so the retry has work to do.
+    writeEvents([revenueEvent('evt-open-2', 19)]);
+    await daemon.performSettlementCycle();
+
+    const retried = readSettlementCycle(process.cwd()).cycle;
+    assert.equal(retried.cycle_id, cycleId, 'the retry joined the failed cycle instead of opening a new one');
+    assert.ok(retried.payout_run_key, 'the retry claimed the payouts the failed run was refused');
+    assert.ok(retried.completed_at, 'a successful retry closes the cycle');
+    assert.ok(exportFiles().some(name => name.includes('evt') || name.endsWith('.csv')), 'the retry exported the row');
+});
+
+test('a cycle whose completion cannot be written keeps its payout-run key', async () => {
+    resetStop();
+    resetClaims();
+    writeEvents([revenueEvent('evt-unwritable-1', 19)]);
+    fs.rmSync(exportsDir, { recursive: true, force: true });
+    fs.mkdirSync(exportsDir, { recursive: true });
+
+    let completionCalls = 0;
+    await daemon.performSettlementCycle({
+        completeCycle: () => {
+            completionCalls += 1;
+            return { completed: false, reason: 'record_unwritable', error: 'disk full' };
+        }
+    });
+
+    assert.equal(completionCalls, 1, 'a cycle that did not fail still tries to close its record');
+    const record = readSettlementCycle(process.cwd()).cycle;
+    assert.ok(!record.completed_at, 'the record stays open when the completion cannot be written');
+    assert.ok(record.payout_run_key, 'the key stays, because this cycle did pay');
+    assert.ok(exportFiles().length > 0, 'the batch was exported before the completion was attempted');
+});
+
 test('a persisted stop survives a restart and refuses --once until it is cleared', async () => {
     resetClaims();
     fs.rmSync(exportsDir, { recursive: true, force: true });
@@ -3015,4 +3099,51 @@ test('dry run prints the rows it would pay without claiming or exporting', async
     assert.match(result.stdout, /19\.00/);
     assert.equal(claims().length, 0, 'a dry run claims nothing');
     assert.equal(fs.readdirSync(exportsDir).length, 0, 'a dry run exports nothing');
+});
+
+/**
+ * The payout-run claim is a synchronous read-modify-write of the cycle record,
+ * and its lock is held for microseconds between `openSettlementCycle` releasing
+ * it and the claim taking it — so `record_locked` cannot be produced against the
+ * real record on demand. These drive the retry through its injected claim.
+ */
+test('a locked payout-run claim is retried when the lock frees, not skipped', async () => {
+    const cycle = { cycle_id: 'CYCLE_RETRY_TEST', epoch: 7 };
+    const calls = [];
+    const claim = options => {
+        calls.push(options);
+        return calls.length === 1
+            ? { allowed: false, reason: 'record_locked', error: 'the record is held' }
+            : { allowed: true, claimed: true, epoch: options.epoch };
+    };
+
+    const result = await daemon.claimSettlementCyclePayoutRun(cycle, { claim, retryDelayMs: 0 });
+
+    assert.equal(result.allowed, true, 'the retry took the claim the second time');
+    assert.equal(calls.length, 2, 'the locked attempt was retried, not treated as a refusal');
+    assert.equal(calls[0].cycleId, 'CYCLE_RETRY_TEST');
+    assert.equal(calls[1].epoch, 7, 'the retry names the same cycle and epoch');
+});
+
+test('only a locked record is retried; any other refusal is final', async () => {
+    let calls = 0;
+    const result = await daemon.claimSettlementCyclePayoutRun(
+        { cycle_id: 'CYCLE_RETRY_TEST', epoch: 7 },
+        { claim: () => { calls += 1; return { allowed: false, reason: 'already_claimed', idempotency_key: 'run-X' }; }, retryDelayMs: 0 }
+    );
+
+    assert.equal(result.reason, 'already_claimed');
+    assert.equal(calls, 1, 'a cycle another run already claimed is not retried');
+});
+
+test('a lock that never frees is reported after the last attempt', async () => {
+    let calls = 0;
+    const result = await daemon.claimSettlementCyclePayoutRun(
+        { cycle_id: 'CYCLE_RETRY_TEST', epoch: 7 },
+        { claim: () => { calls += 1; return { allowed: false, reason: 'record_locked' }; }, retryDelayMs: 0 }
+    );
+
+    assert.equal(result.reason, 'record_locked');
+    assert.equal(result.allowed, false);
+    assert.equal(calls, 3, 'the retry has a bound');
 });

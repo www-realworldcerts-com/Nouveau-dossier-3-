@@ -583,15 +583,25 @@ test('a second batch in one cycle is held once the first spends the cycle budget
     // cap can hold one. The second capture id differs because one provider
     // capture pays once: the first batch settles its row before the second is
     // considered.
+    //
+    // The daemon reads the ledger newest first, so which batch spends the cap is
+    // decided by these two rows' `created_date`. Leaving both at `hoursAgo(48)`
+    // made that a coin toss: the fixtures are built a fraction of a millisecond
+    // apart, and when the second crossed a millisecond boundary it sorted ahead
+    // of the first and took the budget, failing the case in roughly one full run
+    // in five. The ages are pinned apart so the order the assertions describe is
+    // the order that runs.
     writeEvents([
         revenueEvent('evt-cycle-share-1', 19),
         revenueEvent('evt-cycle-share-2', 2500, {
+            created_at: hoursAgo(49),
+            created_date: hoursAgo(49),
             verification_proof: {
                 type: 'paypal_capture',
                 psp_id: '7AB12345CD678901E',
                 amount: 2500,
                 currency: 'USD',
-                timestamp: hoursAgo(48)
+                timestamp: hoursAgo(49)
             }
         })
     ]);

@@ -108,12 +108,18 @@ export function probeCheckoutAttemptStore(directory) {
 
 // Linux `statfs` type values (f_type). A network filesystem is the only positive
 // evidence of shared storage readable from the path itself.
+//
+// 9p is deliberately not here. It is a transport as much as a filesystem: a
+// gVisor or Docker sandbox mounts its own root, /tmp and bind mounts over 9p on
+// a socketpair to the supervisor (`trans=fd`), which no other instance can
+// reach, and the same f_type also covers a genuine export from another host. The
+// type alone therefore proves neither sharing nor instance locality, so such a
+// path stays `unknown` instead of being reported as shared storage it is not.
 const NETWORK_FILESYSTEM_TYPES = new Set([
     0x6969, // nfs
     0xff534d42, // cifs
     0xfe534d42, // smb2
-    0x517b, // smb
-    0x01021997 // 9p
+    0x517b // smb
 ]);
 // Memory-backed filesystems cannot outlive a restart, let alone an instance.
 const VOLATILE_FILESYSTEM_TYPES = new Set([

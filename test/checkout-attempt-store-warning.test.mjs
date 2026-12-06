@@ -142,6 +142,16 @@ test('storage classification separates network mounts from volatile and unknown 
         'unknown',
         'a plain local volume on one host is neither proved shared nor proved per instance'
     );
+    assert.deepEqual(
+        classifyCheckoutAttemptStorage({ directory: '/tmp/store', env: {}, filesystemType: 0x01021997 }),
+        { configured: true, storage: 'unknown', filesystem: '9p', volatile: false, runtime: null },
+        '9p is a sandbox transport as often as a host export, so its type proves neither sharing nor instance locality'
+    );
+    assert.equal(
+        classifyCheckoutAttemptStorage({ directory: '/tmp/store', env, filesystemType: 0x01021997 }).storage,
+        'instance_local',
+        'without a shared-mount claim, a serverless runtime still decides a 9p path'
+    );
 });
 
 test('a configured but unwritable checkout attempt store is not reported as durable', () => {

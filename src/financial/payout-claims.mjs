@@ -175,11 +175,22 @@ const IDEMPOTENCY_KEYS = [
     'completionKey', 'completion_key', 'completionToken', 'completion_token', 'completion',
     'completionId', 'completion_id', 'key', 'token_key'
 ];
-const IDEMPOTENCY_RECORD_KEYS = [
+/**
+ * The one field a payout-run (completion) key is written to.
+ *
+ * Earlier versions persisted the same key under every name a reader might use;
+ * the record this wrote is still on disk, so the names below stay readable and
+ * a release still clears them when it finds one. Nothing new is written under
+ * them: a single field is what the claim, the completion and the release touch.
+ */
+const PAYOUT_RUN_KEY_FIELD = 'payout_run_key';
+const PAYOUT_RUN_KEY_ALIASES = [
     'completed_idempotency_key', 'idempotency_key', 'idempotencyKey', 'idempotency',
     'idempotency_token', 'idempotencyToken', 'completion_key', 'completionKey',
-    'completion_token', 'completionToken', 'completed_key'
+    'completion_token', 'completionToken', 'completed_key',
+    'payoutRunKey', 'run_key', 'runKey'
 ];
+const PAYOUT_RUN_KEY_READ_FIELDS = [PAYOUT_RUN_KEY_FIELD, ...PAYOUT_RUN_KEY_ALIASES];
 
 /** Read an idempotency key off the caller's options, accepting any alias. */
 function optionIdempotencyKey(options = {}) {
@@ -196,7 +207,7 @@ function optionIdempotencyKey(options = {}) {
 /** Read an idempotency key recorded on a cycle record, accepting any alias. */
 function recordIdempotencyKey(record) {
     if (!record || typeof record !== 'object' || Array.isArray(record)) return null;
-    for (const key of IDEMPOTENCY_RECORD_KEYS) {
+    for (const key of PAYOUT_RUN_KEY_READ_FIELDS) {
         const v = record[key];
         if (v !== null && v !== undefined && String(v).trim() !== '') return String(v);
     }
@@ -466,18 +477,9 @@ export function completeSettlementCycle(root = process.cwd(), { env = process.en
                 cycle_epoch: epochValue,
                 token: epochValue,
                 fence_token: epochValue,
-                // Persist the idempotency key under every likely field name.
-                completed_idempotency_key: keyToStore,
-                idempotency_key: keyToStore,
-                idempotencyKey: keyToStore,
-                idempotency: keyToStore,
-                idempotency_token: keyToStore,
-                idempotencyToken: keyToStore,
-                completion_key: keyToStore,
-                completionKey: keyToStore,
-                completion_token: keyToStore,
-                completionToken: keyToStore,
-                completed_key: keyToStore,
+                // One canonical field for the key; reads still tolerate the
+                // names it was written under on records that already exist.
+                [PAYOUT_RUN_KEY_FIELD]: keyToStore,
                 completed_at: at.toISOString()
             });
         } catch (error) {
@@ -501,9 +503,11 @@ export function completeSettlementCycle(root = process.cwd(), { env = process.en
 /**
  * Record and check a settlement-cycle completion (payout-run) key BEFORE any
  * payout runs, so a crash-loop or a second process joining an open cycle cannot
- * pay the same batch twice. The key is persisted under every likely alias; a
- * cycle that already carries one is not paid again (idempotent skip). Epoch
- * fencing is preserved: a superseded record is not overwritten.
+ * pay the same batch twice. The key is written to one canonical field
+ * (`payout_run_key`) and read back from that field or any name an existing
+ * record carries it under; a cycle that already carries one is not paid again
+ * (idempotent skip). Epoch fencing is preserved: a superseded record is not
+ * overwritten.
  */
 export function claimSettlementCyclePayouts(root = process.cwd(), { env = process.env, cycleId = null, now = new Date(), ...rest } = {}) {
     const callerEpoch = optionEpoch(rest);
@@ -535,7 +539,7 @@ export function claimSettlementCyclePayouts(root = process.cwd(), { env = proces
         }
         const epochValue = recordEpoch(read.cycle);
         const keyToStore = resolvedKey ?? null;
-        const aliases = {
+        const epochAliases = {
             epoch: epochValue,
             fence: epochValue,
             fencing_token: epochValue,
@@ -543,25 +547,14 @@ export function claimSettlementCyclePayouts(root = process.cwd(), { env = proces
             generation: epochValue,
             cycle_epoch: epochValue,
             token: epochValue,
-            fence_token: epochValue,
-            completed_idempotency_key: keyToStore,
-            idempotency_key: keyToStore,
-            idempotencyKey: keyToStore,
-            idempotency: keyToStore,
-            idempotency_token: keyToStore,
-            idempotencyToken: keyToStore,
-            completion_key: keyToStore,
-            completionKey: keyToStore,
-            completion_token: keyToStore,
-            completionToken: keyToStore,
-            completed_key: keyToStore,
-            payout_run_key: keyToStore,
-            payoutRunKey: keyToStore,
-            run_key: keyToStore,
-            runKey: keyToStore
+            fence_token: epochValue
         };
         try {
-            writeJsonPlainAtomic(read.path, { ...read.cycle, ...aliases });
+            writeJsonPlainAtomic(read.path, {
+                ...read.cycle,
+                ...epochAliases,
+                [PAYOUT_RUN_KEY_FIELD]: keyToStore
+            });
         } catch (error) {
             return { allowed: false, reason: 'record_unwritable', error: String(error?.message ?? error) };
         }
@@ -626,9 +619,15 @@ export function releaseSettlementCyclePayouts(root = process.cwd(), {
             // Already clear (a retried release, or a run that never claimed).
             return { released: false, reason: 'no_payout_key', error: null, cycle_id: String(read.cycle.cycle_id) };
         }
-        const cleared = {};
-        for (const key of [...IDEMPOTENCY_RECORD_KEYS, 'payout_run_key', 'payoutRunKey', 'run_key', 'runKey']) {
-            cleared[key] = null;
+        // The canonical field is always written, so a record this run claimed
+        // ends up with an explicit null. A legacy name is nulled only when this
+        // record actually carries one: that is how a record written before the
+        // key was collapsed is released, without scattering the old names onto
+        // every record the release touches.
+        const cleared = { [PAYOUT_RUN_KEY_FIELD]: null };
+        for (const key of PAYOUT_RUN_KEY_ALIASES) {
+            const value = read.cycle[key];
+            if (value !== null && value !== undefined) cleared[key] = null;
         }
         try {
             writeJsonPlainAtomic(read.path, {

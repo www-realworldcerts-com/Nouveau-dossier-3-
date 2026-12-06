@@ -355,6 +355,9 @@ test('a released key is cleared from every name a reader may use', t => {
     for (const field of ['idempotency_key', 'idempotencyKey', 'completed_idempotency_key', 'payout_run_key', 'payoutRunKey', 'run_key', 'runKey']) {
         assert.ok(!record[field], `${field} still carries the released key`);
     }
+    for (const field of ['idempotency_key', 'idempotencyKey', 'completed_idempotency_key', 'payoutRunKey', 'run_key', 'runKey']) {
+        assert.ok(!Object.prototype.hasOwnProperty.call(record, field), `${field} was written for a key that only lives in payout_run_key`);
+    }
     assert.equal(releaseSettlementCyclePayouts(root, { env, cycleId: opened.cycle_id }).reason, 'no_payout_key');
 });
 
@@ -376,6 +379,45 @@ test('a release does not touch a record this run did not own', t => {
 
     claimSettlementCyclePayouts(root, { env, cycleId: second.cycle_id, idempotencyKey: 'run-D' });
     assert.equal(releaseSettlementCyclePayouts(root, { env, cycleId: second.cycle_id }).released, true);
+});
+
+test('a claim writes the payout-run key to one canonical field', t => {
+    const { root, env } = tempCycle(t);
+    const opened = openSettlementCycle(root, { env, intervalMs: 60_000 });
+
+    const claimed = claimSettlementCyclePayouts(root, { env, cycleId: opened.cycle_id, idempotencyKey: 'run-F' });
+    assert.equal(claimed.allowed, true);
+
+    const record = readSettlementCycle(root, { env }).cycle;
+    assert.equal(record.payout_run_key, 'run-F');
+    for (const field of ['completed_idempotency_key', 'idempotency_key', 'idempotencyKey', 'idempotency',
+        'idempotency_token', 'idempotencyToken', 'completion_key', 'completionKey',
+        'completion_token', 'completionToken', 'completed_key', 'payoutRunKey', 'run_key', 'runKey']) {
+        assert.ok(!Object.prototype.hasOwnProperty.call(record, field), `${field} was written alongside the canonical field`);
+    }
+});
+
+test('a record written before the key was collapsed is still read and released', t => {
+    const { root, env } = tempCycle(t);
+    const opened = openSettlementCycle(root, { env, intervalMs: 60_000 });
+    // A record from an older version: the key under a name nothing writes today.
+    const legacy = JSON.parse(fs.readFileSync(env.SETTLEMENT_CYCLE_FILE, 'utf8'));
+    delete legacy.payout_run_key;
+    legacy.idempotency_key = 'run-G';
+    fs.writeFileSync(env.SETTLEMENT_CYCLE_FILE, JSON.stringify(legacy, null, 2));
+
+    const refused = claimSettlementCyclePayouts(root, { env, cycleId: opened.cycle_id, idempotencyKey: 'run-G' });
+    assert.equal(refused.reason, 'already_claimed', 'the old name still counts as this cycle\'s key');
+    assert.equal(refused.idempotency_key, 'run-G');
+
+    const released = releaseSettlementCyclePayouts(root, { env, cycleId: opened.cycle_id });
+    assert.equal(released.released, true);
+    assert.equal(released.released_key, 'run-G');
+
+    const record = readSettlementCycle(root, { env }).cycle;
+    assert.ok(!record.idempotency_key, 'the name the record actually carries is cleared, or the retry still reads it');
+    assert.equal(record.payout_run_key, null);
+    assert.equal(claimSettlementCyclePayouts(root, { env, cycleId: opened.cycle_id, idempotencyKey: 'run-G' }).allowed, true);
 });
 
 test('a completed cycle can still release its key when its pass failed', t => {

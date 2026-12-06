@@ -3245,6 +3245,15 @@ if (import.meta.url === pathToFileURL(process.argv[1]).href) {
   // any of them acts on it — including a single cycle or a dry run.
   reportAggregateApprovalCapConfig();
 
+  // `--write-off-row` and `--resolve-claim` below schedule their command and
+  // exit from its callback, so the standalone daemon at the bottom of this
+  // block must not start beside them. It did: the daemon's first settlement
+  // cycle reconciles a claim whose rows look accounted for and closes it, and
+  // depending on which write landed first `--resolve-claim` then failed as
+  // `claim_already_closed` — the same command succeeding or failing by timing.
+  const oneShotCommand = ['--write-off-row', '--resolve-claim']
+    .some(flag => process.argv.includes(flag));
+
   if (process.argv.includes('--clear-emergency-stop')) {
     const result = clearEmergencyStop(process.cwd());
     if (result.cleared) {
@@ -3391,6 +3400,8 @@ if (import.meta.url === pathToFileURL(process.argv[1]).href) {
       console.error(`❌ ${error?.message ?? error}`);
       process.exit(1);
     });
+  } else if (oneShotCommand) {
+    // Handled above; its callback is the only thing left to wait for.
   } else if (process.argv.includes('--once')) {
     const latch = emergencyStopState();
     if (state.emergencyStopped || latch.stopped) {

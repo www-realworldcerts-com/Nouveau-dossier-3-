@@ -502,3 +502,61 @@ test('a claim store that cannot be read is a finding, not a clean audit', () => 
     assert.match(finding.detail, /could not be read/);
     assert.match(evidence.payout_claims.store_error, /JSON/i);
 });
+
+test('a store that parses but holds invalid or duplicated claims is a critical finding', () => {
+    const root = tempRoot();
+    const file = path.join(root, 'data', 'financial', 'payout-claims.json');
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const claimedAt = NOW.toISOString();
+    fs.writeFileSync(file, JSON.stringify({
+        version: 1,
+        claims: [
+            // No rail: the row cannot be reconciled at a provider.
+            { batch_id: 'BATCH_DUPLICATE_1', revenue_event_ids: ['rev-1'], amount: 10, currency: 'USD', status: 'closed', claimed_at: claimedAt },
+            // The same batch id twice: one id would cover two payments.
+            { batch_id: 'BATCH_DUPLICATE_1', rail: 'PAYONEER', revenue_event_ids: ['rev-2'], amount: 10, currency: 'USD', status: 'closed', claimed_at: claimedAt }
+        ]
+    }));
+
+    const { findings, evidence } = detectSilentFailures(cleanOptions(root));
+
+    const finding = findings.find(item => item.code === 'PAYOUT_CLAIM_STORE_MALFORMED');
+    assert.ok(finding, 'valid JSON is not a valid store');
+    assert.equal(finding.severity, 'critical');
+    assert.match(finding.detail, /BATCH_DUPLICATE_1/);
+    assert.match(finding.detail, /no open claims/);
+
+    const kinds = evidence.payout_claims.integrity.map(problem => problem.kind);
+    assert.ok(kinds.includes('claim_fields'), 'a missing claim field is reported');
+    assert.ok(kinds.includes('duplicate_batch_id'), 'a reused batch id is reported');
+    assert.match(
+        evidence.payout_claims.integrity.find(problem => problem.kind === 'duplicate_batch_id').detail,
+        /BATCH_DUPLICATE_1/
+    );
+});
+
+test('a store missing its claims array is reported as malformed, not just unreadable', () => {
+    const root = tempRoot();
+    const file = path.join(root, 'data', 'financial', 'payout-claims.json');
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify({ version: 1, store: {} }));
+
+    const malformed = detectSilentFailures(cleanOptions(root));
+    const finding = malformed.findings.find(item => item.code === 'PAYOUT_CLAIM_STORE_MALFORMED');
+    assert.ok(finding, 'a shape that is not the store is reported');
+    assert.deepEqual(
+        malformed.evidence.payout_claims.integrity.map(problem => problem.kind),
+        ['store_shape']
+    );
+    assert.equal(
+        malformed.findings.some(item => item.code === 'PAYOUT_CLAIM_UNRESOLVED'),
+        true,
+        'the read still fails closed, so both facts are reported'
+    );
+
+    const cleanRoot = tempRoot();
+    writeClaims(cleanRoot, []);
+    const clean = detectSilentFailures(cleanOptions(cleanRoot));
+    assert.equal(clean.findings.some(item => item.code === 'PAYOUT_CLAIM_STORE_MALFORMED'), false);
+    assert.deepEqual(clean.evidence.payout_claims.integrity, [], 'a healthy store has no problems');
+});

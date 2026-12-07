@@ -228,6 +228,60 @@ test('the claim store is reported off production too, without failing the prefli
     assert.deepEqual(claim.env, ['PAYOUT_CLAIM_STORE']);
 });
 
+test('a claim store that parses but holds invalid claims fails the preflight', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'doctor-money-claims-'));
+    const store = path.join(dir, 'payout-claims.json');
+    const claimedAt = new Date().toISOString();
+    fs.writeFileSync(store, JSON.stringify({
+        version: 1,
+        claims: [
+            { batch_id: 'BATCH_DOCTOR_1', rail: 'PAYONEER', revenue_event_ids: ['rev-1'], amount: 10, currency: 'USD', status: 'closed', claimed_at: claimedAt },
+            { batch_id: 'BATCH_DOCTOR_1', rail: 'PAYONEER', revenue_event_ids: ['rev-2'], amount: 10, currency: 'USD', status: 'closed', claimed_at: claimedAt }
+        ]
+    }));
+
+    try {
+        const run = await runDoctor({ overrides: { ...COMPLETE, PAYOUT_CLAIM_STORE: store } });
+        assert.equal(run.status, 1, run.stdout + run.stderr);
+
+        const claim = steps(run).find(step => step.id === 'payout_claim_store_integrity');
+        assert.equal(claim.status, 'fail');
+        assert.match(claim.detail, /BATCH_DOCTOR_1/);
+        assert.match(claim.detail, /no open claims/);
+        assert.deepEqual(claim.env, ['PAYOUT_CLAIM_STORE']);
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('a valid claim store passes the integrity step', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'doctor-money-claims-'));
+    const store = path.join(dir, 'payout-claims.json');
+    fs.writeFileSync(store, JSON.stringify({
+        version: 1,
+        claims: [{
+            batch_id: 'BATCH_DOCTOR_OK',
+            rail: 'PAYONEER',
+            revenue_event_ids: ['rev-1'],
+            amount: 10,
+            currency: 'USD',
+            status: 'closed',
+            claimed_at: new Date().toISOString()
+        }]
+    }));
+
+    try {
+        const run = await runDoctor({ overrides: { ...COMPLETE, PAYOUT_CLAIM_STORE: store } });
+        assert.equal(run.status, 0, run.stdout + run.stderr);
+
+        const claim = steps(run).find(step => step.id === 'payout_claim_store_integrity');
+        assert.equal(claim.status, 'ok');
+        assert.match(claim.detail, /1 claim\(s\)/);
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
 test('the tick check fails when the deployed /health reports blocks_checkout', async (t) => {
     const server = http.createServer((req, res) => {
         res.writeHead(200, { 'content-type': 'application/json' });

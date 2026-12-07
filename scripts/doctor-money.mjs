@@ -15,7 +15,7 @@ import {
     planCheckoutReplayProtection,
     probeCheckoutAttemptStore
 } from '../src/sales/checkout-attempts.mjs';
-import { assessPayoutClaimStoreStorage } from '../src/financial/payout-claims.mjs';
+import { assessPayoutClaimStoreStorage, readPayoutClaims } from '../src/financial/payout-claims.mjs';
 import { probeCheckoutGate, resolveCheckoutGateUrl } from '../src/resilience/checkout-gate-probe.mjs';
 import { intentStoreStatus } from '../src/sales/intent-store.mjs';
 import { resolvePriceQuoteKeys } from '../src/sales/price-quote.mjs';
@@ -333,6 +333,28 @@ if (claimStorage.blocked) {
     record('payout_claim_store', 'Payout claim store', 'warn',
         `${claimStorage.path} is on a filesystem this host cannot classify (${claimStorage.filesystem ?? 'unmeasured'}${claimStorage.runtime ? `, ${claimStorage.runtime}` : ''}): the daemon pays with a warning, but a store on per-instance storage would lose an in-flight claim on a restart`,
         { env: ['PAYOUT_CLAIM_STORE'] });
+}
+
+// 10b ─ Payout claim store integrity: a store that parses but cannot describe
+// a claim exposes the same queue as an empty one. Every reader filters on
+// `status` and trusts a claim's fields, so a record outside that shape is
+// skipped and its payout is never reconciled. The daemon's own read validates
+// the same way, so this fails before a cycle can rely on the empty-looking file.
+const claimStore = readPayoutClaims(process.cwd(), { env });
+const claimProblems = Array.isArray(claimStore.integrity) ? claimStore.integrity : [];
+if (claimStore.error) {
+    record('payout_claim_store_integrity', 'Payout claim store integrity', 'fail',
+        `${claimStore.path} cannot be read (${claimStore.error}): no claim in flight can be ruled out`,
+        { env: ['PAYOUT_CLAIM_STORE'], fix: 'Restore the store from its last good copy before the daemon runs' });
+} else if (claimProblems.length) {
+    const listed = claimProblems.slice(0, 3).map(problem => problem.detail).join('; ');
+    const more = claimProblems.length > 3 ? ` (${claimProblems.length - 3} more)` : '';
+    record('payout_claim_store_integrity', 'Payout claim store integrity', 'fail',
+        `${claimStore.path} parses but is not a valid store: ${listed}${more} — the claims it cannot describe are invisible to every reader, so "no open claims" is not proof that nothing is in flight`,
+        { env: ['PAYOUT_CLAIM_STORE'], fix: 'Restore the store from its last good copy and reconcile each claim with the provider; do not let the daemon pay from it' });
+} else {
+    record('payout_claim_store_integrity', 'Payout claim store integrity', 'ok',
+        `${claimStore.path} holds ${claimStore.claims.length} claim(s), each with the fields and batch id a reconcile needs`);
 }
 
 const failed = results.filter(result => result.status === 'fail');

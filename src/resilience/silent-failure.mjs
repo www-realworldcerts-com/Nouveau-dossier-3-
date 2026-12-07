@@ -23,6 +23,7 @@ import {
     openPayoutClaims,
     PAYOUT_CLAIM_STORE_ENV,
     PAYOUT_CLAIM_STORE_INSTANCE_LOCAL,
+    PAYOUT_CLAIM_STORE_MALFORMED,
     PAYOUT_CLAIM_STORE_UNCLASSIFIABLE,
     payoutClaimStorePath,
     payoutClaimStoreStorageReport,
@@ -441,6 +442,19 @@ export const FINDING_CATALOG = {
         verification: 'The claim store classifies as shared on at least one settlement host, and the next audit reports no PAYOUT_CLAIM_STORE_UNCLASSIFIABLE finding.',
         owner_action: 'Check the store\'s mount on a settlement host and move `PAYOUT_CLAIM_STORE` to a shared volume if it is not one.',
         sla_hours: 72
+    },
+    PAYOUT_CLAIM_STORE_MALFORMED: {
+        domain: 'revenue',
+        severity: 'critical',
+        title: 'The payout claim store parses but does not hold valid claims',
+        impact: 'The claim store is the only record that a payout may already be in flight, and every reader filters it on `status` and trusts the fields of the rows it keeps. A claim whose status no writer uses is invisible to `openPayoutClaims()`, so the queue reads as empty; a claim missing its batch id, rail, rows or amount cannot be reconciled against the provider; and a duplicated batch id means one id covers two payments, which both the daemon\'s claim write and every later reconcile rely on never happening. Any of these looks exactly like a clean queue while money may be in flight.',
+        containment: 'Do not let the daemon pay, and do not overwrite the file with a fresh one: both erase the only record that these claims exist. Treat every claim the store cannot describe as possibly paid.',
+        obligation: 'Restore every claim the store cannot describe, or account for it against the provider, before settlement runs again.',
+        remedy: 'Restore `data/financial/payout-claims.json` — or the file `PAYOUT_CLAIM_STORE` names — from its last good copy, then read each claim the finding lists and reconcile its batch with the provider. Repair a duplicated batch id by recording which claim actually paid and closing the other with `node auto_settlement_daemon.js --resolve-claim <batch_id>` only after the provider confirms nothing was sent for it.',
+        mitigation: 'Every audit and `npm run doctor:money` read the store through `readPayoutClaims()`, which now validates the store shape, each claim\'s batch_id, rail, revenue_event_ids, amount, currency, status and claimed_at, and that no batch id repeats, so a malformed store is reported instead of reading as no open claims.',
+        verification: 'The store parses, every claim has a batch_id, rail, revenue_event_ids, amount, currency, a known status and a claimed_at, no batch id repeats, and the next audit reports no PAYOUT_CLAIM_STORE_MALFORMED finding.',
+        owner_action: 'Restore the claim store from its last good copy and reconcile every claim the finding lists with the provider.',
+        sla_hours: 4
     },
     PAYOUT_CLAIM_UNRESOLVED: {
         domain: 'revenue',
@@ -1846,6 +1860,22 @@ export function detectSilentFailures({
         );
     }
 
+    // Valid JSON is not a valid store. Every reader filters claims on `status`
+    // and trusts the rest of their fields, so a broken record is skipped and the
+    // queue reads as empty: report what the store cannot describe instead of
+    // letting it look like nothing is in flight.
+    const claimStoreIntegrity = Array.isArray(payoutClaimStore.integrity) ? payoutClaimStore.integrity : null;
+    if (claimStoreIntegrity?.length) {
+        const listed = claimStoreIntegrity.slice(0, 4).map(problem => problem.detail).join('; ');
+        const more = claimStoreIntegrity.length > 4 ? ` (${claimStoreIntegrity.length - 4} more)` : '';
+        add(
+            PAYOUT_CLAIM_STORE_MALFORMED,
+            `The payout claim store at ${payoutClaimStore.path} parses as JSON but is not a valid store: ${listed}${more}. ` +
+                'A claim this store cannot describe may already have paid, so "no open claims" here is not proof that nothing is in flight.',
+            { path: payoutClaimStore.path, problems: claimStoreIntegrity }
+        );
+    }
+
     if (healthRead) {
         const health = settlementHealthSummary(healthRead, { now: at });
         const healthEvidence = {
@@ -2411,6 +2441,9 @@ export function detectSilentFailures({
                 awaiting_confirmation: awaitingExports.length,
                 path: payoutClaimStore.path || null,
                 store_error: payoutClaimStore.error || null,
+                // Empty for a healthy or missing store, null when the file did
+                // not parse; a non-empty list is PAYOUT_CLAIM_STORE_MALFORMED.
+                integrity: Array.isArray(payoutClaimStore.integrity) ? payoutClaimStore.integrity : null,
                 // Null where the audit did not look: no claim store, so this is
                 // not a settlement host and no class is claimed for it.
                 storage: claimStoreReport,

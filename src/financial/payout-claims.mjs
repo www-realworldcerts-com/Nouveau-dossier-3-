@@ -84,6 +84,7 @@ export function payoutClaimStorePath(root = process.cwd(), env = process.env) {
 export const PAYOUT_CLAIM_STORE_INSTANCE_LOCAL = 'PAYOUT_CLAIM_STORE_INSTANCE_LOCAL';
 export const PAYOUT_CLAIM_STORE_UNCLASSIFIABLE = 'PAYOUT_CLAIM_STORE_UNCLASSIFIABLE';
 export const PAYOUT_CLAIM_STORE_UNMEASURED = 'PAYOUT_CLAIM_STORE_UNMEASURED';
+export const PAYOUT_CLAIM_STORE_MALFORMED = 'PAYOUT_CLAIM_STORE_MALFORMED';
 
 /**
  * Whether the claim store's storage lets a claim survive a restart, and whether
@@ -1060,9 +1061,83 @@ export function claimedRevenueEventIds(claims = []) {
     return ids;
 }
 
+const CLAIM_STATUSES = new Set([PAYOUT_CLAIM_IN_FLIGHT, PAYOUT_CLAIM_EXECUTED, PAYOUT_CLAIM_CLOSED]);
+
+/**
+ * What a parsed claim store gets wrong even though it is valid JSON.
+ *
+ * Every reader filters on `status` and trusts the fields of the rows it keeps:
+ * a claim with no batch id cannot be reconciled at a rail, a claim missing its
+ * rows or amount cannot be matched to money, and a status no writer uses makes
+ * the claim invisible to `openPayoutClaims()` — which is exactly what "no open
+ * claims" looks like. A duplicated batch id breaks the one-record-per-batch
+ * invariant the daemon's claim write and every later reconcile depend on. So
+ * the shape, the fields and the ids are checked here, where a caller can report
+ * them, instead of being discovered as a smaller queue.
+ *
+ * The store's own version is part of the shape: `savePayoutClaims()` writes
+ * one, and a file without it is not a store this code wrote.
+ */
+export function inspectPayoutClaimStore(parsed) {
+    const problems = [];
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        problems.push({ kind: 'store_shape', detail: 'the store is not a JSON object' });
+        return problems;
+    }
+    if (!Number.isInteger(parsed.version) || parsed.version < 1) {
+        problems.push({ kind: 'store_shape', detail: 'the store has no valid version' });
+    }
+    if (!Array.isArray(parsed.claims)) {
+        problems.push({ kind: 'store_shape', detail: 'the store has no claims array' });
+        return problems;
+    }
+
+    const seenBatchIds = new Map();
+    parsed.claims.forEach((claim, index) => {
+        if (!claim || typeof claim !== 'object' || Array.isArray(claim)) {
+            problems.push({ kind: 'claim_shape', index, detail: `claim ${index} is not an object` });
+            return;
+        }
+        const batchId = typeof claim.batch_id === 'string' ? claim.batch_id.trim() : '';
+        const label = `claim ${index}${batchId ? ` (${batchId})` : ''}`;
+        const invalid = [];
+        if (!batchId) invalid.push('batch_id');
+        if (typeof claim.rail !== 'string' || !claim.rail.trim()) invalid.push('rail');
+        if (!Array.isArray(claim.revenue_event_ids)) invalid.push('revenue_event_ids');
+        if (!Number.isFinite(claim.amount)) invalid.push('amount');
+        if (typeof claim.currency !== 'string' || !/^[A-Za-z]{3}$/.test(claim.currency)) invalid.push('currency');
+        if (!CLAIM_STATUSES.has(claim.status)) invalid.push('status');
+        if (!Number.isFinite(Date.parse(claim.claimed_at || ''))) invalid.push('claimed_at');
+        if (invalid.length) {
+            problems.push({
+                kind: 'claim_fields',
+                index,
+                batch_id: batchId || null,
+                detail: `${label} is missing or has an invalid ${invalid.join(', ')}`
+            });
+        }
+        if (!batchId) return;
+        if (seenBatchIds.has(batchId)) {
+            problems.push({
+                kind: 'duplicate_batch_id',
+                index,
+                batch_id: batchId,
+                detail: `batch id ${batchId} is recorded more than once (claims ${seenBatchIds.get(batchId)} and ${index})`
+            });
+        } else {
+            seenBatchIds.set(batchId, index);
+        }
+    });
+    return problems;
+}
+
 /**
  * The stored claims. A missing file is an empty store; an unreadable one is an
  * error the caller must treat as "unknown", never as "nothing in flight".
+ *
+ * `integrity` lists what the parsed file gets wrong (see
+ * `inspectPayoutClaimStore`): it is empty for a missing file and null where the
+ * file could not be parsed at all, which `error` already describes.
  */
 export function readPayoutClaims(root = process.cwd(), { env = process.env } = {}) {
     const file = payoutClaimStorePath(root, env);
@@ -1070,17 +1145,18 @@ export function readPayoutClaims(root = process.cwd(), { env = process.env } = {
     try {
         text = fs.readFileSync(file, 'utf8');
     } catch (error) {
-        if (error?.code === 'ENOENT') return { path: file, claims: [], error: null };
-        return { path: file, claims: [], error: String(error?.message ?? error) };
+        if (error?.code === 'ENOENT') return { path: file, claims: [], error: null, integrity: null };
+        return { path: file, claims: [], error: String(error?.message ?? error), integrity: null };
     }
     try {
         const parsed = JSON.parse(text);
+        const integrity = inspectPayoutClaimStore(parsed);
         if (!Array.isArray(parsed?.claims)) {
-            return { path: file, claims: [], error: 'claim store has no claims array' };
+            return { path: file, claims: [], error: 'claim store has no claims array', integrity };
         }
-        return { path: file, claims: parsed.claims, error: null };
+        return { path: file, claims: parsed.claims, error: null, integrity };
     } catch (error) {
-        return { path: file, claims: [], error: String(error?.message ?? error) };
+        return { path: file, claims: [], error: String(error?.message ?? error), integrity: null };
     }
 }
 

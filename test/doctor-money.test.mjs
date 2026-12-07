@@ -21,7 +21,8 @@ const STRIPPED = [
     'CHECKOUT_ATTEMPT_STORE_DIR', 'CHECKOUT_ATTEMPT_SIGNING_SECRET',
     'CHECKOUT_INTENTS_FILE', 'CHECKOUT_INTENTS_URL', 'CHECKOUT_INTENTS_TOKEN',
     'SALES_DATA_DIR', 'VERCEL', 'AWS_LAMBDA_FUNCTION_NAME', 'NETLIFY',
-    'CHECKOUT_HEALTH_URL', 'PAYMENT_WEBHOOK_URL', 'CHECKOUT_REPLAY_PROTECTION'
+    'CHECKOUT_HEALTH_URL', 'PAYMENT_WEBHOOK_URL', 'CHECKOUT_REPLAY_PROTECTION',
+    'PAYOUT_CLAIM_STORE'
 ];
 
 // Asynchronous on purpose: the delivery-route checks need this process's event
@@ -115,8 +116,10 @@ test('a fully configured deploy passes the preflight', async () => {
 test('a serverless deploy without a durable funnel log is warned, not passed silently', async () => {
     // With no directory configured, a serverless runtime falls back to the
     // quote-bound PayPal-Request-Id; a local directory here would be refused.
+    // A serverless host is also where a payout claim store cannot survive a
+    // restart, so the preflight fails on that step now; the funnel warning is
+    // the subject here and is asserted on its own.
     const run = await runDoctor({ overrides: { ...COMPLETE, VERCEL: '1', CHECKOUT_ATTEMPT_STORE_DIR: '' } });
-    assert.equal(run.status, 0);
 
     const funnel = steps(run).find(step => step.id === 'funnel');
     assert.equal(funnel.status, 'warn');
@@ -193,6 +196,36 @@ test('a blocked checkout gate is its own failing step, not a detail in another',
 test('an open local gate passes the step', async () => {
     const run = await runDoctor({ overrides: COMPLETE });
     assert.equal(steps(run).find(step => step.id === 'checkout_gate').status, 'ok');
+});
+
+test('a payout claim store on instance-local storage fails the preflight in production', async () => {
+    // The serverless marker proves locality whatever the host's filesystem is,
+    // so this does not depend on where the test happens to run.
+    const run = await runDoctor({
+        overrides: {
+            ...COMPLETE,
+            VERCEL: '1',
+            CHECKOUT_ATTEMPT_STORE_DIR: '',
+            PAYOUT_CLAIM_STORE: path.join(os.tmpdir(), 'doctor-money-claims', 'payout-claims.json')
+        }
+    });
+    assert.equal(run.status, 1, run.stdout + run.stderr);
+
+    const claim = steps(run).find(step => step.id === 'payout_claim_store');
+    assert.equal(claim.status, 'fail');
+    assert.match(claim.detail, /PAYOUT_CLAIM_STORE_INSTANCE_LOCAL/);
+    assert.deepEqual(claim.env, ['PAYOUT_CLAIM_STORE']);
+});
+
+test('the claim store is reported off production too, without failing the preflight', async () => {
+    // No production marker: the store is either unmeasurable or instance-local,
+    // and neither may be silent here or fatal here.
+    const run = await runDoctor();
+    const claim = steps(run).find(step => step.id === 'payout_claim_store');
+
+    assert.equal(claim.status, 'warn', JSON.stringify(claim));
+    assert.match(claim.detail, /claim/);
+    assert.deepEqual(claim.env, ['PAYOUT_CLAIM_STORE']);
 });
 
 test('the tick check fails when the deployed /health reports blocks_checkout', async (t) => {

@@ -15,6 +15,7 @@ import {
     planCheckoutReplayProtection,
     probeCheckoutAttemptStore
 } from '../src/sales/checkout-attempts.mjs';
+import { assessPayoutClaimStoreStorage } from '../src/financial/payout-claims.mjs';
 import { probeCheckoutGate, resolveCheckoutGateUrl } from '../src/resilience/checkout-gate-probe.mjs';
 import { intentStoreStatus } from '../src/sales/intent-store.mjs';
 import { resolvePriceQuoteKeys } from '../src/sales/price-quote.mjs';
@@ -310,6 +311,28 @@ if (has('PAYPAL_WEBHOOK_ID')) {
     record('webhook', 'PayPal webhook', 'warn',
         'no PAYPAL_WEBHOOK_ID: /paypal/webhook cannot verify signatures, so out-of-band captures and disputes are invisible',
         { env: ['PAYPAL_WEBHOOK_ID'] });
+}
+
+// 10 ─ Payout claim store: the record that a payout may already be in flight.
+// The settlement daemon refuses a batch when this store cannot keep a claim
+// across a restart; deciding with the same assessment here means an operator
+// learns it before the first cycle instead of from a refusal in the logs.
+const claimStorage = assessPayoutClaimStoreStorage({ root: process.cwd(), env });
+if (claimStorage.blocked) {
+    record('payout_claim_store', 'Payout claim store', 'fail',
+        `${claimStorage.path} is on instance-local storage (${claimStorage.filesystem ?? claimStorage.storage}): settlement refuses every payout in production (${claimStorage.reason}) because a claim written there is lost on a restart and the same rows could be paid twice`,
+        { env: ['PAYOUT_CLAIM_STORE'], fix: 'Point PAYOUT_CLAIM_STORE at a volume that survives a restart and every settlement host can read' });
+} else if (claimStorage.storage === 'shared') {
+    record('payout_claim_store', 'Payout claim store', 'ok',
+        `${claimStorage.path} is on ${claimStorage.filesystem} (shared): an in-flight claim survives a restart on another host`);
+} else if (claimStorage.storage === 'instance_local') {
+    record('payout_claim_store', 'Payout claim store', 'warn',
+        `${claimStorage.path} is on instance-local storage (${claimStorage.filesystem ?? 'unmeasured'}): fine here because this host is not production, but a production settlement host refuses to pay from it (${claimStorage.reason ?? 'PAYOUT_CLAIM_STORE_INSTANCE_LOCAL'})`,
+        { env: ['PAYOUT_CLAIM_STORE'] });
+} else {
+    record('payout_claim_store', 'Payout claim store', 'warn',
+        `${claimStorage.path} is on a filesystem this host cannot classify (${claimStorage.filesystem ?? 'unmeasured'}${claimStorage.runtime ? `, ${claimStorage.runtime}` : ''}): the daemon pays with a warning, but a store on per-instance storage would lose an in-flight claim on a restart`,
+        { env: ['PAYOUT_CLAIM_STORE'] });
 }
 
 const failed = results.filter(result => result.status === 'fail');

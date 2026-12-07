@@ -162,11 +162,13 @@ export function detectServerlessRuntime(env = process.env) {
  * Decide whether a store directory can actually be shared, so a deployment
  * cannot report `durable: true` while every instance keeps its own copy.
  *
- * The path is only ever *proved* shared (a network mount) or *proved* not shared
- * (a serverless runtime, which mounts no shared filesystem, or a memory-backed
- * filesystem that cannot survive a restart). Anything else is reported as
- * `unknown` rather than guessed either way, because a plain local volume on a
- * single long-lived host still survives restarts.
+ * The path is only ever *proved* shared (an NFS, CIFS or SMB mount) or *proved*
+ * not shared (a serverless runtime, which mounts no shared filesystem, or a
+ * memory-backed filesystem that cannot survive a restart). 9p proves neither:
+ * the same type also covers a sandbox's local root and bind mounts, so it stays
+ * `unknown`. Everything else is reported as `unknown` rather than guessed
+ * either way, because a plain local volume on a single long-lived host still
+ * survives restarts.
  */
 export function classifyCheckoutAttemptStorage({ directory, env = process.env, filesystemType = null } = {}) {
     const configured = typeof directory === 'string' ? directory.trim() : '';
@@ -189,20 +191,34 @@ export function classifyCheckoutAttemptStorage({ directory, env = process.env, f
     };
 }
 
-export function assessCheckoutAttemptStoreStorage(directory, env = process.env) {
-    const configured = typeof directory === 'string' ? directory.trim() : '';
-    let filesystemType = null;
-    if (configured) {
+/**
+ * `statfs` needs an existing path, and a caller may assess the store before the
+ * writability probe has created it. Measure the nearest ancestor that exists
+ * instead: a new directory lands on the same filesystem as its parent, so a
+ * shared parent still proves a shared store and a missing store is not
+ * downgraded to `unknown` only because it has not been created yet.
+ */
+function filesystemTypeForPath(directory) {
+    if (typeof fsSync.statfsSync !== 'function') return null;
+    let current = path.resolve(directory);
+    for (;;) {
         try {
-            const stats = typeof fsSync.statfsSync === 'function'
-                ? fsSync.statfsSync(path.resolve(configured))
-                : null;
-            if (stats && Number.isFinite(stats.type)) filesystemType = stats.type;
-        } catch {
-            // A missing directory or a platform without statfs is reported by
-            // the writability probe; storage stays unknown here.
+            const stats = fsSync.statfsSync(current);
+            return stats && Number.isFinite(stats.type) ? stats.type : null;
+        } catch (error) {
+            // Only walk up for a path that does not exist yet; a permission or
+            // platform failure is not fixed by reading a parent's type.
+            if (error?.code !== 'ENOENT') return null;
+            const parent = path.dirname(current);
+            if (parent === current) return null;
+            current = parent;
         }
     }
+}
+
+export function assessCheckoutAttemptStoreStorage(directory, env = process.env) {
+    const configured = typeof directory === 'string' ? directory.trim() : '';
+    const filesystemType = configured ? filesystemTypeForPath(configured) : null;
     return classifyCheckoutAttemptStorage({ directory: configured, env, filesystemType });
 }
 
@@ -615,7 +631,7 @@ function createDurableRegistry({ directory, ttlMs, now, claimTimeoutMs, claimSta
  * returns the same order for any retry inside the only window in which that
  * quote can be replayed. It is only the fallback for a serverless runtime with
  * no directory configured. When a directory is configured, the measured storage
- * governs: a network mount is real shared storage and wins, and instance-local
+ * governs: an NFS, CIFS or SMB mount is real shared storage and wins, and instance-local
  * storage is refused in production whether or not the host is serverless.
  *
  * `store` needs a directory every instance can read. An explicit

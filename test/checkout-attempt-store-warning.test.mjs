@@ -5,7 +5,10 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
-import { classifyCheckoutAttemptStorage } from '../src/sales/checkout-attempts.mjs';
+import {
+    assessCheckoutAttemptStoreStorage,
+    classifyCheckoutAttemptStorage
+} from '../src/sales/checkout-attempts.mjs';
 
 const BASE_ENV = {
     PAYPAL_WEBHOOK_ID: 'WH-TEST-123',
@@ -152,6 +155,22 @@ test('storage classification separates network mounts from volatile and unknown 
         'instance_local',
         'without a shared-mount claim, a serverless runtime still decides a 9p path'
     );
+});
+
+test('assessment measures the nearest existing ancestor of a directory the probe has not created yet', () => {
+    const parent = fs.mkdtempSync(path.join(os.tmpdir(), 'checkout-attempt-store-assess-'));
+    try {
+        const missing = path.join(parent, 'not', 'created', 'yet');
+        const missingStore = assessCheckoutAttemptStoreStorage(missing, {});
+        const existingParent = assessCheckoutAttemptStoreStorage(parent, {});
+
+        assert.equal(missingStore.configured, true);
+        assert.notEqual(missingStore.filesystem, null, 'a path that does not exist yet still gets a filesystem');
+        assert.equal(missingStore.filesystem, existingParent.filesystem);
+        assert.equal(missingStore.storage, existingParent.storage);
+    } finally {
+        fs.rmSync(parent, { recursive: true, force: true });
+    }
 });
 
 test('a configured but unwritable checkout attempt store is not reported as durable', () => {

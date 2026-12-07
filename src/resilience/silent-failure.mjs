@@ -1074,6 +1074,49 @@ function canResolveDrifts(code, evidence) {
         && !(report.unchecked || []).length;
 }
 
+/**
+ * Where the daemon's published claim-store report and the audit's own
+ * measurement disagree.
+ *
+ * Both describe the same store, so they should name the same path and the same
+ * class. A different path means the two hosts resolved different
+ * `PAYOUT_CLAIM_STORE` files: this audit is judging claims the daemon never
+ * wrote, while the claims it did write are invisible here. A different class
+ * for the same path means the sharing changed under one of the hosts — a
+ * volume mounted or unmounted since the daemon's cycle, or a host that cannot
+ * classify what the other can.
+ *
+ * This is a warning, not a finding. The daemon and `doctor:money` both tolerate
+ * an unclassifiable store, and every finding escalates to critical after the
+ * silence budget, so a mismatch between two legitimately different hosts (an
+ * audit run from a checkout against a daemon on a shared volume) would pin the
+ * host red with nothing that clears it. The warning reaches the printed audit
+ * and the evidence, and never `--fail-on`.
+ */
+export function payoutClaimStoreDisagreement(measured, published) {
+    if (!measured || !published) return null;
+    const measuredClass = measured.storage ?? null;
+    const publishedClass = published.storage ?? null;
+    const reasons = [];
+    if (measured.path && published.path && measured.path !== published.path) {
+        reasons.push(`different store paths (published ${published.path}, measured ${measured.path})`);
+    }
+    if (measuredClass && publishedClass && measuredClass !== publishedClass) {
+        reasons.push(`different storage classes (published ${publishedClass}, measured ${measuredClass})`);
+    }
+    if (!reasons.length) return null;
+    return {
+        path: measured.path || published.path || null,
+        measured_path: measured.path || null,
+        published_path: published.path || null,
+        measured_storage: measuredClass,
+        published_storage: publishedClass,
+        reasons,
+        summary: `The daemon published ${publishedClass ?? 'no class'} for the payout claim store and this audit measured ` +
+            `${measuredClass ?? 'no class'}: ${reasons.join('; ')}. Claims written by one host may be invisible to the other.`
+    };
+}
+
 export function detectSilentFailures({
     root = process.cwd(),
     now = new Date(),
@@ -1713,6 +1756,7 @@ export function detectSilentFailures({
     // report the refusal, because a blocked cycle publishes nothing.
     const publishedClaimStore = payoutClaimStoreStorageReport(healthRead?.snapshot?.payout_claim_store);
     const claimStoreEvidence = { store: claimStoreReport, published: publishedClaimStore, log: claimStoreReport?.path ?? null };
+    const claimStoreDisagreement = payoutClaimStoreDisagreement(claimStoreReport, publishedClaimStore);
 
     if (claimStoreReport?.blocked) {
         add(
@@ -2293,7 +2337,11 @@ export function detectSilentFailures({
                 // Null where the audit did not look: no claim store, so this is
                 // not a settlement host and no class is claimed for it.
                 storage: claimStoreReport,
-                published_storage: publishedClaimStore
+                published_storage: publishedClaimStore,
+                // Null when they agree or there is nothing to compare: a
+                // disagreement is a warning (printed by the audit), never a
+                // finding, which would escalate on hosts that cannot clear it.
+                storage_disagreement: claimStoreDisagreement
             },
             // null says the audit did not look: no claim store, so no daemon
             // is expected to be publishing here.

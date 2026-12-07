@@ -275,6 +275,86 @@ test('the class the daemon published is reported beside the one the audit measur
     );
     assert.equal(evidence.payout_claims.storage.storage, 'shared');
     assert.equal(evidence.payout_claims.published_storage.storage, 'instance_local');
+
+    // A class that changed under one host is signalled, but only as a warning:
+    // a finding would escalate and leave a mismatched pair of hosts red.
+    const disagreement = evidence.payout_claims.storage_disagreement;
+    assert.ok(disagreement, 'a volume that changed under one host must be visible');
+    assert.equal(disagreement.measured_storage, 'shared');
+    assert.equal(disagreement.published_storage, 'instance_local');
+    assert.match(disagreement.summary, /published instance_local/);
+    assert.match(disagreement.summary, /measured shared/);
+});
+
+test('a daemon publishing a different claim store is warned about, never escalated', () => {
+    const root = tempRoot();
+    writeClaims(root, []);
+    const measuredPath = path.join(root, 'data', 'financial', 'payout-claims.json');
+    const publishedPath = '/srv/settlement/payout-claims.json';
+
+    const { findings, evidence } = detectSilentFailures(cleanOptions(root, {
+        payoutClaimStorage: claimStoreClasses(root, { storage: 'shared', filesystem: 'nfs' }),
+        settlementHealth: {
+            path: path.join(root, 'data', 'financial', 'daemon-health.json'),
+            error: null,
+            snapshot: {
+                at: NOW.toISOString(),
+                pid: 1,
+                auto_approval_budget: [],
+                payout_claim_store: {
+                    path: publishedPath,
+                    storage: 'shared',
+                    filesystem: 'nfs',
+                    runtime: null,
+                    production: true,
+                    blocked: false,
+                    reason: null
+                }
+            }
+        }
+    }));
+
+    assert.equal(
+        findings.some(item => item.code.startsWith('PAYOUT_CLAIM_STORE_')),
+        false,
+        'two hosts resolving different stores is a warning, not a finding'
+    );
+    const disagreement = evidence.payout_claims.storage_disagreement;
+    assert.ok(disagreement, 'the two stores must be compared');
+    assert.equal(disagreement.measured_path, measuredPath);
+    assert.equal(disagreement.published_path, publishedPath);
+    assert.match(disagreement.summary, /different store paths/);
+    assert.ok(disagreement.summary.includes(publishedPath), 'the warning names the store the daemon published');
+});
+
+test('matching store paths and classes produce no disagreement', () => {
+    const root = tempRoot();
+    writeClaims(root, []);
+    const storePath = path.join(root, 'data', 'financial', 'payout-claims.json');
+
+    const { evidence } = detectSilentFailures(cleanOptions(root, {
+        payoutClaimStorage: claimStoreClasses(root, { storage: 'shared', filesystem: 'nfs' }),
+        settlementHealth: {
+            path: path.join(root, 'data', 'financial', 'daemon-health.json'),
+            error: null,
+            snapshot: {
+                at: NOW.toISOString(),
+                pid: 1,
+                auto_approval_budget: [],
+                payout_claim_store: {
+                    path: storePath,
+                    storage: 'shared',
+                    filesystem: 'nfs',
+                    runtime: null,
+                    production: true,
+                    blocked: false,
+                    reason: null
+                }
+            }
+        }
+    }));
+
+    assert.equal(evidence.payout_claims.storage_disagreement, null);
 });
 
 test('a host with no claim store claims no storage class for it', () => {

@@ -80,6 +80,8 @@ function printPlan(result, json) {
         console.log('\n  Redress exposure: ' + JSON.stringify(plan.redress.exposure));
         console.log(`  Money movement: ${plan.redress.money_movement}`);
     }
+    const storeDisagreement = result.evidence?.payout_claims?.storage_disagreement;
+    if (storeDisagreement) console.log(`  WARNING: ${storeDisagreement.summary}`);
     if (result.resolved_drifts?.length) {
         console.log(`  Resolved drift(s): ${result.resolved_drifts.map(drift => `${drift.code}/${drift.subject}`).join(', ')}`);
     }

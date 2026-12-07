@@ -531,6 +531,70 @@ test('silence budget escalates an unresolved finding to critical', () => {
     assert.match(second.findings[0].detail, /silence budget/);
 });
 
+test('a catalog entry that opts out of escalation stays advisory after the silence budget', () => {
+    const root = tempRoot();
+    const earlier = new Date(NOW.getTime() - 48 * 3600000).toISOString();
+    fs.mkdirSync(path.join(root, 'data', 'resilience'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'data', 'resilience', 'silent-state.json'), JSON.stringify({
+        findings: { PAYOUT_CLAIM_STORE_UNCLASSIFIABLE: { first_seen: earlier, last_seen: earlier, occurrences: 3 } },
+        drifts: {},
+        resolved_drifts: []
+    }));
+
+    const result = runSilentFailureAudit({
+        root,
+        now: NOW,
+        ...cleanOptions(),
+        payoutClaimStorage: {
+            path: path.join(root, 'data', 'financial', 'payout-claims.json'),
+            storage: 'unknown',
+            filesystem: '9p',
+            runtime: null,
+            production: true,
+            blocked: false,
+            reason: null
+        }
+    });
+
+    const advisory = result.findings.find(item => item.code === 'PAYOUT_CLAIM_STORE_UNCLASSIFIABLE');
+    assert.ok(advisory, 'the tolerated condition is still reported');
+    assert.equal(advisory.severity, 'low');
+    assert.equal(advisory.escalated, undefined, 'nothing marks an opted-out finding as escalated');
+    assert.doesNotMatch(advisory.detail, /silence budget/, 'the budget must not rewrite an advisory');
+
+    const planned = result.plan.findings.find(item => item.code === 'PAYOUT_CLAIM_STORE_UNCLASSIFIABLE');
+    assert.equal(planned.escalates, false);
+    assert.equal(planned.escalated, false);
+    assert.equal(result.plan.severity, 'low', 'a condition no action can clear must not force the host red');
+});
+
+test('an opted-out finding does not escalate its drifts past the silence budget', () => {
+    const root = tempRoot();
+    auditAt(root, NOW, driftReport(['course-one']));
+
+    // The drift machinery is shared, so exercise the opt-out through a real
+    // finding with real drifts rather than a synthetic one.
+    const original = FINDING_CATALOG.SHOPIFY_PRICE_DRIFT.escalates;
+    FINDING_CATALOG.SHOPIFY_PRICE_DRIFT.escalates = false;
+    try {
+        const later = new Date(NOW.getTime() + 30 * 3600000);
+        const second = auditAt(root, later, driftReport(['course-one']));
+        const finding = second.findings.find(item => item.code === 'SHOPIFY_PRICE_DRIFT');
+        assert.ok(!finding.escalated, 'the finding opted out of the budget');
+        assert.equal(finding.severity, 'high');
+        assert.equal(finding.drifts[0].escalated, false);
+        assert.equal(finding.drifts[0].severity, 'high');
+        assert.deepEqual(finding.newly_escalated_drifts, []);
+
+        const planned = second.plan.findings.find(item => item.code === 'SHOPIFY_PRICE_DRIFT');
+        assert.equal(planned.escalates, false);
+        assert.equal(planned.escalated, false);
+    } finally {
+        if (original === undefined) delete FINDING_CATALOG.SHOPIFY_PRICE_DRIFT.escalates;
+        else FINDING_CATALOG.SHOPIFY_PRICE_DRIFT.escalates = original;
+    }
+});
+
 test('the redress plan carries obligations, deadlines, exposure and mitigations', () => {
     const { findings, evidence } = detectSilentFailures({ now: NOW, ...cleanOptions({ heartbeat: null }) });
     const plan = buildRedressPlan(findings, { now: NOW, evidence });

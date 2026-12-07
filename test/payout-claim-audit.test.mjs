@@ -213,17 +213,20 @@ test('a claim store proved instance-local is the refusal the daemon makes, not a
     assert.equal(evidence.payout_claims.storage.blocked, true);
 });
 
-test('an unclassifiable claim store is visible in the evidence without a finding', () => {
+test('an unclassifiable claim store is an advisory finding, never a critical one', () => {
     const root = tempRoot();
     writeClaims(root, []);
 
     const unknown = detectSilentFailures(cleanOptions(root, {
         payoutClaimStorage: claimStoreClasses(root)
     }));
+    const advisory = unknown.findings.find(item => item.code === 'PAYOUT_CLAIM_STORE_UNCLASSIFIABLE');
+    assert.ok(advisory, 'a class this host cannot confirm must still be reported, not silenced');
+    assert.equal(advisory.severity, 'low');
     assert.equal(
-        unknown.findings.some(item => item.code.startsWith('PAYOUT_CLAIM_STORE_')),
+        unknown.findings.some(item => item.code === 'PAYOUT_CLAIM_STORE_INSTANCE_LOCAL'),
         false,
-        'the daemon and doctor:money both pay from an unclassifiable store, so it must not become a finding that escalates'
+        'the daemon and doctor:money both pay from an unclassifiable store, so it is not the refusal'
     );
     assert.equal(unknown.evidence.payout_claims.storage.storage, 'unknown');
     assert.equal(unknown.evidence.payout_claims.storage.filesystem, '9p');
@@ -395,7 +398,15 @@ test('a host that cannot classify the store is not disagreeing with a daemon tha
     );
     assert.equal(auditCannotConfirm.evidence.payout_claims.storage.storage, 'unknown');
     assert.equal(auditCannotConfirm.evidence.payout_claims.published_storage.storage, 'shared');
-    assert.equal(auditCannotConfirm.findings.some(item => item.code.startsWith('PAYOUT_CLAIM_STORE_')), false);
+    assert.equal(
+        auditCannotConfirm.findings.some(item => item.code === 'PAYOUT_CLAIM_STORE_INSTANCE_LOCAL'),
+        false,
+        'a class this host cannot confirm is not the refusal'
+    );
+    assert.equal(
+        auditCannotConfirm.findings.find(item => item.code === 'PAYOUT_CLAIM_STORE_UNCLASSIFIABLE')?.severity,
+        'low'
+    );
 
     // The other direction is the same fact: the daemon could not confirm its
     // class, the audit measured one, and nothing proves the store changed.

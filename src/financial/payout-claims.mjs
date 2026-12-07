@@ -82,6 +82,7 @@ export function payoutClaimStorePath(root = process.cwd(), env = process.env) {
 }
 
 export const PAYOUT_CLAIM_STORE_INSTANCE_LOCAL = 'PAYOUT_CLAIM_STORE_INSTANCE_LOCAL';
+export const PAYOUT_CLAIM_STORE_UNCLASSIFIABLE = 'PAYOUT_CLAIM_STORE_UNCLASSIFIABLE';
 export const PAYOUT_CLAIM_STORE_UNMEASURED = 'PAYOUT_CLAIM_STORE_UNMEASURED';
 
 /**

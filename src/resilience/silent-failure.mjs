@@ -23,6 +23,7 @@ import {
     openPayoutClaims,
     PAYOUT_CLAIM_STORE_ENV,
     PAYOUT_CLAIM_STORE_INSTANCE_LOCAL,
+    PAYOUT_CLAIM_STORE_UNCLASSIFIABLE,
     payoutClaimStorePath,
     payoutClaimStoreStorageReport,
     readPayoutClaims,
@@ -57,6 +58,23 @@ import {
  */
 
 export const SEVERITY_RANK = { low: 1, warning: 2, medium: 2, high: 3, critical: 4 };
+
+/**
+ * Whether an unresolved finding escalates under the silence budget.
+ *
+ * The budget is what stops a tolerated signal from being silent forever, so it
+ * applies to every finding by default, drifts included. A catalog entry can set
+ * `escalates: false` when the condition it reports cannot be cleared by acting
+ * on it — a host that cannot classify its storage will measure the same way on
+ * every run — because for those the choice would otherwise be silence or a
+ * permanently critical host: a finding that escalates is one an owner can never
+ * close, which teaches everyone to ignore the alarm. Such an entry stays an
+ * advisory: it is reported, kept in state and printed, and it never becomes
+ * critical or trips `--fail-on` on its own.
+ */
+export function findingEscalates(code) {
+    return FINDING_CATALOG[code]?.escalates !== false;
+}
 export const DEFAULT_MAX_SILENCE_MIN = 90;
 export const DEFAULT_STALL_DAYS = 7;
 export const DEFAULT_EXPORT_CONFIRM_DAYS = 3;
@@ -405,6 +423,24 @@ export const FINDING_CATALOG = {
         verification: 'The claim store classifies as shared, a settlement cycle completes, and the next audit reports no PAYOUT_CLAIM_STORE_INSTANCE_LOCAL finding.',
         owner_action: 'Move `PAYOUT_CLAIM_STORE` to a volume that survives a restart, restart the daemon and confirm a cycle completes.',
         sla_hours: 4
+    },
+    PAYOUT_CLAIM_STORE_UNCLASSIFIABLE: {
+        domain: 'revenue',
+        severity: 'low',
+        // A host whose filesystem cannot be measured will measure the same way
+        // every run: escalating would leave it permanently critical with no
+        // action that clears it. The daemon and doctor:money both pay from such
+        // a store after a warning, so this is reported, never escalated.
+        escalates: false,
+        title: 'The payout claim store is on storage this host cannot classify',
+        impact: 'The daemon writes a claim before a rail can move money, because that claim is the only record that a payout may already be in flight. This host could not measure the store\'s filesystem, so it proved neither shared nor instance-local storage: the store may be on a volume another settlement host sees, or it may be this instance\'s alone. Nothing here says the store is unsafe — but nothing proves it is durable either, so a claim lost on a restart while the rail already paid cannot be ruled out.',
+        containment: 'Do not treat the store as durable because this host did not complain, and do not move it to a per-instance directory to silence the warning. Confirm the mount from a host whose filesystem can actually be measured.',
+        obligation: 'Confirm from at least one settlement host that the claim store is on shared storage.',
+        remedy: 'Run `npm run doctor:money` on a settlement host whose filesystem it can classify (`statfs` reports NFS, CIFS or SMB). If no host can, point `PAYOUT_CLAIM_STORE` at a file on a shared volume such as an NFS mount and restart the daemon; the class then measures as shared and this advisory closes.',
+        mitigation: 'Every audit measures the store itself, publishes the class beside the daemon\'s, and reports an unclassifiable store as this advisory; the class is also published in `daemon-health.json` and reported by `doctor:money`.',
+        verification: 'The claim store classifies as shared on at least one settlement host, and the next audit reports no PAYOUT_CLAIM_STORE_UNCLASSIFIABLE finding.',
+        owner_action: 'Check the store\'s mount on a settlement host and move `PAYOUT_CLAIM_STORE` to a shared volume if it is not one.',
+        sla_hours: 72
     },
     PAYOUT_CLAIM_UNRESOLVED: {
         domain: 'revenue',
@@ -1794,6 +1830,20 @@ export function detectSilentFailures({
                 'rows could be paid twice. Settlement is stopped until the store is durable.',
             claimStoreEvidence
         );
+    } else if (claimStoreReport?.storage === 'unknown') {
+        // Neither shared nor provably instance-local. The daemon and
+        // `doctor:money` both pay from a store they cannot classify, so this is
+        // not a refusal; it is reported as an advisory that never escalates,
+        // because the host measures the same way every run and an escalated
+        // finding could never be cleared here.
+        add(
+            PAYOUT_CLAIM_STORE_UNCLASSIFIABLE,
+            `The claim store at ${claimStoreReport.path} is on a filesystem this host cannot classify ` +
+                `(${claimStoreReport.filesystem ?? claimStoreReport.runtime ?? 'unmeasured'}): neither proven shared nor proven ` +
+                'instance-local, so a claim written there may not survive a restart and a duplicate payout cannot be ruled out. ' +
+                'This advisory never escalates; confirm the mount from a settlement host that can measure it.',
+            claimStoreEvidence
+        );
     }
 
     if (healthRead) {
@@ -2441,6 +2491,7 @@ export function buildRedressPlan(findings, { now = new Date(), evidence = {}, re
                 silent_hours: finding.silent_hours ?? 0,
                 occurrences: finding.occurrences ?? 1,
                 first_seen: finding.first_seen || iso(at),
+                escalates: meta.escalates !== false,
                 escalated: Boolean(finding.escalated)
             };
         }),
@@ -2528,7 +2579,7 @@ export function runSilentFailureAudit({
         finding.first_seen = firstSeen;
         finding.silent_hours = silentHours;
         finding.occurrences = Number(prior?.occurrences || 0) + 1;
-        if (silentHours >= silenceBudgetHours) {
+        if (findingEscalates(finding.code) && silentHours >= silenceBudgetHours) {
             finding.escalated = true;
             if (SEVERITY_RANK[finding.severity] < SEVERITY_RANK.critical) finding.severity = 'critical';
             finding.detail = `${finding.detail} (unresolved for ${silentHours}h; silence budget ${silenceBudgetHours}h exceeded)`;
@@ -2540,7 +2591,10 @@ export function runSilentFailureAudit({
             const priorDrift = previousDrifts[drift.fingerprint];
             const driftFirstSeen = priorDrift?.first_seen || stamp;
             const driftSilentHours = round((at.getTime() - Date.parse(driftFirstSeen)) / 3600000, 1);
-            const driftEscalated = Boolean(priorDrift?.escalated) || driftSilentHours >= silenceBudgetHours;
+            // An opted-out finding stays an advisory, so its drifts do too:
+            // otherwise the finding would be critical through a drift alone.
+            const driftEscalated = findingEscalates(finding.code)
+                && (Boolean(priorDrift?.escalated) || driftSilentHours >= silenceBudgetHours);
             const entry = {
                 ...drift,
                 code: finding.code,

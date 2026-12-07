@@ -46,6 +46,7 @@ import {
   readEmergencyStop
 } from './src/financial/settlement-emergency-stop.mjs';
 import {
+  assessPayoutClaimStoreStorage,
   autoApprovedTotals as claimAutoApprovedTotals,
   claimPayoutBatch,
   claimedRevenueEventIds,
@@ -825,6 +826,10 @@ export async function startAutoSettlementDaemon() {
 const PAYOUT_RUN_KEY_ATTEMPTS = 3;
 const PAYOUT_RUN_KEY_RETRY_MS = 250;
 
+// The claim-store warning is about the host, not the cycle, so it is printed
+// once per process instead of on every check.
+let payoutClaimStoreWarned = false;
+
 /**
  * Record the cycle's payout-run key, retrying a lock that is still held.
  *
@@ -873,6 +878,9 @@ export async function performSettlementCycle({
   revenueEntity = null,
   base44: base44Override = null,
   ownerCheck = preExecutionOwnerCheck,
+  // The seam the storage-gate test reaches recovery through. Production passes
+  // nothing and gets the real reconciliation.
+  reconcileClaims = reconcilePayoutClaims,
   dryRun = false,
   // The seam the "completion cannot be written" case is tested through: the
   // real record can only be made unwritable from a test by holding its lock,
@@ -942,13 +950,37 @@ export async function performSettlementCycle({
     // Step 1: Reconcile whatever a previous process left in flight. This runs
     // before any payout is chosen, because a batch claimed by a crashed cycle
     // may already have been sent.
-    const claims = await reconcilePayoutClaims();
+    const claims = await reconcileClaims();
     if (claims.blocked) {
       // The claim store could not be read, so nothing may be paid. Its critical
       // FINDING was already written; this records the refusal where the
       // sentinel reads it too, so the daemon does not look idle while stuck.
       failed = true;
       recordSettlementFailure({ phase: 'claims', error: claims.reason ?? 'payout claims could not be reconciled' });
+      return;
+    }
+
+    // Step 1a: The claim store is the only record that money may already be in
+    // flight, so the daemon must not write one into storage proved to be this
+    // instance's alone: a restart would lose the reservation and the next cycle
+    // would pay the same rows again. Recovery above still runs first — reading a
+    // local store is how a claim left in it is noticed — and an unmeasurable
+    // store is used with a warning, because a plain local volume on one
+    // long-lived host still survives restarts.
+    const claimStoreStorage = assessPayoutClaimStoreStorage({ root: process.cwd() });
+    if (claimStoreStorage.warning && !payoutClaimStoreWarned) {
+      payoutClaimStoreWarned = true;
+      console.warn(`⚠️ ${claimStoreStorage.warning}`);
+    }
+    if (claimStoreStorage.blocked) {
+      failed = true;
+      const message =
+        `${claimStoreStorage.reason}: the payout claim store at ${claimStoreStorage.path} is ` +
+        `${claimStoreStorage.storage} (${claimStoreStorage.filesystem ?? 'unmeasured'}); a claim ` +
+        `written there would not survive a restart, so no payout is built or sent this cycle`;
+      console.error(`❌ ${message}`);
+      process.stderr.write(`FINDING ${claimStoreStorage.reason} [critical] ${message}\n`);
+      recordSettlementFailure({ phase: 'claims', error: message });
       return;
     }
 

@@ -3,6 +3,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import { writeJsonPlainAtomic } from '../security/data-at-rest.mjs';
+import {
+    classifyStoreStorage,
+    filesystemTypeForPath,
+    isProductionEnvironment
+} from '../security/storage-classification.mjs';
 import { normalizeCurrency } from './currency.mjs';
 
 /**
@@ -74,6 +79,68 @@ export function payoutClaimStorePath(root = process.cwd(), env = process.env) {
     const configured = String(env?.[PAYOUT_CLAIM_STORE_ENV] ?? '').trim();
     if (configured) return path.resolve(configured);
     return path.resolve(root, DEFAULT_PAYOUT_CLAIM_FILE);
+}
+
+export const PAYOUT_CLAIM_STORE_INSTANCE_LOCAL = 'PAYOUT_CLAIM_STORE_INSTANCE_LOCAL';
+export const PAYOUT_CLAIM_STORE_UNMEASURED = 'PAYOUT_CLAIM_STORE_UNMEASURED';
+
+/**
+ * Whether the claim store's storage lets a claim survive a restart, and whether
+ * a production host may write one there.
+ *
+ * The store is the only record that a payout may already be in flight. Writing
+ * it into storage proved per-instance — a memory-backed filesystem, or a
+ * serverless instance's own disk — means a restart loses the reservation and the
+ * next cycle pays the same rows again, so a production host refuses. A store
+ * this host cannot measure is used with a warning instead: a plain local volume
+ * on one long-lived host still survives restarts, and refusing every
+ * unmeasurable filesystem would stop settlement on the very host that is safe.
+ */
+export function planPayoutClaimStoreProtection({ storage = {}, env = process.env } = {}) {
+    const production = isProductionEnvironment(env);
+    const measured = storage?.storage ?? null;
+    if (measured === 'instance_local') {
+        return {
+            production,
+            storage: measured,
+            blocked: production,
+            reason: production ? PAYOUT_CLAIM_STORE_INSTANCE_LOCAL : null,
+            warning: production
+                ? null
+                : `${PAYOUT_CLAIM_STORE_INSTANCE_LOCAL}: the payout claim store is instance-local; payouts continue only because this host is not production`
+        };
+    }
+    if (measured !== 'shared') {
+        return {
+            production,
+            storage: measured,
+            blocked: false,
+            reason: null,
+            warning: `${PAYOUT_CLAIM_STORE_UNMEASURED}: the payout claim store is on a filesystem this host cannot classify as shared or instance-local; payouts continue, but another instance or a restart would not see its claims`
+        };
+    }
+    return { production, storage: measured, blocked: false, reason: null, warning: null };
+}
+
+/**
+ * Measure the directory holding the claim store and plan against it. The store
+ * is a file, so its parent directory decides what filesystem it lands on; a
+ * directory the store has not created yet is measured from its nearest existing
+ * ancestor, as the checkout store is.
+ */
+export function assessPayoutClaimStoreStorage({ root = process.cwd(), env = process.env, filesystemType } = {}) {
+    const file = payoutClaimStorePath(root, env);
+    const directory = path.dirname(file);
+    const measured = filesystemType === undefined ? filesystemTypeForPath(directory) : filesystemType;
+    const storage = classifyStoreStorage({ directory, env, filesystemType: measured });
+    return {
+        path: file,
+        directory,
+        storage: storage.storage,
+        filesystem: storage.filesystem,
+        runtime: storage.runtime,
+        ...planPayoutClaimStoreProtection({ storage, env })
+    };
 }
 
 export const SETTLEMENT_HEALTH_FILE_ENV = 'SETTLEMENT_HEALTH_FILE';

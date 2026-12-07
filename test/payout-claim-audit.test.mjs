@@ -181,6 +181,139 @@ test('the confirmation window is configurable', () => {
     );
 });
 
+const claimStoreClasses = (root, overrides = {}) => ({
+    path: path.join(root, 'data', 'financial', 'payout-claims.json'),
+    storage: 'unknown',
+    filesystem: '9p',
+    runtime: null,
+    production: true,
+    blocked: false,
+    reason: null,
+    ...overrides
+});
+
+test('a claim store proved instance-local is the refusal the daemon makes, not a stderr line', () => {
+    const root = tempRoot();
+    writeClaims(root, []);
+
+    const { findings, evidence } = detectSilentFailures(cleanOptions(root, {
+        payoutClaimStorage: claimStoreClasses(root, {
+            storage: 'instance_local',
+            filesystem: 'tmpfs',
+            blocked: true,
+            reason: 'PAYOUT_CLAIM_STORE_INSTANCE_LOCAL'
+        })
+    }));
+
+    const finding = findings.find(item => item.code === 'PAYOUT_CLAIM_STORE_INSTANCE_LOCAL');
+    assert.ok(finding, 'a store the daemon refuses must be an incident, not silence');
+    assert.equal(finding.severity, 'critical');
+    assert.match(finding.detail, /refuses every payout/);
+    assert.match(finding.detail, /tmpfs/);
+    assert.equal(evidence.payout_claims.storage.blocked, true);
+});
+
+test('an unclassifiable claim store is visible in the evidence without a finding', () => {
+    const root = tempRoot();
+    writeClaims(root, []);
+
+    const unknown = detectSilentFailures(cleanOptions(root, {
+        payoutClaimStorage: claimStoreClasses(root)
+    }));
+    assert.equal(
+        unknown.findings.some(item => item.code.startsWith('PAYOUT_CLAIM_STORE_')),
+        false,
+        'the daemon and doctor:money both pay from an unclassifiable store, so it must not become a finding that escalates'
+    );
+    assert.equal(unknown.evidence.payout_claims.storage.storage, 'unknown');
+    assert.equal(unknown.evidence.payout_claims.storage.filesystem, '9p');
+
+    const shared = detectSilentFailures(cleanOptions(root, {
+        payoutClaimStorage: claimStoreClasses(root, { storage: 'shared', filesystem: 'nfs' })
+    }));
+    assert.equal(
+        shared.findings.some(item => item.code.startsWith('PAYOUT_CLAIM_STORE_')),
+        false,
+        'a shared store is durable and silent'
+    );
+    assert.equal(shared.evidence.payout_claims.storage.storage, 'shared');
+});
+
+test('the class the daemon published is reported beside the one the audit measured', () => {
+    const root = tempRoot();
+    writeClaims(root, []);
+    const storePath = path.join(root, 'data', 'financial', 'payout-claims.json');
+
+    const { findings, evidence } = detectSilentFailures(cleanOptions(root, {
+        // The daemon's last cycle refused; this audit host now sees the same
+        // store as shared (a volume was mounted and another cycle completed).
+        payoutClaimStorage: claimStoreClasses(root, { storage: 'shared', filesystem: 'nfs' }),
+        settlementHealth: {
+            path: path.join(root, 'data', 'financial', 'daemon-health.json'),
+            error: null,
+            snapshot: {
+                at: NOW.toISOString(),
+                pid: 1,
+                auto_approval_budget: [],
+                payout_claim_store: {
+                    path: storePath,
+                    storage: 'instance_local',
+                    filesystem: 'tmpfs',
+                    runtime: null,
+                    production: true,
+                    blocked: true,
+                    reason: 'PAYOUT_CLAIM_STORE_INSTANCE_LOCAL'
+                }
+            }
+        }
+    }));
+
+    assert.equal(
+        findings.some(item => item.code.startsWith('PAYOUT_CLAIM_STORE_')),
+        false,
+        'the verdict is this host\'s measurement, not the published file\'s'
+    );
+    assert.equal(evidence.payout_claims.storage.storage, 'shared');
+    assert.equal(evidence.payout_claims.published_storage.storage, 'instance_local');
+});
+
+test('a host with no claim store claims no storage class for it', () => {
+    const root = tempRoot();
+
+    const { findings, evidence } = detectSilentFailures(cleanOptions(root));
+
+    assert.equal(findings.some(item => item.code.startsWith('PAYOUT_CLAIM_STORE_')), false);
+    assert.equal(evidence.payout_claims.storage, null, 'the audit says it did not look');
+});
+
+test('a configured claim store is assessed before its file exists', () => {
+    const root = tempRoot();
+    const configured = path.join(root, 'data', 'financial', 'payout-claims.json');
+    // The daemon has written no claim yet, so there is no store file to find:
+    // naming the path is what makes this host a settlement host, and its
+    // directory is what the class is measured from.
+    const { findings, evidence } = detectSilentFailures(cleanOptions(root, {
+        env: { PAYOUT_CLAIM_STORE: configured, SWARM_LIVE: 'true' }
+    }));
+
+    assert.equal(
+        findings.some(item => item.code === 'PAYOUT_CLAIM_STORE_UNMEASURED'),
+        false,
+        'an unclassifiable store is evidence, not a finding'
+    );
+    assert.ok(
+        evidence.payout_claims.storage,
+        'the class is assessed from the directory even though a blocked daemon never writes the file'
+    );
+    assert.equal(evidence.payout_claims.storage.path, configured);
+    assert.equal(evidence.payout_claims.storage.production, true);
+    assert.equal(
+        findings.some(item => item.code === 'SETTLEMENT_DAEMON_STALE'),
+        false,
+        'with no store file there is no snapshot to read, so the class is the only evidence'
+    );
+});
+
 test('a claim store that cannot be read is a finding, not a clean audit', () => {
     const root = tempRoot();
     const file = path.join(root, 'data', 'financial', 'payout-claims.json');

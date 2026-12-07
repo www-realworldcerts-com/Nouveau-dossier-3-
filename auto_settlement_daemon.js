@@ -57,6 +57,7 @@ import {
   openPayoutClaims,
   openSettlementCycle,
   payoutClaimStorePath,
+  payoutClaimStoreStorageReport,
   readPayoutClaims,
   releaseSettlementCyclePayouts,
   settlementHealthPath,
@@ -2979,6 +2980,10 @@ export function getDaemonHealth() {
     payout_claims: {
       path: claims.path,
       error: claims.error,
+      // Where the store lives, and whether a production host would pay from it.
+      // The same assessment the cycle's gate refuses on, so health cannot call
+      // a store durable that settlement just refused.
+      storage: payoutClaimStoreStorageReport(assessPayoutClaimStoreStorage({ root: process.cwd() })),
       open: openPayoutClaims(claims.claims).map(claim => ({
         batch_id: claim.batch_id,
         rail: claim.rail,
@@ -3077,6 +3082,14 @@ function writeDaemonHealth() {
     // other side of midnight).
     day: state.budgetDay,
     auto_approval_budget: autoApprovalBudget(),
+    // Where this cycle measured the claim store to live, so an operator reading
+    // the file sees a store that will refuse (or is being paid with a warning)
+    // without the daemon's stderr. A cycle the gate blocks publishes nothing at
+    // all, so this is the class of the last cycle that got this far; the audit
+    // measures the current one itself.
+    payout_claim_store: payoutClaimStoreStorageReport(
+      assessPayoutClaimStoreStorage({ root: process.cwd() })
+    ),
     // A cap this process cannot use is not only a startup line: it is
     // published so the audit raises it where nobody is watching the daemon's
     // console.

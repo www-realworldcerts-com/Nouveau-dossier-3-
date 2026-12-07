@@ -17,10 +17,14 @@ import { probeVerdictHint } from './webhook-probe.mjs';
 import { storefrontVerdictHint } from './storefront-probe.mjs';
 import { isCompensationReversal, readLedgerRecords } from '../real/ledger/reversals.mjs';
 import {
+    assessPayoutClaimStoreStorage,
     autoApprovedTotals,
     exportedClaimsAwaitingConfirmation,
     openPayoutClaims,
+    PAYOUT_CLAIM_STORE_ENV,
+    PAYOUT_CLAIM_STORE_INSTANCE_LOCAL,
     payoutClaimStorePath,
+    payoutClaimStoreStorageReport,
     readPayoutClaims,
     readSettlementHealth,
     settlementHealthSummary
@@ -388,6 +392,19 @@ export const FINDING_CATALOG = {
         verification: 'The listed revenue rows match their verified capture amounts, have a bound evidence block, and the next audit reports no SETTLEMENT_EVIDENCE_AMOUNT_MISMATCH finding.',
         owner_action: 'Confirm each listed capture against PayPal and correct the revenue row to the provider amount.',
         sla_hours: 24
+    },
+    PAYOUT_CLAIM_STORE_INSTANCE_LOCAL: {
+        domain: 'revenue',
+        severity: 'critical',
+        title: 'The settlement daemon refuses to pay from its claim store',
+        impact: 'The daemon writes a claim before a rail can move money, because that claim is the only record that a payout may already be in flight. This host can prove the store is its own instance\'s alone (a memory-backed filesystem, or a serverless runtime that mounts no shared volume), so a claim written there would be lost on a restart while the rail may already have paid: the next cycle would pay the same revenue rows a second time. Every cycle is refusing before it builds a batch, which means settlement has stopped — and until this finding, the only sign was a critical line on the daemon\'s stderr, which a serverless host discards.',
+        containment: 'Do not point the daemon at a per-instance directory to get it moving, and do not disable the gate: paying twice is worse than paying late. Treat the revenue queue as unowned until a durable store exists.',
+        obligation: 'Put the claim store on storage that survives a restart and is readable from every settlement host, then let a cycle run.',
+        remedy: 'Point `PAYOUT_CLAIM_STORE` at a file on a shared volume (an NFS, CIFS or SMB mount every settlement host sees; the default is `data/financial/payout-claims.json` on this checkout\'s own disk) and restart the daemon. `npm run doctor:money` reports the same verdict before a cycle needs it, and the next audit reports no PAYOUT_CLAIM_STORE_INSTANCE_LOCAL finding once the class is shared.',
+        mitigation: 'Every cycle measures the store\'s filesystem before it writes a claim and refuses on provable instance locality with `FINDING PAYOUT_CLAIM_STORE_INSTANCE_LOCAL [critical]`; the class is published in `daemon-health.json`, in daemon health and here.',
+        verification: 'The claim store classifies as shared, a settlement cycle completes, and the next audit reports no PAYOUT_CLAIM_STORE_INSTANCE_LOCAL finding.',
+        owner_action: 'Move `PAYOUT_CLAIM_STORE` to a volume that survives a restart, restart the daemon and confirm a cycle completes.',
+        sla_hours: 4
     },
     PAYOUT_CLAIM_UNRESOLVED: {
         domain: 'revenue',
@@ -1081,6 +1098,7 @@ export function detectSilentFailures({
     settlementBlocks,
     payoutClaims,
     settlementHealth,
+    payoutClaimStorage,
     exportConfirmDays = DEFAULT_EXPORT_CONFIRM_DAYS
 } = {}) {
     const at = now instanceof Date ? now : new Date(now);
@@ -1663,9 +1681,50 @@ export function detectSilentFailures({
         ? readPayoutClaims(root, { env })
         : payoutClaims;
 
+    // The store is a settlement host's state: a CI checkout that neither has one
+    // nor names one has no settlement to judge, so the snapshot is not read there
+    // and no tick reports an unwatched daemon. Naming a path counts as having
+    // one: the daemon creates the store on its first claim, so a production host
+    // whose directory is still empty would otherwise be judged by its stale
+    // snapshot alone and its refusal would go unreported.
+    const claimStoreExists = fs.existsSync(payoutClaimStorePath(root, env));
+    const claimStoreConfigured = String(env?.[PAYOUT_CLAIM_STORE_ENV] ?? '').trim() !== '';
+
+    // The daemon refuses to write a claim into storage it can prove is this
+    // instance's alone, and pays from a store it cannot classify with a warning.
+    // That refusal otherwise reaches only its stderr, which a serverless host
+    // discards, so the same assessment the gate and `doctor:money` use is
+    // reported here: the class, and whether production would refuse it. Only the
+    // refusal is a finding: an unclassifiable store is one the daemon and
+    // `doctor:money` both tolerate, and a finding would escalate to critical
+    // after the silence budget with no way for such a host to clear it.
+    const claimStoreStorage = payoutClaimStorage !== undefined
+        ? payoutClaimStorage
+        : ((claimStoreExists || claimStoreConfigured) ? assessPayoutClaimStoreStorage({ root, env }) : null);
+    const claimStoreReport = payoutClaimStoreStorageReport(claimStoreStorage);
+
     const healthRead = settlementHealth !== undefined
         ? settlementHealth
-        : (fs.existsSync(payoutClaimStorePath(root, env)) ? readSettlementHealth(root, { env }) : null);
+        : (claimStoreExists ? readSettlementHealth(root, { env }) : null);
+    // What the daemon itself measured last cycle, beside what this audit
+    // measures now. A disagreement is the signal: the daemon named another
+    // store (a different `PAYOUT_CLAIM_STORE` or root on the two hosts), or the
+    // sharing changed under one of them. Only the audit's own measurement can
+    // report the refusal, because a blocked cycle publishes nothing.
+    const publishedClaimStore = payoutClaimStoreStorageReport(healthRead?.snapshot?.payout_claim_store);
+    const claimStoreEvidence = { store: claimStoreReport, published: publishedClaimStore, log: claimStoreReport?.path ?? null };
+
+    if (claimStoreReport?.blocked) {
+        add(
+            PAYOUT_CLAIM_STORE_INSTANCE_LOCAL,
+            `The claim store at ${claimStoreReport.path} is on instance-local storage ` +
+                `(${claimStoreReport.filesystem ?? claimStoreReport.runtime ?? 'unmeasured'}), so the daemon refuses every payout ` +
+                'before it writes a claim or builds a batch: a claim written there would not survive a restart, and the same revenue ' +
+                'rows could be paid twice. Settlement is stopped until the store is durable.',
+            claimStoreEvidence
+        );
+    }
+
     if (healthRead) {
         const health = settlementHealthSummary(healthRead, { now: at });
         const healthEvidence = {
@@ -2230,7 +2289,11 @@ export function detectSilentFailures({
                 open: openClaims.length,
                 awaiting_confirmation: awaitingExports.length,
                 path: payoutClaimStore.path || null,
-                store_error: payoutClaimStore.error || null
+                store_error: payoutClaimStore.error || null,
+                // Null where the audit did not look: no claim store, so this is
+                // not a settlement host and no class is claimed for it.
+                storage: claimStoreReport,
+                published_storage: publishedClaimStore
             },
             // null says the audit did not look: no claim store, so no daemon
             // is expected to be publishing here.
@@ -2360,10 +2423,11 @@ export function runSilentFailureAudit({
     settlementBlocks,
     payoutClaims,
     settlementHealth,
+    payoutClaimStorage,
     exportConfirmDays = DEFAULT_EXPORT_CONFIRM_DAYS
 } = {}) {
     const at = now instanceof Date ? now : new Date(now);
-    const detected = detectSilentFailures({ root, now: at, env, heartbeat, maxSilenceMin, stallDays, webhookProbes, paypalReconciliation, storefrontProbe, shopifyPriceDrift, checkoutGate, reversals, reversalWindowDays, unmatchedReversals, settlementBlocks, payoutClaims, settlementHealth, exportConfirmDays });
+    const detected = detectSilentFailures({ root, now: at, env, heartbeat, maxSilenceMin, stallDays, webhookProbes, paypalReconciliation, storefrontProbe, shopifyPriceDrift, checkoutGate, reversals, reversalWindowDays, unmatchedReversals, settlementBlocks, payoutClaims, settlementHealth, payoutClaimStorage, exportConfirmDays });
     const stamp = iso(at);
     const stateFile = path.join(root, 'data', 'resilience', 'silent-state.json');
     const previous = readJson(stateFile) || { findings: {} };

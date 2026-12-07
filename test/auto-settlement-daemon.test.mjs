@@ -1036,6 +1036,16 @@ test('the budget is published to a file an operator can read out-of-process', as
         const snapshot = JSON.parse(fs.readFileSync(healthFile, 'utf8'));
         assert.ok(Date.now() - Date.parse(snapshot.at) < 60_000, 'the file says when it was taken');
         assert.equal(snapshot.pid, process.pid);
+        // Where the claim store lives is published with the budget, from the
+        // same assessment the cycle's gate refuses on, so an operator reading
+        // the file sees a store settlement will not pay from.
+        assert.deepEqual(
+            snapshot.payout_claim_store,
+            daemon.getDaemonHealth().payout_claims.storage,
+            'the file names the store class the gate measured'
+        );
+        assert.equal(snapshot.payout_claim_store.path, claimStore);
+        assert.ok(snapshot.payout_claim_store.storage, 'the snapshot carries a class, not just a path');
         const fromFile = snapshot.auto_approval_budget.find(entry => entry.currency === 'USD');
         assert.deepEqual(
             fromFile,

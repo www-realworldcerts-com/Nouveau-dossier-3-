@@ -143,6 +143,25 @@ export function assessPayoutClaimStoreStorage({ root = process.cwd(), env = proc
     };
 }
 
+/**
+ * The part of an assessment a reader needs to decide what to do, without the
+ * measurement: published in the daemon's health snapshot, in
+ * `getDaemonHealth()` and in the audit's evidence, so all three name the same
+ * store the same way and none of them has to re-derive a verdict.
+ */
+export function payoutClaimStoreStorageReport(assessment) {
+    if (!assessment) return null;
+    return {
+        path: assessment.path ?? null,
+        storage: assessment.storage ?? null,
+        filesystem: assessment.filesystem ?? null,
+        runtime: assessment.runtime ?? null,
+        production: Boolean(assessment.production),
+        blocked: Boolean(assessment.blocked),
+        reason: assessment.reason ?? null
+    };
+}
+
 export const SETTLEMENT_HEALTH_FILE_ENV = 'SETTLEMENT_HEALTH_FILE';
 export const SETTLEMENT_HEALTH_FILENAME = 'daemon-health.json';
 

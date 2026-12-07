@@ -65,7 +65,7 @@ function exceeds Vercel's size limit and returns `FUNCTION_INVOCATION_FAILED`.
   any retry inside the only window in which that quote can be replayed. The
   startup log and `/health` say so.
 - Once a directory is configured, the measured storage decides, not the runtime
-  marker: a network mount is real shared storage and is used, and instance-local
+  marker: an NFS, CIFS or SMB mount is real shared storage and is used, and instance-local
   storage (including a serverless instance's own disk, or tmpfs on any host) is
   refused in production with `503 CHECKOUT_ATTEMPT_STORE_INSTANCE_LOCAL`. An
   unset directory on a non-serverless production host is refused with
@@ -158,8 +158,10 @@ response reports `config.checkout_attempts.durable: false` with the directory an
 error, and warns with `checkout_attempt_store_unwritable` (or
 `checkout_attempt_store_not_durable` when the variable is unset). The same check
 also reports where the directory lives (`config.checkout_attempts.storage` is
-`shared`, `instance_local` or `unknown`, plus `filesystem`): a network filesystem
-proves sharing, while a serverless runtime or a memory-backed filesystem proves
+`shared`, `instance_local` or `unknown`, plus `filesystem`): an NFS, CIFS or SMB
+filesystem proves sharing (9p does not: the same type also covers a sandbox's
+local mounts, so it is reported as `unknown`), while a serverless runtime or a
+memory-backed filesystem proves
 per-instance storage and raises `checkout_attempt_store_instance_local` with
 `durable: false`. On Vercel, every path is instance-local, so the directory
 cannot make replay protection survive a restart there. A configured store with

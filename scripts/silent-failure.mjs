@@ -82,6 +82,15 @@ function printPlan(result, json) {
     }
     const storeDisagreement = result.evidence?.payout_claims?.storage_disagreement;
     if (storeDisagreement) console.log(`  WARNING: ${storeDisagreement.summary}`);
+    const measuredStore = result.evidence?.payout_claims?.storage;
+    if (measuredStore) {
+        console.log(
+            `  Payout claim store (measured): ${measuredStore.storage ?? 'unmeasured'}` +
+            `${measuredStore.filesystem ? ` on ${measuredStore.filesystem}` : ''}` +
+            ` at ${measuredStore.path ?? 'n/a'}` +
+            `${measuredStore.warning ? ` — ${measuredStore.warning}` : ''}`
+        );
+    }
     if (result.resolved_drifts?.length) {
         console.log(`  Resolved drift(s): ${result.resolved_drifts.map(drift => `${drift.code}/${drift.subject}`).join(', ')}`);
     }

@@ -160,7 +160,11 @@ export function payoutClaimStoreStorageReport(assessment) {
         runtime: assessment.runtime ?? null,
         production: Boolean(assessment.production),
         blocked: Boolean(assessment.blocked),
-        reason: assessment.reason ?? null
+        reason: assessment.reason ?? null,
+        // The text the daemon prints when it pays from a store it cannot
+        // classify, kept here so the evidence carries the "payouts continue"
+        // caveat beside the class, not only where it is first produced.
+        warning: assessment.warning ?? null
     };
 }
 

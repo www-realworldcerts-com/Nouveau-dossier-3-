@@ -357,6 +357,90 @@ test('matching store paths and classes produce no disagreement', () => {
     assert.equal(evidence.payout_claims.storage_disagreement, null);
 });
 
+test('a host that cannot classify the store is not disagreeing with a daemon that can', () => {
+    const root = tempRoot();
+    writeClaims(root, []);
+    const storePath = path.join(root, 'data', 'financial', 'payout-claims.json');
+
+    const snapshot = storage => ({
+        path: path.join(root, 'data', 'financial', 'daemon-health.json'),
+        error: null,
+        snapshot: {
+            at: NOW.toISOString(),
+            pid: 1,
+            auto_approval_budget: [],
+            payout_claim_store: {
+                path: storePath,
+                storage,
+                filesystem: storage === 'shared' ? 'nfs' : '9p',
+                runtime: null,
+                production: true,
+                blocked: false,
+                reason: null
+            }
+        }
+    });
+
+    // This audit host runs somewhere statfs proves nothing (gVisor's 9p), so it
+    // measures `unknown`; the daemon on a shared volume published a real class.
+    // That is a measurement this host cannot make, not a store that changed.
+    const auditCannotConfirm = detectSilentFailures(cleanOptions(root, {
+        payoutClaimStorage: claimStoreClasses(root),
+        settlementHealth: snapshot('shared')
+    }));
+    assert.equal(
+        auditCannotConfirm.evidence.payout_claims.storage_disagreement,
+        null,
+        'an unclassifiable audit host must not warn on every run against a classifiable daemon'
+    );
+    assert.equal(auditCannotConfirm.evidence.payout_claims.storage.storage, 'unknown');
+    assert.equal(auditCannotConfirm.evidence.payout_claims.published_storage.storage, 'shared');
+    assert.equal(auditCannotConfirm.findings.some(item => item.code.startsWith('PAYOUT_CLAIM_STORE_')), false);
+
+    // The other direction is the same fact: the daemon could not confirm its
+    // class, the audit measured one, and nothing proves the store changed.
+    const daemonCannotConfirm = detectSilentFailures(cleanOptions(root, {
+        payoutClaimStorage: claimStoreClasses(root, { storage: 'shared', filesystem: 'nfs' }),
+        settlementHealth: snapshot('unknown')
+    }));
+    assert.equal(daemonCannotConfirm.evidence.payout_claims.storage_disagreement, null);
+});
+
+test('a path mismatch is still reported when the audit cannot classify the store', () => {
+    const root = tempRoot();
+    writeClaims(root, []);
+    const publishedPath = '/srv/settlement/payout-claims.json';
+
+    const { evidence } = detectSilentFailures(cleanOptions(root, {
+        payoutClaimStorage: claimStoreClasses(root),
+        settlementHealth: {
+            path: path.join(root, 'data', 'financial', 'daemon-health.json'),
+            error: null,
+            snapshot: {
+                at: NOW.toISOString(),
+                pid: 1,
+                auto_approval_budget: [],
+                payout_claim_store: {
+                    path: publishedPath,
+                    storage: 'shared',
+                    filesystem: 'nfs',
+                    runtime: null,
+                    production: true,
+                    blocked: false,
+                    reason: null
+                }
+            }
+        }
+    }));
+
+    const disagreement = evidence.payout_claims.storage_disagreement;
+    assert.ok(disagreement, 'different stores are a real disagreement whatever the classes are');
+    assert.equal(disagreement.classes_comparable, false);
+    assert.deepEqual(disagreement.unconfirmed_sides, ['measured']);
+    assert.match(disagreement.summary, /different store paths/);
+    assert.match(disagreement.summary, /not compared/);
+});
+
 test('a host with no claim store claims no storage class for it', () => {
     const root = tempRoot();
 

@@ -1075,6 +1075,15 @@ function canResolveDrifts(code, evidence) {
 }
 
 /**
+ * A class an `assessPayoutClaimStoreStorage()` measurement proved: `shared` or
+ * `instance_local`. `unknown` is not one — it says only that this host could not
+ * decide, so it is no evidence the store changed.
+ */
+function confirmedStoreClass(value) {
+    return value === 'shared' || value === 'instance_local';
+}
+
+/**
  * Where the daemon's published claim-store report and the audit's own
  * measurement disagree.
  *
@@ -1083,8 +1092,14 @@ function canResolveDrifts(code, evidence) {
  * `PAYOUT_CLAIM_STORE` files: this audit is judging claims the daemon never
  * wrote, while the claims it did write are invisible here. A different class
  * for the same path means the sharing changed under one of the hosts — a
- * volume mounted or unmounted since the daemon's cycle, or a host that cannot
- * classify what the other can.
+ * volume mounted or unmounted since the daemon's cycle.
+ *
+ * Classes are compared only when both sides proved one. A host that reports
+ * `unknown` could not classify the store at all (an unmeasurable filesystem),
+ * and that is not a change: comparing it would make every audit run from such
+ * a host warn against a daemon that published a real class, drowning the
+ * warning that does mean something. The unconfirmed class stays readable in
+ * the evidence beside the published one; it is never reported as a change.
  *
  * This is a warning, not a finding. The daemon and `doctor:money` both tolerate
  * an unclassifiable store, and every finding escalates to critical after the
@@ -1097,23 +1112,35 @@ export function payoutClaimStoreDisagreement(measured, published) {
     if (!measured || !published) return null;
     const measuredClass = measured.storage ?? null;
     const publishedClass = published.storage ?? null;
+    const measuredConfirmed = confirmedStoreClass(measuredClass);
+    const publishedConfirmed = confirmedStoreClass(publishedClass);
     const reasons = [];
     if (measured.path && published.path && measured.path !== published.path) {
         reasons.push(`different store paths (published ${published.path}, measured ${measured.path})`);
     }
-    if (measuredClass && publishedClass && measuredClass !== publishedClass) {
+    if (measuredConfirmed && publishedConfirmed && measuredClass !== publishedClass) {
         reasons.push(`different storage classes (published ${publishedClass}, measured ${measuredClass})`);
     }
     if (!reasons.length) return null;
+    // A path mismatch is reported whatever the classes are; say plainly that the
+    // classes beside it were not compared, so `unknown` is not read as a change.
+    const unconfirmed = [];
+    if (!measuredConfirmed) unconfirmed.push('measured');
+    if (!publishedConfirmed) unconfirmed.push('published');
+    const classNote = unconfirmed.length
+        ? ` The storage classes were not compared, because the ${unconfirmed.join(' and ')} side could not confirm one.`
+        : '';
     return {
         path: measured.path || published.path || null,
         measured_path: measured.path || null,
         published_path: published.path || null,
         measured_storage: measuredClass,
         published_storage: publishedClass,
+        classes_comparable: unconfirmed.length === 0,
+        unconfirmed_sides: unconfirmed,
         reasons,
         summary: `The daemon published ${publishedClass ?? 'no class'} for the payout claim store and this audit measured ` +
-            `${measuredClass ?? 'no class'}: ${reasons.join('; ')}. Claims written by one host may be invisible to the other.`
+            `${measuredClass ?? 'no class'}: ${reasons.join('; ')}. Claims written by one host may be invisible to the other.${classNote}`
     };
 }
 

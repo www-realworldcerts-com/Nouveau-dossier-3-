@@ -854,6 +854,46 @@ test('an approved batch is stamped with the cycle it was approved in', async () 
     assert.equal(snapshot.day, claimed.claimed_at.slice(0, 10));
 });
 
+test('a claim write refused for a malformed store is published in health and the snapshot', async () => {
+    resetStop();
+    resetClaims();
+    // A store that parses but records the same batch id twice: the writers refuse
+    // to rewrite it, so the payout stops at the claim instead of the store being
+    // repaired by the write.
+    const closed = claimRecord({
+        status: 'closed',
+        closed_at: hoursAgo(1),
+        execution: { method: 'manual_csv', export_filename: 'payoneer_closed.csv' }
+    });
+    writeClaims([closed, closed]);
+    const malformed = fs.readFileSync(claimStore, 'utf8');
+    writeEvents([revenueEvent('evt-malformed-1', 19)]);
+
+    await daemon.performSettlementCycle();
+
+    assert.equal(fs.readFileSync(claimStore, 'utf8'), malformed, 'the malformed store was not overwritten');
+    assert.equal(claims().length, 2, 'no claim was appended to it');
+
+    const health = daemon.getDaemonHealth();
+    assert.equal(health.payout_claims.writable, false);
+    assert.ok(health.payout_claims.integrity.some(problem => problem.kind === 'duplicate_batch_id'));
+    assert.equal(health.payout_claims.last_write_refusal.reason, 'claim_store_malformed');
+    assert.equal(health.payout_claims.last_write_refusal.phase, 'claim');
+    assert.equal(health.payout_claims.last_write_refusal.path, claimStore);
+
+    // The snapshot carries the same refusal, so the audit can report the stopped
+    // payout without reading this process's stderr.
+    const snapshot = JSON.parse(fs.readFileSync(path.join(path.dirname(claimStore), 'daemon-health.json'), 'utf8'));
+    assert.equal(snapshot.payout_claim_write_refusal.reason, 'claim_store_malformed');
+    assert.equal(snapshot.payout_claim_write_refusal.batch_id, health.payout_claims.last_write_refusal.batch_id);
+
+    // A repaired store closes the signal: the refusal names a live state, not history.
+    writeClaims([closed]);
+    const repaired = daemon.getDaemonHealth();
+    assert.equal(repaired.payout_claims.writable, true);
+    assert.equal(repaired.payout_claims.last_write_refusal, null);
+});
+
 test('the cycle record is joined inside its window and rotated after it', () => {
     const env = { SETTLEMENT_CYCLE_FILE: path.join(tmp, 'cycle-window.json') };
     const first = openSettlementCycle(tmp, { env, intervalMs: 60_000, now: new Date('2026-12-05T10:00:00.000Z') });

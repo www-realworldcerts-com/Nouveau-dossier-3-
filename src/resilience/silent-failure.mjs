@@ -456,6 +456,19 @@ export const FINDING_CATALOG = {
         owner_action: 'Restore the claim store from its last good copy and reconcile every claim the finding lists with the provider.',
         sla_hours: 4
     },
+    PAYOUT_CLAIM_STORE_WRITE_REFUSED: {
+        domain: 'revenue',
+        severity: 'critical',
+        title: 'The daemon was refused when it tried to record a payout claim',
+        impact: 'The settlement daemon writes a claim before a rail can move money, and this cycle was stopped at that step: the claim store parsed but holds records the writers refuse to rewrite (a duplicated batch id, a status no lifecycle writes, a claim missing its amount), so no claim was recorded and the batch was not paid. Refusing is the safe outcome — the alternative was rewriting the store and dropping the record that may be money in flight — but settlement is now stopped on this host, and before this signal the only trace of the refusal was the daemon\'s console.',
+        containment: 'Do not let the daemon pay, and do not overwrite, truncate or delete the store to get it moving: that erases the only record that these claims exist. Treat every claim the store cannot describe as possibly paid.',
+        obligation: 'Restore the claim store to a state its writers accept, then reconcile every claim it could not describe with the provider before settlement runs again.',
+        remedy: 'Read the refusal\'s batch, rail and problems in the evidence, restore `data/financial/payout-claims.json` — or the file `PAYOUT_CLAIM_STORE` names — from its last good copy, and reconcile each claim the problems name with the provider. A store this host cannot repair must stay stopped: run `npm run doctor:money` to confirm the store passes integrity, then let a cycle run.',
+        mitigation: 'The daemon publishes the store\'s integrity, its writability and the last malformed-store refusal in `daemon-health.json` and in daemon health, and every audit reports the refusal from that snapshot, so a stopped payout is visible where the daemon\'s stderr is discarded.',
+        verification: 'The claim store passes `payout_claim_store_integrity`, a settlement cycle records its claim, and the next audit reports no PAYOUT_CLAIM_STORE_WRITE_REFUSED finding.',
+        owner_action: 'Restore the claim store from its last good copy and reconcile the refused batch with the provider, then run `npm run doctor:money`.',
+        sla_hours: 4
+    },
     PAYOUT_CLAIM_UNRESOLVED: {
         domain: 'revenue',
         severity: 'critical',
@@ -1865,14 +1878,52 @@ export function detectSilentFailures({
     // queue reads as empty: report what the store cannot describe instead of
     // letting it look like nothing is in flight.
     const claimStoreIntegrity = Array.isArray(payoutClaimStore.integrity) ? payoutClaimStore.integrity : null;
+    // A refusal the daemon published is the write path's own answer: the store
+    // it read could not be rewritten, so the payout it tried to claim is stopped.
+    // It is read from the snapshot, not the daemon's console, so the audit can
+    // report settlement stopped where stderr is discarded. Only a store that is
+    // still unwritable is published as a refusal, so a repair closes it.
+    const publishedWriteRefusal = healthRead?.snapshot?.payout_claim_write_refusal ?? null;
+    const claimStoreEvidenceWithRefusal = publishedWriteRefusal
+        ? { ...claimStoreEvidence, write_refusal: publishedWriteRefusal }
+        : claimStoreEvidence;
     if (claimStoreIntegrity?.length) {
         const listed = claimStoreIntegrity.slice(0, 4).map(problem => problem.detail).join('; ');
         const more = claimStoreIntegrity.length > 4 ? ` (${claimStoreIntegrity.length - 4} more)` : '';
+        // The daemon's refusal adds what the store read alone cannot say: it
+        // tried to record this batch and was stopped, so no payout was made and
+        // no claim exists for it.
+        const refused = publishedWriteRefusal
+            ? ` The daemon tried to record batch ${publishedWriteRefusal.batch_id ?? '(unknown)'}` +
+                `${publishedWriteRefusal.rail ? ` (${publishedWriteRefusal.rail})` : ''} at ` +
+                `${publishedWriteRefusal.at ?? 'an unknown time'} and was refused for this reason, so no payout was made.`
+            : '';
         add(
             PAYOUT_CLAIM_STORE_MALFORMED,
             `The payout claim store at ${payoutClaimStore.path} parses as JSON but is not a valid store: ${listed}${more}. ` +
-                'A claim this store cannot describe may already have paid, so "no open claims" here is not proof that nothing is in flight.',
-            { path: payoutClaimStore.path, problems: claimStoreIntegrity }
+                'A claim this store cannot describe may already have paid, so "no open claims" here is not proof that nothing is in flight.' +
+                refused,
+            { path: payoutClaimStore.path, problems: claimStoreIntegrity, write_refusal: publishedWriteRefusal }
+        );
+    } else if (publishedWriteRefusal) {
+        // The daemon's own view of the store was unwritable when it refused, but
+        // this audit reads a clean or unreadable file (a repair, or a different
+        // file the two hosts see): the refusal is the only record that the daemon
+        // stopped, so it is reported on its own rather than folded into a
+        // malformed-store finding this host cannot see.
+        const batch = publishedWriteRefusal.batch_id ?? '(unknown batch)';
+        const problems = Array.isArray(publishedWriteRefusal.problems)
+            ? publishedWriteRefusal.problems.slice(0, 4).map(problem => problem.detail ?? String(problem)).join('; ')
+            : '';
+        add(
+            'PAYOUT_CLAIM_STORE_WRITE_REFUSED',
+            `The settlement daemon tried to record a payout claim for ${batch}` +
+                `${publishedWriteRefusal.rail ? ` (${publishedWriteRefusal.rail})` : ''} at ` +
+                `${publishedWriteRefusal.at ?? 'an unknown time'} and was refused because the claim store ` +
+                `${publishedWriteRefusal.path ?? payoutClaimStore.path} could not be rewritten` +
+                `${problems ? `: ${problems}` : ''}. That stops settlement until the store is repaired` +
+                `${claimStoreIntegrity?.length ? '' : ' — and this audit reads a different or already-repaired file, so the refusal is the only evidence the daemon is not paying'}.`,
+            claimStoreEvidenceWithRefusal
         );
     }
 
@@ -2444,6 +2495,9 @@ export function detectSilentFailures({
                 // Empty for a healthy or missing store, null when the file did
                 // not parse; a non-empty list is PAYOUT_CLAIM_STORE_MALFORMED.
                 integrity: Array.isArray(payoutClaimStore.integrity) ? payoutClaimStore.integrity : null,
+                // The daemon's own refused write, from its published snapshot:
+                // null when it was not refused, or the store is writable again.
+                write_refusal: healthRead?.snapshot?.payout_claim_write_refusal ?? null,
                 // Null where the audit did not look: no claim store, so this is
                 // not a settlement host and no class is claimed for it.
                 storage: claimStoreReport,

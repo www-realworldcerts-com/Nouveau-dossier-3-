@@ -1263,7 +1263,10 @@ async function reconcilePayoutClaims() {
     }
 
     if (rows.length > 0 && rows.every(revenueRowAccountedFor)) {
-      recordPayoutOutcome(process.cwd(), claim.batch_id, { status: PAYOUT_CLAIM_CLOSED });
+      noteClaimWriteRefusal(
+        recordPayoutOutcome(process.cwd(), claim.batch_id, { status: PAYOUT_CLAIM_CLOSED }),
+        { phase: 'reconcile', batch_id: claim.batch_id, rail: claim.rail }
+      );
       console.log(`✅ Payout claim ${claim.batch_id} reconciled: its rows are already accounted for.`);
       continue;
     }
@@ -1293,7 +1296,10 @@ async function reconcilePayoutClaims() {
     if (execution && rowsPresent) {
       const failed = await markEventsSettled(rows, claim.batch_id, execution);
       if (failed.length === 0) {
-        recordPayoutOutcome(process.cwd(), claim.batch_id, { status: PAYOUT_CLAIM_CLOSED, execution });
+        noteClaimWriteRefusal(
+          recordPayoutOutcome(process.cwd(), claim.batch_id, { status: PAYOUT_CLAIM_CLOSED, execution }),
+          { phase: 'reconcile', batch_id: claim.batch_id, rail: claim.rail }
+        );
         console.log(`✅ Payout claim ${claim.batch_id} completed from the ${execution.method === 'payout_item_evidence' ? "provider's payout items" : 'recorded payout'}.`);
         continue;
       }
@@ -1304,10 +1310,13 @@ async function reconcilePayoutClaims() {
     // Only a failure recorded against *this* batch frees the rows: an older
     // failed payout item for the same row says nothing about this one.
     if (evidence?.outcome === PAYOUT_EVIDENCE_FAILED) {
-      resolvePayoutClaim(process.cwd(), claim.batch_id, {
-        note: 'payout items record this batch as failed',
-        resolvedBy: 'payout_item_evidence'
-      });
+      noteClaimWriteRefusal(
+        resolvePayoutClaim(process.cwd(), claim.batch_id, {
+          note: 'payout items record this batch as failed',
+          resolvedBy: 'payout_item_evidence'
+        }),
+        { phase: 'reconcile', batch_id: claim.batch_id, rail: claim.rail }
+      );
       console.log(`✅ Payout claim ${claim.batch_id} closed: the provider records it as failed.`);
       continue;
     }
@@ -2260,6 +2269,7 @@ async function processRailBatch(rail, events, currency, base44Client = null, own
     cycle_id: state.cycleId ?? undefined
   });
   if (!claim.claimed) {
+    noteClaimWriteRefusal(claim, { phase: 'claim', batch_id: batch.batch_id, rail });
     const detail = claim.reason === 'already_claimed'
       ? `batch ${claim.existing?.batch_id ?? batch.batch_id} already claims these rows`
       : (claim.error ?? claim.reason);
@@ -2281,21 +2291,30 @@ async function processRailBatch(rail, events, currency, base44Client = null, own
   } catch (error) {
     // The request may have reached the provider before it failed here. The
     // claim stays open with the error, so the next cycle refuses a retry.
-    recordPayoutOutcome(process.cwd(), batch.batch_id, { error: String(error?.message ?? error) });
+    noteClaimWriteRefusal(
+      recordPayoutOutcome(process.cwd(), batch.batch_id, { error: String(error?.message ?? error) }),
+      { phase: 'execution', batch_id: batch.batch_id, rail }
+    );
     throw error;
   }
-  recordPayoutOutcome(process.cwd(), batch.batch_id, {
-    status: PAYOUT_CLAIM_EXECUTED,
-    execution: executionResult
-  });
+  noteClaimWriteRefusal(
+    recordPayoutOutcome(process.cwd(), batch.batch_id, {
+      status: PAYOUT_CLAIM_EXECUTED,
+      execution: executionResult
+    }),
+    { phase: 'execution', batch_id: batch.batch_id, rail }
+  );
 
   // Step 8: Mark events as settled. A claim closes only once every row it paid
   // is marked; a row that could not be updated keeps the claim open, so the
   // next cycle completes the marks instead of paying again.
   const unmarked = await markEventsSettled(validEvents, batch.batch_id, executionResult);
-  recordPayoutOutcome(process.cwd(), batch.batch_id, unmarked.length
-    ? { status: PAYOUT_CLAIM_EXECUTED, error: `rows left unmarked: ${unmarked.join(', ')}` }
-    : { status: PAYOUT_CLAIM_CLOSED, error: null });
+  noteClaimWriteRefusal(
+    recordPayoutOutcome(process.cwd(), batch.batch_id, unmarked.length
+      ? { status: PAYOUT_CLAIM_EXECUTED, error: `rows left unmarked: ${unmarked.join(', ')}` }
+      : { status: PAYOUT_CLAIM_CLOSED, error: null }),
+    { phase: 'execution', batch_id: batch.batch_id, rail }
+  );
 
   if (executionResult?.method === 'manual_csv') {
     console.log(`🗂️ Exported ${validEvents.length} events via ${rail}; awaiting the manual transfer`);
@@ -2968,6 +2987,50 @@ function autoApprovalBudget() {
 }
 
 /**
+ * The last claim-store write this process was refused because the store parsed
+ * but is malformed, or null.
+ *
+ * The writers refuse such a store (`claim_store_malformed`) instead of
+ * rewriting it, which stops a payout at the claim step. That refusal otherwise
+ * reached only this process's console, so it is kept here for health to publish
+ * — an operator or the audit should not have to read stderr to learn that
+ * settlement stopped.
+ */
+let claimWriteRefusal = null;
+
+/** Records a malformed-store refusal from any claim writer. */
+function noteClaimWriteRefusal(result, context = {}) {
+  if (result?.reason !== 'claim_store_malformed') return false;
+  claimWriteRefusal = {
+    at: new Date().toISOString(),
+    reason: result.reason,
+    phase: context.phase ?? null,
+    batch_id: context.batch_id ?? null,
+    rail: context.rail ?? null,
+    problems: Array.isArray(result.integrity) ? result.integrity : []
+  };
+  return true;
+}
+
+/**
+ * The refusal while it is still true, and null once the store is writable
+ * again: a repaired store must not leave a permanent finding behind, and a
+ * refusal this process remembered says nothing about the store as it is now.
+ */
+function currentClaimWriteRefusal() {
+  if (!claimWriteRefusal) return null;
+  const store = readPayoutClaims(process.cwd());
+  const malformed = Boolean(store.error) || (Array.isArray(store.integrity) && store.integrity.length > 0);
+  if (!malformed) {
+    claimWriteRefusal = null;
+    return null;
+  }
+  // The path is part of the refusal: the audit reads it from the snapshot and
+  // must not have to guess which store the daemon was refused on.
+  return { ...claimWriteRefusal, path: store.path };
+}
+
+/**
  * Returns daemon health status
  */
 export function getDaemonHealth() {
@@ -2980,6 +3043,13 @@ export function getDaemonHealth() {
     payout_claims: {
       path: claims.path,
       error: claims.error,
+      // A parsed store that is not a valid one: the writers refuse to rewrite
+      // it, so this is why a payout stopped at the claim step.
+      integrity: Array.isArray(claims.integrity) ? claims.integrity : null,
+      writable: !claims.error && !(Array.isArray(claims.integrity) && claims.integrity.length > 0),
+      // The last refusal while the store is still unwritable, cleared once it
+      // is repaired, so health names a live refusal rather than an old one.
+      last_write_refusal: currentClaimWriteRefusal(),
       // Where the store lives, and whether a production host would pay from it.
       // The same assessment the cycle's gate refuses on, so health cannot call
       // a store durable that settlement just refused.
@@ -3090,6 +3160,10 @@ function writeDaemonHealth() {
     payout_claim_store: payoutClaimStoreStorageReport(
       assessPayoutClaimStoreStorage({ root: process.cwd() })
     ),
+    // A claim write this cycle was refused because the store is malformed, so
+    // the audit reports settlement stopped without the daemon's console. Null
+    // once the store is writable again, so a repair closes the signal.
+    payout_claim_write_refusal: currentClaimWriteRefusal(),
     // A cap this process cannot use is not only a startup line: it is
     // published so the audit raises it where nobody is watching the daemon's
     // console.

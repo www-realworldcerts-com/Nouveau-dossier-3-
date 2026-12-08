@@ -535,6 +535,81 @@ test('a store that parses but holds invalid or duplicated claims is a critical f
     );
 });
 
+test('the daemon\'s refused claim write is reported, and enriches a malformed-store finding', () => {
+    const root = tempRoot();
+    const claimedAt = NOW.toISOString();
+    const duplicated = {
+        batch_id: 'BATCH_DUPLICATE_1',
+        rail: 'PAYONEER',
+        revenue_event_ids: ['rev-1'],
+        amount: 10,
+        currency: 'USD',
+        status: 'closed',
+        claimed_at: claimedAt
+    };
+    writeClaims(root, [duplicated, duplicated]);
+    const refusal = {
+        at: NOW.toISOString(),
+        reason: 'claim_store_malformed',
+        phase: 'claim',
+        batch_id: 'BATCH_REFUSED_1',
+        rail: 'PAYONEER',
+        path: path.join(root, 'data', 'financial', 'payout-claims.json'),
+        problems: [{ kind: 'duplicate_batch_id', detail: 'BATCH_DUPLICATE_1 is recorded more than once' }]
+    };
+    const healthFile = path.join(root, 'data', 'financial', 'daemon-health.json');
+    fs.mkdirSync(path.dirname(healthFile), { recursive: true });
+    fs.writeFileSync(healthFile, JSON.stringify({
+        at: NOW.toISOString(),
+        stale_after_ms: 6 * 60 * 60 * 1000,
+        auto_approval_budget: [],
+        payout_claim_write_refusal: refusal
+    }));
+
+    const { findings, evidence } = detectSilentFailures(cleanOptions(root));
+
+    const malformed = findings.find(item => item.code === 'PAYOUT_CLAIM_STORE_MALFORMED');
+    assert.ok(malformed, 'the store is still reported once');
+    assert.match(malformed.detail, /BATCH_REFUSED_1/, 'the daemon\'s refused batch is named');
+    assert.equal(evidence.payout_claims.write_refusal.batch_id, 'BATCH_REFUSED_1');
+    assert.equal(
+        findings.some(item => item.code === 'PAYOUT_CLAIM_STORE_WRITE_REFUSED'),
+        false,
+        'one cause is not reported as two findings when this host can see it'
+    );
+});
+
+test('a published refusal is a finding when this host reads no malformed store', () => {
+    const root = tempRoot();
+    writeClaims(root, []);
+    const refusal = {
+        at: NOW.toISOString(),
+        reason: 'claim_store_malformed',
+        phase: 'claim',
+        batch_id: 'BATCH_REFUSED_2',
+        rail: 'PAYONEER',
+        path: path.join(root, 'data', 'financial', 'payout-claims.json'),
+        problems: [{ kind: 'duplicate_batch_id', detail: 'BATCH_LOST_1 is recorded more than once' }]
+    };
+    const healthFile = path.join(root, 'data', 'financial', 'daemon-health.json');
+    fs.mkdirSync(path.dirname(healthFile), { recursive: true });
+    fs.writeFileSync(healthFile, JSON.stringify({
+        at: NOW.toISOString(),
+        stale_after_ms: 6 * 60 * 60 * 1000,
+        auto_approval_budget: [],
+        payout_claim_write_refusal: refusal
+    }));
+
+    const { findings, evidence } = detectSilentFailures(cleanOptions(root));
+
+    const finding = findings.find(item => item.code === 'PAYOUT_CLAIM_STORE_WRITE_REFUSED');
+    assert.ok(finding, 'a daemon that stopped paying is reported even when the store reads clean here');
+    assert.equal(finding.severity, 'critical');
+    assert.match(finding.detail, /BATCH_REFUSED_2/);
+    assert.match(finding.detail, /BATCH_LOST_1/);
+    assert.equal(evidence.payout_claims.write_refusal.reason, 'claim_store_malformed');
+});
+
 test('a store missing its claims array is reported as malformed, not just unreadable', () => {
     const root = tempRoot();
     const file = path.join(root, 'data', 'financial', 'payout-claims.json');

@@ -854,12 +854,14 @@ test('an approved batch is stamped with the cycle it was approved in', async () 
     assert.equal(snapshot.day, claimed.claimed_at.slice(0, 10));
 });
 
-test('a claim write refused for a malformed store is published in health and the snapshot', async () => {
+test('a cycle refused by a malformed store builds no batch, approves nothing and publishes the refusal', async () => {
     resetStop();
     resetClaims();
+    fs.rmSync(exportsDir, { recursive: true, force: true });
+    fs.mkdirSync(exportsDir, { recursive: true });
     // A store that parses but records the same batch id twice: the writers refuse
-    // to rewrite it, so the payout stops at the claim instead of the store being
-    // repaired by the write.
+    // to rewrite it, so the store is asked before a batch is built rather than
+    // after the batch is approved.
     const closed = claimRecord({
         status: 'closed',
         closed_at: hoursAgo(1),
@@ -873,25 +875,75 @@ test('a claim write refused for a malformed store is published in health and the
 
     assert.equal(fs.readFileSync(claimStore, 'utf8'), malformed, 'the malformed store was not overwritten');
     assert.equal(claims().length, 2, 'no claim was appended to it');
+    assert.deepEqual(exportFiles(), [], 'no export file was written for a batch with no claim to record');
+    assert.equal(readEvents()[0].status, 'VERIFIED', 'the row is still unpaid');
+
+    // The cycle stopped before the batch was built, so the refusal names no
+    // batch: nothing was approved to be recorded against one.
+    const failure = readSettlementBlocks(process.cwd(), { env: process.env }).records
+        .filter(entry => entry.outcome === 'daemon_error' && /evt-malformed-1|PAYOUT_CLAIM_STORE_UNWRITABLE/.test(entry.error ?? ''))
+        .at(-1);
+    assert.match(failure?.error ?? '', /PAYOUT_CLAIM_STORE_UNWRITABLE/);
+    assert.equal(failure?.phase, 'batch');
 
     const health = daemon.getDaemonHealth();
     assert.equal(health.payout_claims.writable, false);
     assert.ok(health.payout_claims.integrity.some(problem => problem.kind === 'duplicate_batch_id'));
     assert.equal(health.payout_claims.last_write_refusal.reason, 'claim_store_malformed');
-    assert.equal(health.payout_claims.last_write_refusal.phase, 'claim');
+    assert.equal(health.payout_claims.last_write_refusal.phase, 'preflight');
+    assert.equal(health.payout_claims.last_write_refusal.batch_id, null);
     assert.equal(health.payout_claims.last_write_refusal.path, claimStore);
 
     // The snapshot carries the same refusal, so the audit can report the stopped
     // payout without reading this process's stderr.
     const snapshot = JSON.parse(fs.readFileSync(path.join(path.dirname(claimStore), 'daemon-health.json'), 'utf8'));
     assert.equal(snapshot.payout_claim_write_refusal.reason, 'claim_store_malformed');
-    assert.equal(snapshot.payout_claim_write_refusal.batch_id, health.payout_claims.last_write_refusal.batch_id);
+    assert.equal(snapshot.payout_claim_write_refusal.phase, 'preflight');
+    assert.equal(snapshot.payout_claim_write_refusal.batch_id, null);
 
     // A repaired store closes the signal: the refusal names a live state, not history.
     writeClaims([closed]);
     const repaired = daemon.getDaemonHealth();
     assert.equal(repaired.payout_claims.writable, true);
     assert.equal(repaired.payout_claims.last_write_refusal, null);
+});
+
+test('a locked claim store stops the cycle before a batch is built or approved', async () => {
+    resetStop();
+    resetClaims();
+    fs.rmSync(exportsDir, { recursive: true, force: true });
+    fs.mkdirSync(exportsDir, { recursive: true });
+    writeEvents([revenueEvent('evt-locked-store-1', 19)]);
+
+    // A writer is holding the store's lock. The preflight waits no longer than
+    // the configured timeout, so a held lock is a refusal here too.
+    const lockPath = `${claimStore}.lock`;
+    fs.mkdirSync(path.dirname(claimStore), { recursive: true });
+    fs.writeFileSync(lockPath, JSON.stringify({ pid: process.pid, at: new Date().toISOString() }));
+
+    await withEnvVars({ PAYOUT_CLAIM_LOCK_TIMEOUT_MS: '0' }, async () => {
+        await daemon.performSettlementCycle();
+    });
+    fs.rmSync(lockPath, { force: true });
+
+    assert.deepEqual(claims(), [], 'no claim was written');
+    assert.deepEqual(exportFiles(), [], 'no export file was written for a batch with no claim to record');
+    assert.equal(readEvents()[0].status, 'VERIFIED', 'the row is still unpaid and unsettled');
+
+    const failure = readSettlementBlocks(process.cwd(), { env: process.env }).records
+        .filter(entry => entry.outcome === 'daemon_error')
+        .at(-1);
+    assert.match(failure?.error ?? '', /PAYOUT_CLAIM_STORE_UNWRITABLE/);
+    assert.match(failure?.error ?? '', /holds its lock/);
+    assert.equal(failure?.phase, 'batch');
+
+    // The lock was never a reason to remember a refusal, so with it released a
+    // fresh cycle pays normally: the rows were not held or claimed.
+    await withEnvVars({ PAYOUT_CLAIM_LOCK_TIMEOUT_MS: '5000' }, async () => {
+        await daemon.performSettlementCycle();
+    });
+    assert.equal(claims().length, 1, 'the released store takes the claim');
+    assert.equal(exportFiles().length, 1, 'and the export file is written once, after the claim');
 });
 
 test('the cycle record is joined inside its window and rotated after it', () => {

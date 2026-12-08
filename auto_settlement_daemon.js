@@ -58,6 +58,7 @@ import {
   openSettlementCycle,
   payoutClaimStorePath,
   payoutClaimStoreStorageReport,
+  preflightPayoutClaimStore,
   readPayoutClaims,
   releaseSettlementCyclePayouts,
   settlementHealthPath,
@@ -2106,6 +2107,12 @@ async function processRailBatch(rail, events, currency, base44Client = null, own
     return;
   }
 
+  // The claim can only be written after the batch is approved. Ask the store
+  // first: a batch must not be built or approved — and a CSV rail must not
+  // export the file an operator is told to upload — when the record of it
+  // cannot be written.
+  assertClaimStoreWritable(rail);
+
   // Step 2: Create payout batch. An attempt that was released as never sent
   // must not reuse its id: the export file written under that id may already
   // have been uploaded, and the closed claim keeps it.
@@ -2228,6 +2235,10 @@ async function processRailBatch(rail, events, currency, base44Client = null, own
       console.log('⚠️ Every row changed after the batch scan; nothing is paid in this cycle.');
       return;
     }
+    // The rebuilt batch is approved again below, so the store is asked again:
+    // a store that became unwritable during the re-check must not take a second
+    // approval it cannot record.
+    assertClaimStoreWritable(rail);
     // The batch id names each row's amount and its attempt, so dropping or
     // re-pricing a row is a different transfer: the batch is rebuilt from the
     // rows that can still be paid, and its new id is what the claim records.
@@ -2997,6 +3008,33 @@ function autoApprovalBudget() {
  * settlement stopped.
  */
 let claimWriteRefusal = null;
+
+/**
+ * Refuses a rail batch before it is built and approved when its claim could not
+ * be written.
+ *
+ * The claim is written after approval, so an unwritable store used to let the
+ * daemon approve a batch — and a CSV rail would have exported the file it
+ * instructs an operator to upload — only to fail at the claim and leave that
+ * approval with no claim to record it. Nothing about the batch may exist before
+ * the store can take the claim: no batch, no approval, no export. A malformed
+ * store is also published through `noteClaimWriteRefusal()` so health and the
+ * audit see a live refusal instead of only this process's stderr.
+ */
+function assertClaimStoreWritable(rail) {
+  const preflight = preflightPayoutClaimStore(process.cwd());
+  if (preflight.writable) return;
+  noteClaimWriteRefusal(preflight, { phase: 'preflight', rail });
+  const detail = preflight.reason === 'claim_store_malformed'
+    ? `it is malformed (${preflight.integrity.slice(0, 4).map(problem => problem.detail ?? problem.kind).join('; ')})`
+    : preflight.reason === 'claim_store_locked'
+      ? 'another writer holds its lock'
+      : (preflight.error ?? preflight.reason);
+  throw new Error(
+    `PAYOUT_CLAIM_STORE_UNWRITABLE: ${rail} batch stopped before it was built or approved; ` +
+    `the claim store ${preflight.path} cannot be written: ${detail}`
+  );
+}
 
 /** Records a malformed-store refusal from any claim writer. */
 function noteClaimWriteRefusal(result, context = {}) {

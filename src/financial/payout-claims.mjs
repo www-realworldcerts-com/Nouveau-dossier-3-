@@ -1188,6 +1188,32 @@ function claimStoreUnwritable(store) {
 }
 
 /**
+ * Whether a claim could be written right now, without writing one.
+ *
+ * The claim is recorded after a batch is approved and, on a CSV rail, exported,
+ * so a store that cannot be written is learned too late: the batch and its
+ * approval exist with no claim to remember them. The daemon asks this before it
+ * builds and approves a batch instead. The same three refusals the writers give
+ * are checked — an unreadable store, a parsed but malformed one, and a store
+ * another writer holds locked — and the lock is taken and released so the answer
+ * is the write path's own, not an inference from the file.
+ */
+export function preflightPayoutClaimStore(root = process.cwd(), { env = process.env } = {}) {
+    const file = payoutClaimStorePath(root, env);
+    const store = readPayoutClaims(root, { env });
+    if (store.error) {
+        return { writable: false, reason: 'claim_store_unreadable', error: store.error, path: file };
+    }
+    if (claimStoreUnwritable(store)) {
+        return { writable: false, reason: 'claim_store_malformed', integrity: store.integrity, path: file };
+    }
+    const lock = acquirePayoutClaimLock(file, { env });
+    if (!lock) return { writable: false, reason: 'claim_store_locked', path: file };
+    lock.release();
+    return { writable: true, path: file };
+}
+
+/**
  * Record that this batch is about to be paid. Refuses when the batch id or any
  * of its rows is already claimed: that is the case a retry would double-pay.
  */

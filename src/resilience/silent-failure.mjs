@@ -1894,9 +1894,12 @@ export function detectSilentFailures({
         // tried to record this batch and was stopped, so no payout was made and
         // no claim exists for it.
         const refused = publishedWriteRefusal
-            ? ` The daemon tried to record batch ${publishedWriteRefusal.batch_id ?? '(unknown)'}` +
-                `${publishedWriteRefusal.rail ? ` (${publishedWriteRefusal.rail})` : ''} at ` +
-                `${publishedWriteRefusal.at ?? 'an unknown time'} and was refused for this reason, so no payout was made.`
+            ? publishedWriteRefusal.phase === 'preflight'
+                ? ` The daemon refused to build or approve a${publishedWriteRefusal.rail ? ` ${publishedWriteRefusal.rail}` : ''} batch` +
+                    ` at ${publishedWriteRefusal.at ?? 'an unknown time'} for this reason, so no payout was attempted.`
+                : ` The daemon tried to record batch ${publishedWriteRefusal.batch_id ?? '(unknown)'}` +
+                    `${publishedWriteRefusal.rail ? ` (${publishedWriteRefusal.rail})` : ''} at ` +
+                    `${publishedWriteRefusal.at ?? 'an unknown time'} and was refused for this reason, so no payout was made.`
             : '';
         add(
             PAYOUT_CLAIM_STORE_MALFORMED,
@@ -1915,10 +1918,12 @@ export function detectSilentFailures({
         const problems = Array.isArray(publishedWriteRefusal.problems)
             ? publishedWriteRefusal.problems.slice(0, 4).map(problem => problem.detail ?? String(problem)).join('; ')
             : '';
+        const refusedWhat = publishedWriteRefusal.phase === 'preflight'
+            ? `refused to build or approve a${publishedWriteRefusal.rail ? ` ${publishedWriteRefusal.rail}` : ''} batch`
+            : `tried to record a payout claim for ${batch}`;
         add(
             'PAYOUT_CLAIM_STORE_WRITE_REFUSED',
-            `The settlement daemon tried to record a payout claim for ${batch}` +
-                `${publishedWriteRefusal.rail ? ` (${publishedWriteRefusal.rail})` : ''} at ` +
+            `The settlement daemon ${refusedWhat} at ` +
                 `${publishedWriteRefusal.at ?? 'an unknown time'} and was refused because the claim store ` +
                 `${publishedWriteRefusal.path ?? payoutClaimStore.path} could not be rewritten` +
                 `${problems ? `: ${problems}` : ''}. That stops settlement until the store is repaired` +

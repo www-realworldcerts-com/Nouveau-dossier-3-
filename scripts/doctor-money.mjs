@@ -393,6 +393,67 @@ if (claimBackupState.status === 'malformed' || claimBackupState.status === 'unre
         `${claimBackupState.older_than_store ? ` (older than the store at ${claimBackupState.store_mtime})` : ''}`);
 }
 
+// One ordered list an operator can work through: every credential a failing or
+// warning step blames, with the entrypoint that reads it and the template that
+// documents it. Ordered by the buyer-journey step order above, then by the
+// order the step named them. Deduped so a shared variable is set once.
+const CREDENTIAL_META = {
+    COURSE_CATALOG_FILE: { entrypoint: 'src/sales/course-catalog.mjs (loadCourseCatalog)', template: 'env.production.template (add if missing)' },
+    PRICE_QUOTE_SECRET: { entrypoint: 'src/sales/price-quote.mjs (resolvePriceQuoteKeys)', template: 'env.production.template (add if missing)' },
+    PRICE_QUOTE_KEY_ID: { entrypoint: 'src/sales/price-quote.mjs (resolvePriceQuoteKeys)', template: 'env.production.template (add if missing)' },
+    PAYPAL_ENABLE_ORDER_CREATE: { entrypoint: 'src/paypal-webhook-server.mjs (shouldCreatePayPalOrders)', template: 'env.production.template (add if missing)' },
+    PAYPAL_CLIENT_ID: { entrypoint: 'src/paypal-api.mjs (getPayPalAccessToken)', template: 'env.production.template' },
+    PAYPAL_CLIENT_SECRET: { entrypoint: 'src/paypal-api.mjs (getPayPalAccessToken)', template: 'env.production.template' },
+    PAYPAL_MODE: { entrypoint: 'src/paypal-api.mjs / src/paypal-webhook-server.mjs', template: 'env.production.template' },
+    SWARM_LIVE: { entrypoint: 'src/authority.mjs (enforceAuthorityProtocol)', template: 'env.production.template' },
+    NO_PLATFORM_WALLET: { entrypoint: 'src/authority.mjs (enforceAuthorityProtocol)', template: 'env.production.template' },
+    'OWNER_PAYPAL_EMAIL (or OWNER_PAYONEER_ID / OWNER_BANK_ACCOUNT)': { entrypoint: 'src/owner-directive.mjs / src/policy/owner-settlement.mjs', template: 'env.production.template' },
+    OWNER_PAYONEER_ID: { entrypoint: 'src/owner-directive.mjs', template: 'env.production.template' },
+    OWNER_BANK_ACCOUNT: { entrypoint: 'src/owner-directive.mjs', template: 'env.real-revenue.template' },
+    BASE44_OFFLINE: { entrypoint: 'src/base44-client.mjs', template: 'env.production.template (add if missing)' },
+    CHECKOUT_ATTEMPT_STORE_DIR: { entrypoint: 'src/sales/checkout-attempts.mjs (probeCheckoutAttemptStore)', template: 'env.shopify.template' },
+    CHECKOUT_REPLAY_PROTECTION: { entrypoint: 'src/sales/checkout-attempts.mjs (planCheckoutReplayProtection)', template: 'env.shopify.template (add if missing)' },
+    CHECKOUT_ATTEMPT_SIGNING_SECRET: { entrypoint: 'src/sales/checkout-attempts.mjs', template: 'env.shopify.template' },
+    FULFILLMENT_ENABLED: { entrypoint: 'src/financial/webhook-fulfillment.mjs / src/financial/fulfillment-service.mjs', template: 'env.production.template (add if missing)' },
+    FULFILLMENT_ACCESS_SECRET: { entrypoint: 'src/financial/fulfillment-service.mjs (verifyAccessToken)', template: 'env.production.template (add if missing)' },
+    RESEND_API_KEY: { entrypoint: 'src/financial/fulfillment-service.mjs (Resend send)', template: 'env.production.template (add if missing)' },
+    SETTLEMENT_LEDGER_PATH: { entrypoint: 'src/financial/payout-ledger.mjs (loadPayoutLedger)', template: 'env.production.template (add if missing)' },
+    APP_ORIGIN: { entrypoint: 'src/paypal-webhook-server.mjs', template: 'env.production.template (add if missing)' },
+    FULFILLMENT_ACCESS_LINK_ENABLED: { entrypoint: 'src/financial/fulfillment-service.mjs', template: 'env.production.template (add if missing)' },
+    CHECKOUT_INTENTS_URL: { entrypoint: 'src/sales/intent-store.mjs', template: 'env.production.template (add if missing)' },
+    PAYPAL_WEBHOOK_ID: { entrypoint: 'src/real/psp/webhook-registry.mjs / src/paypal-webhook-server.mjs', template: 'env.production.template (add if missing)' },
+    PAYOUT_CLAIM_STORE: { entrypoint: 'src/financial/payout-claims.mjs (assessPayoutClaimStoreStorage)', template: 'env.production.template (add if missing)' },
+    SETTLEMENT_LEDGER_PATH: { entrypoint: 'src/financial/payout-ledger.mjs (loadPayoutLedger)', template: 'env.production.template (add if missing)' }
+};
+
+function credentialKey(raw) {
+    return String(raw).split(/[=\s(]/)[0].trim();
+}
+
+function credentialMeta(raw) {
+    const key = credentialKey(raw);
+    const meta = CREDENTIAL_META[key] || CREDENTIAL_META[raw];
+    return meta || { entrypoint: '(see the failing step above)', template: '(not documented in any template — add it)' };
+}
+
+const missingCredentials = [];
+const seenCredentials = new Set();
+for (const result of results) {
+    if (result.status !== 'fail' && result.status !== 'warn') continue;
+    for (const raw of result.env || []) {
+        if (seenCredentials.has(raw)) continue;
+        seenCredentials.add(raw);
+        missingCredentials.push({
+            step: result.id,
+            title: result.title,
+            status: result.status,
+            credential: raw,
+            entrypoint: credentialMeta(raw).entrypoint,
+            template: credentialMeta(raw).template
+        });
+    }
+}
+
 const failed = results.filter(result => result.status === 'fail');
 const warned = results.filter(result => result.status === 'warn');
 
@@ -401,6 +462,7 @@ if (asJson) {
         ok: failed.length === 0,
         checked_at: new Date().toISOString(),
         steps: results,
+        credentials_to_set: missingCredentials,
         summary: { ok: results.length - failed.length - warned.length, warn: warned.length, fail: failed.length }
     }, null, 2));
 } else {
@@ -411,6 +473,17 @@ if (asJson) {
         console.log(`[${mark}] ${result.title}: ${result.detail}`);
         if (result.env?.length) console.log(`       env: ${result.env.join(', ')}`);
         if (result.fix) console.log(`       why: ${result.fix}`);
+    }
+    if (missingCredentials.length) {
+        console.log('-'.repeat(64));
+        console.log('Credentials to set, in order (entrypoint that reads it → template that documents it):');
+        for (const item of missingCredentials) {
+            const mark = item.status === 'fail' ? 'FAIL' : 'warn';
+            console.log(`  [${mark}] ${item.credential}`);
+            console.log(`        step: ${item.title} (${item.step})`);
+            console.log(`        reads: ${item.entrypoint}`);
+            console.log(`        template: ${item.template}`);
+        }
     }
     console.log('-'.repeat(64));
     console.log(`${results.length - failed.length - warned.length} ok, ${warned.length} warning(s), ${failed.length} failure(s)`);

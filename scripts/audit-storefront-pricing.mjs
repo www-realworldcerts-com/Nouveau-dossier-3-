@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import { loadCourseCatalog } from '../src/sales/course-catalog.mjs';
+import { auditRenderedPrice, isSlugDerivedPrice } from '../src/sales/storefront-price-audit.mjs';
 
 function args(argv) {
   const out = {};
@@ -55,13 +56,19 @@ async function auditCourse(slug) {
       .map((match) => match[1]);
     const amountLinks = links.filter((link) => /[?&]amount=/.test(link));
     const visiblePrice = /(?:id="amount"[^>]*>\s*\$?\s*\d|\$\s*\d+\.\d{2}|data-price=)/i.test(text);
+    const course = canonical.courses.find(entry => entry.slug === slug);
+    const priceAudit = auditRenderedPrice({ text, catalogPriceCents: course?.price_cents });
     return {
       slug,
       status,
       checkout_links: links.length,
       checkout_links_with_amount: amountLinks.length,
       visible_price: visiblePrice,
-      has_explicit_map_price: priceSlugs.has(slug)
+      has_explicit_map_price: priceSlugs.has(slug),
+      catalog_price: priceAudit.catalogPrice,
+      rendered_prices: priceAudit.renderedPrices,
+      rendered_price_matches_catalog: priceAudit.priceMatches,
+      slug_derived_price: priceAudit.slugDerived
     };
   } catch (error) {
     return { slug, error: error?.message ?? String(error) };
@@ -75,7 +82,7 @@ async function auditCheckout(method, slug) {
     return {
       method,
       status,
-      slug_derived_price: /\bfpn\b/.test(text) || /19\s*\+\s*(?:fpn|fp)\s*\/\s*10000/.test(text),
+      slug_derived_price: isSlugDerivedPrice(text),
       accepts_amount_override: /q\.get\(["']amount["']\)/.test(text),
       has_manual_email_flow: /email .*payment details|email .*order reference|billing@realworldcerts\.com/i.test(text)
     };

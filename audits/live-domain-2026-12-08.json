@@ -1,0 +1,59 @@
+{
+  "audited_at": "2026-12-08T17:11:52.256Z",
+  "base": "https://www.realworldcerts.com",
+  "server": "https://www.realworldcerts.com",
+  "paths": {
+    "/": {
+      "url": "https://www.realworldcerts.com/",
+      "status": 200,
+      "ok": true,
+      "contentType": "text/html; charset=utf-8",
+      "bytes": 15969
+    },
+    "/buy": {
+      "url": "https://www.realworldcerts.com/buy",
+      "status": 404,
+      "ok": false,
+      "contentType": "text/plain; charset=utf-8",
+      "bytes": 79
+    },
+    "/buy/success": {
+      "url": "https://www.realworldcerts.com/buy/success",
+      "status": 404,
+      "ok": false,
+      "contentType": "text/plain; charset=utf-8",
+      "bytes": 79
+    },
+    "/buy/cancel": {
+      "url": "https://www.realworldcerts.com/buy/cancel",
+      "status": 404,
+      "ok": false,
+      "contentType": "text/plain; charset=utf-8",
+      "bytes": 79
+    },
+    "/data/store-prices.json": {
+      "url": "https://www.realworldcerts.com/data/store-prices.json",
+      "status": 404,
+      "ok": false,
+      "contentType": "text/plain; charset=utf-8",
+      "bytes": 79,
+      "price_payload": {
+        "ok": false,
+        "error": "Unexpected token 'T', \"The page c\"... is not valid JSON",
+        "preview": "The page could not be found\n\nNOT_FOUND\n\niad1::5nfjs-1796749912228-3e2f32f34afa\n"
+      }
+    }
+  },
+  "price_payload": {
+    "ok": false,
+    "error": "Unexpected token 'T', \"The page c\"... is not valid JSON",
+    "preview": "The page could not be found\n\nNOT_FOUND\n\niad1::5nfjs-1796749912228-3e2f32f34afa\n"
+  },
+  "readiness": {
+    "present": false,
+    "status": 404,
+    "ok": false,
+    "body_preview": "The page could not be found\n\nNOT_FOUND\n\niad1::g24lp-1796749912252-0ffc9c7fea92\n"
+  },
+  "verdict": "not_deployed"
+}

@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
-import { writeJsonPlainAtomic } from '../security/data-at-rest.mjs';
+import { writeJsonPlainAtomic, writeTextPlainAtomic } from '../security/data-at-rest.mjs';
 import {
     classifyStoreStorage,
     filesystemTypeForPath,
@@ -1228,6 +1228,121 @@ function savePayoutClaims(file, claims) {
     backupPayoutClaimStore(file);
     writeJsonPlainAtomic(file, { version: 1, updated_at: new Date().toISOString(), claims });
     return claims;
+}
+
+function claimsByBatchId(claims) {
+    const byId = new Map();
+    (claims ?? []).forEach((claim, index) => {
+        const id = String(claim?.batch_id ?? '').trim() || `claim ${index}`;
+        byId.set(id, claim);
+    });
+    return byId;
+}
+
+/**
+ * How the store differs from its last-known-good copy, claim by claim.
+ *
+ * Recovery and comparison are the same question asked twice: which claims does
+ * the copy hold that the store does not, which did the store record since, and
+ * which are recorded in both but differ. A store that is malformed still
+ * answers for the claims it parsed — that is what makes the copy useful — so the
+ * integrity problems are reported beside the comparison rather than instead of
+ * it.
+ */
+export function comparePayoutClaimStoreBackup(root = process.cwd(), { env = process.env } = {}) {
+    const file = payoutClaimStorePath(root, env);
+    const backupFile = payoutClaimStoreBackupPath(root, env);
+    const store = readPayoutClaims(root, { env });
+    const backup = readPayoutClaims(root, { env: { ...env, [PAYOUT_CLAIM_STORE_ENV]: backupFile } });
+    const storeExists = fs.existsSync(file);
+    const backupExists = fs.existsSync(backupFile);
+
+    const stored = claimsByBatchId(store.claims);
+    const kept = claimsByBatchId(backup.claims);
+    const onlyInBackup = [...kept.keys()].filter(id => !stored.has(id));
+    const onlyInStore = [...stored.keys()].filter(id => !kept.has(id));
+    const changed = [...kept.keys()].filter(id => stored.has(id) &&
+        JSON.stringify(kept.get(id)) !== JSON.stringify(stored.get(id)));
+
+    return {
+        path: file,
+        backup_path: backupFile,
+        store_exists: storeExists,
+        backup_exists: backupExists,
+        store_error: store.error,
+        store_integrity: store.integrity,
+        backup_error: backup.error,
+        backup_integrity: backup.integrity,
+        store_claim_count: (store.claims ?? []).length,
+        backup_claim_count: (backup.claims ?? []).length,
+        only_in_backup: onlyInBackup,
+        only_in_store: onlyInStore,
+        changed,
+        identical: storeExists && backupExists && !store.error && !backup.error &&
+            onlyInBackup.length === 0 && onlyInStore.length === 0 && changed.length === 0
+    };
+}
+
+/**
+ * Put the last-known-good copy back, only when the operator asks for it.
+ *
+ * The store being replaced is copied aside first, byte for byte, whatever shape
+ * it is in: a malformed store is the only record of the claims it holds, and a
+ * restore that dropped it would trade one loss for another. The copy is
+ * installed under the store lock through the same flushed rename every claim
+ * write uses, and a copy that is itself unreadable or malformed is refused
+ * rather than installed.
+ */
+export function restorePayoutClaimStoreBackup(root = process.cwd(), { env = process.env, now = new Date() } = {}) {
+    const file = payoutClaimStorePath(root, env);
+    const backupFile = payoutClaimStoreBackupPath(root, env);
+    let text;
+    try {
+        text = fs.readFileSync(backupFile, 'utf8');
+    } catch (error) {
+        return {
+            restored: false,
+            reason: error?.code === 'ENOENT' ? 'no_backup' : 'backup_unreadable',
+            error: error?.code === 'ENOENT' ? null : String(error?.message ?? error),
+            path: file,
+            backup_path: backupFile
+        };
+    }
+    let parsed;
+    try {
+        parsed = JSON.parse(text);
+    } catch (error) {
+        return { restored: false, reason: 'backup_malformed', integrity: null, error: String(error?.message ?? error), path: file, backup_path: backupFile };
+    }
+    const integrity = inspectPayoutClaimStore(parsed);
+    if (integrity.length > 0) {
+        return { restored: false, reason: 'backup_malformed', integrity, path: file, backup_path: backupFile };
+    }
+
+    const lock = acquirePayoutClaimLock(file, { env });
+    if (!lock) return { restored: false, reason: 'claim_store_locked', path: file, backup_path: backupFile };
+    try {
+        let current = null;
+        try {
+            current = fs.readFileSync(file, 'utf8');
+        } catch (error) {
+            if (error?.code !== 'ENOENT') {
+                return { restored: false, reason: 'store_unreadable', error: String(error?.message ?? error), path: file, backup_path: backupFile };
+            }
+        }
+        if (current === text) {
+            return { restored: false, reason: 'already_matches', path: file, backup_path: backupFile, replaced_path: null };
+        }
+        let replacedPath = null;
+        if (current !== null) {
+            replacedPath = `${file}.replaced-${now.toISOString().replace(/[:.]/g, '-')}`;
+            writeTextPlainAtomic(replacedPath, current);
+        }
+        writeJsonPlainAtomic(file, parsed);
+        return { restored: true, reason: null, path: file, backup_path: backupFile, replaced_path: replacedPath };
+    } finally {
+        lock.release();
+    }
 }
 
 /**

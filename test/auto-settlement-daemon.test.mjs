@@ -12,6 +12,7 @@ import { startStub } from '../scripts/lib/http-stub.mjs';
 import {
     completeSettlementCycle,
     openSettlementCycle,
+    payoutClaimStoreBackupPath,
     readSettlementCycle,
     releasedPayoutAttempts,
     resolvePayoutClaim,
@@ -190,6 +191,7 @@ function csvText() {
  */
 function resetClaims() {
     fs.rmSync(claimStore, { force: true });
+    fs.rmSync(payoutClaimStoreBackupPath(process.cwd()), { force: true });
     const cycleFile = settlementCyclePath(process.cwd());
     fs.mkdirSync(path.dirname(cycleFile), { recursive: true });
     fs.writeFileSync(cycleFile, JSON.stringify({
@@ -1856,6 +1858,69 @@ test('--confirm-payout marks an exported batch paid from the command line', asyn
     const missing = await runDaemon(['--confirm-payout']);
     assert.equal(missing.status, 1);
     assert.match(missing.stderr, /PAYOUT_BATCH_UNKNOWN/);
+});
+
+test('the claim-store command shows the differences and changes nothing without --restore', async () => {
+    resetStop();
+    resetClaims();
+    const backup = payoutClaimStoreBackupPath(process.cwd());
+    const shared = claimRecord({ batch_id: 'BATCH_PAYONEER_ssssssssssssssssssssssss', revenue_event_ids: ['evt-shared'] });
+    const dropped = claimRecord({ batch_id: 'BATCH_PAYONEER_dddddddddddddddddddddddd', revenue_event_ids: ['evt-dropped'] });
+    const added = claimRecord({ batch_id: 'BATCH_PAYONEER_aaaaaaaaaaaaaaaaaaaaaaaa', revenue_event_ids: ['evt-added'] });
+    fs.mkdirSync(path.dirname(backup), { recursive: true });
+    fs.writeFileSync(backup, `${JSON.stringify({ version: 1, claims: [dropped, { ...shared, status: 'closed' }] }, null, 2)}\n`);
+    writeClaims([shared, added]);
+    const before = fs.readFileSync(claimStore, 'utf8');
+
+    const shown = await runDaemon(['--claim-store-backup']);
+    assert.equal(shown.status, 0, shown.stderr);
+    assert.match(shown.stdout, /only in the copy: BATCH_PAYONEER_dddddddddddddddddddddddd/);
+    assert.match(shown.stdout, /only in the store: BATCH_PAYONEER_aaaaaaaaaaaaaaaaaaaaaaaa/);
+    assert.match(shown.stdout, /recorded differently: BATCH_PAYONEER_ssssssssssssssssssssssss/);
+    assert.match(shown.stdout, /Run again with --restore/);
+    assert.equal(fs.readFileSync(claimStore, 'utf8'), before, 'showing the differences writes nothing');
+    assert.equal(fs.existsSync(backup), true);
+});
+
+test('a malformed store is shown, not overwritten, unless --restore confirms it', async () => {
+    resetStop();
+    resetClaims();
+    const backup = payoutClaimStoreBackupPath(process.cwd());
+    const good = claimRecord();
+    fs.mkdirSync(path.dirname(backup), { recursive: true });
+    fs.writeFileSync(backup, `${JSON.stringify({ version: 1, claims: [good] }, null, 2)}\n`);
+    const malformed = `${JSON.stringify({ version: 1, claims: [good, { ...good }] }, null, 2)}\n`;
+    writeClaims([good, { ...good }]);
+    fs.writeFileSync(claimStore, malformed);
+
+    // Without the flag the malformed store is reported and left exactly as it is:
+    // the duplicate it holds may be the only record of a second payment.
+    const shown = await runDaemon(['--claim-store-backup']);
+    assert.equal(shown.status, 0, shown.stderr);
+    assert.match(shown.stdout, /malformed: .*recorded more than once/);
+    assert.equal(fs.readFileSync(claimStore, 'utf8'), malformed, 'the malformed store was overwritten without --restore');
+    assert.equal(fs.readFileSync(backup, 'utf8'), `${JSON.stringify({ version: 1, claims: [good] }, null, 2)}\n`);
+
+    const restored = await runDaemon(['--claim-store-backup', '--restore']);
+    assert.equal(restored.status, 0, restored.stderr);
+    assert.match(restored.stdout, /Restored .* from .*claims\.json\.bak/);
+    const replaced = fs.readdirSync(path.dirname(claimStore)).filter(name => name.includes('.replaced-'));
+    assert.equal(replaced.length, 1, 'the store that was replaced is kept');
+    assert.equal(fs.readFileSync(path.join(path.dirname(claimStore), replaced[0]), 'utf8'), malformed);
+    assert.deepEqual(claims().map(claim => claim.batch_id), [good.batch_id]);
+
+    const again = await runDaemon(['--claim-store-backup', '--restore']);
+    assert.equal(again.status, 0, again.stderr);
+    assert.match(again.stderr, /already matches/);
+});
+
+test('--restore without the claim-store command is refused', async () => {
+    resetStop();
+    resetClaims();
+    const refused = await runDaemon(['--restore']);
+    assert.equal(refused.status, 1);
+    assert.match(refused.stderr, /--restore only applies to --claim-store-backup/);
+    assert.equal(fs.existsSync(claimStore), false, 'nothing was restored or started');
 });
 
 test('the unresolved-claim remedy closes the claim and returns its rows to the settlement queue', async () => {

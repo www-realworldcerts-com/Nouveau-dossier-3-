@@ -10,6 +10,7 @@ import {
     claimPayoutBatch,
     claimSettlementCyclePayouts,
     claimedRevenueEventIds,
+    comparePayoutClaimStoreBackup,
     completeSettlementCycle,
     confirmPayoutBatch,
     openPayoutClaims,
@@ -23,7 +24,8 @@ import {
     recordPayoutReturnCheck,
     releaseSettlementCyclePayouts,
     releasedPayoutAttempts,
-    resolvePayoutClaim
+    resolvePayoutClaim,
+    restorePayoutClaimStoreBackup
 } from '../src/financial/payout-claims.mjs';
 
 /**
@@ -375,6 +377,63 @@ test('a malformed store cannot replace the last-known-good copy', t => {
         [claim().batch_id],
         'the copy still names the claim the damaged store can no longer be read for'
     );
+});
+
+test('the store diff names what only the copy and only the store hold', t => {
+    const { file, env } = tempStore(t);
+    const backup = payoutClaimStoreBackupPath('/root', env);
+    const dropped = claim({ batch_id: 'BATCH_PAYONEER_dddddddddddddddddddddddd', revenue_event_ids: ['rev-drop'] });
+    const shared = claim({ batch_id: 'BATCH_PAYONEER_ssssssssssssssssssssssss', revenue_event_ids: ['rev-share'] });
+    const added = claim({ batch_id: 'BATCH_PAYONEER_aaaaaaaaaaaaaaaaaaaaaaaa', revenue_event_ids: ['rev-add'] });
+
+    fs.writeFileSync(backup, `${JSON.stringify({ version: 1, claims: [dropped, shared] }, null, 2)}\n`);
+    fs.writeFileSync(file, `${JSON.stringify({ version: 1, claims: [{ ...shared, amount: 20 }, added] }, null, 2)}\n`);
+
+    const diff = comparePayoutClaimStoreBackup('/root', { env });
+    assert.equal(diff.identical, false);
+    assert.deepEqual(diff.only_in_backup, [dropped.batch_id], 'the claim only the copy can still answer for');
+    assert.deepEqual(diff.only_in_store, [added.batch_id]);
+    assert.deepEqual(diff.changed, [shared.batch_id]);
+    assert.equal(diff.store_claim_count, 2);
+    assert.equal(diff.backup_claim_count, 2);
+});
+
+test('a restore puts the copy back and keeps the store it replaced', t => {
+    const { file, env } = tempStore(t);
+    const backup = payoutClaimStoreBackupPath('/root', env);
+    const good = claim({ status: 'in_flight', claimed_at: '2026-01-01T00:00:00.000Z' });
+    const damaged = `${JSON.stringify({ version: 1, claims: [good, good] }, null, 2)}\n`;
+    fs.writeFileSync(backup, `${JSON.stringify({ version: 1, claims: [good] }, null, 2)}\n`);
+    fs.writeFileSync(file, damaged);
+
+    const result = restorePayoutClaimStoreBackup('/root', { env });
+    assert.equal(result.restored, true);
+    assert.ok(result.replaced_path?.startsWith(file), 'the replaced store is kept beside it');
+    assert.equal(fs.readFileSync(result.replaced_path, 'utf8'), damaged, 'the malformed store survives byte for byte');
+
+    const read = readPayoutClaims('/root', { env });
+    assert.deepEqual(read.integrity, []);
+    assert.deepEqual(read.claims.map(entry => entry.batch_id), [good.batch_id]);
+    assert.equal(fs.readFileSync(backup, 'utf8'), `${JSON.stringify({ version: 1, claims: [good] }, null, 2)}\n`, 'the copy is left alone');
+
+    assert.equal(restorePayoutClaimStoreBackup('/root', { env }).reason, 'already_matches');
+});
+
+test('a malformed or missing copy is never installed', t => {
+    const { file, env } = tempStore(t);
+    const backup = payoutClaimStoreBackupPath('/root', env);
+    const current = `${JSON.stringify({ version: 1, claims: [claim()] }, null, 2)}\n`;
+    fs.writeFileSync(file, current);
+
+    assert.equal(restorePayoutClaimStoreBackup('/root', { env }).reason, 'no_backup');
+    assert.equal(fs.readFileSync(file, 'utf8'), current, 'a missing copy changes nothing');
+
+    fs.writeFileSync(backup, JSON.stringify({ version: 1, claims: [claim(), claim()] }, null, 2));
+    const refused = restorePayoutClaimStoreBackup('/root', { env });
+    assert.equal(refused.restored, false);
+    assert.equal(refused.reason, 'backup_malformed');
+    assert.equal(refused.integrity.some(problem => problem.kind === 'duplicate_batch_id'), true);
+    assert.equal(fs.readFileSync(file, 'utf8'), current, 'a malformed copy is not installed over the store');
 });
 
 test('a claim closed as never sent cannot be confirmed as paid', t => {

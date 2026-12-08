@@ -365,3 +365,9 @@ export function writeJsonPlainAtomic(file, value) {
   writeFileAtomic(path.resolve(file), `${JSON.stringify(value, null, 2)}\n`);
   return value;
 }
+
+/** Atomic, flushed write of text a caller already holds, byte for byte. */
+export function writeTextPlainAtomic(file, text) {
+  writeFileAtomic(path.resolve(file), text);
+  return text;
+}

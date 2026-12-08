@@ -51,6 +51,7 @@ import {
   claimPayoutBatch,
   claimedRevenueEventIds,
   claimStoreProblemText,
+  comparePayoutClaimStoreBackup,
   claimStoreUnwritable,
   claimSettlementCyclePayouts,
   completeSettlementCycle,
@@ -69,6 +70,7 @@ import {
   recordPayoutReturnCheck,
   releasedPayoutAttempts,
   resolvePayoutClaim,
+  restorePayoutClaimStoreBackup,
   PAYOUT_CLAIM_CLOSED,
   PAYOUT_CLAIM_EXECUTED
 } from './src/financial/payout-claims.mjs';
@@ -3455,8 +3457,55 @@ if (import.meta.url === pathToFileURL(process.argv[1]).href) {
   // cycle reconciles a claim whose rows look accounted for and closes it, and
   // depending on which write landed first `--resolve-claim` then failed as
   // `claim_already_closed` — the same command succeeding or failing by timing.
-  const oneShotCommand = ['--write-off-row', '--resolve-claim']
+  const oneShotCommand = ['--write-off-row', '--resolve-claim', '--claim-store-backup']
     .some(flag => process.argv.includes(flag));
+
+  if (process.argv.includes('--restore') && !process.argv.includes('--claim-store-backup')) {
+    console.error('❌ --restore only applies to --claim-store-backup; nothing was changed.');
+    process.exit(1);
+  }
+
+  if (process.argv.includes('--claim-store-backup')) {
+    const diff = comparePayoutClaimStoreBackup(process.cwd());
+    console.log(`Payout claim store: ${diff.path}`);
+    if (!diff.store_exists) console.log('  (no store)');
+    else if (diff.store_error) console.log(`  ❌ cannot be read: ${diff.store_error}`);
+    else if (diff.store_integrity?.length) console.log(`  ⚠️ malformed: ${claimStoreProblemText(diff.store_integrity)}`);
+    else console.log(`  ${diff.store_claim_count} claim(s)`);
+    console.log(`Last-known-good copy: ${diff.backup_path}`);
+    if (!diff.backup_exists) console.log('  (no copy)');
+    else if (diff.backup_error) console.log(`  ❌ cannot be read: ${diff.backup_error}`);
+    else if (diff.backup_integrity?.length) console.log(`  ⚠️ malformed: ${claimStoreProblemText(diff.backup_integrity)}`);
+    else console.log(`  ${diff.backup_claim_count} claim(s)`);
+    for (const id of diff.only_in_backup) console.log(`- only in the copy: ${id}`);
+    for (const id of diff.only_in_store) console.log(`+ only in the store: ${id}`);
+    for (const id of diff.changed) console.log(`~ recorded differently: ${id}`);
+    if (diff.identical) console.log('✅ The store matches its last-known-good copy.');
+
+    if (!process.argv.includes('--restore')) {
+      console.log('Nothing was changed. Run again with --restore to put the copy back.');
+      process.exit(0);
+    }
+
+    const result = restorePayoutClaimStoreBackup(process.cwd());
+    if (result.restored) {
+      console.log(
+        `✅ Restored ${result.path} from ${result.backup_path}` +
+        `${result.replaced_path ? `; the store it replaced was kept at ${result.replaced_path}` : ''}.`
+      );
+      process.exit(0);
+    }
+    const refusals = {
+      no_backup: 'there is no last-known-good copy to restore',
+      backup_unreadable: `the copy cannot be read (${result.error})`,
+      backup_malformed: `the copy is malformed (${claimStoreProblemText(result.integrity)})`,
+      claim_store_locked: 'another writer holds the claim store lock',
+      store_unreadable: `the store cannot be read (${result.error})`,
+      already_matches: 'the store already matches its last-known-good copy'
+    };
+    console.error(`❌ Not restored: ${refusals[result.reason] ?? result.reason}.`);
+    process.exit(result.reason === 'already_matches' ? 0 : 1);
+  }
 
   if (process.argv.includes('--clear-emergency-stop')) {
     const result = clearEmergencyStop(process.cwd());

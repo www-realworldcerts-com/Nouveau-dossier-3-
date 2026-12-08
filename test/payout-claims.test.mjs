@@ -14,6 +14,7 @@ import {
     confirmPayoutBatch,
     openPayoutClaims,
     openSettlementCycle,
+    payoutClaimStoreBackupPath,
     preflightPayoutClaimStore,
     readPayoutClaims,
     readSettlementCycle,
@@ -335,6 +336,45 @@ test('a claim write is flushed to disk and to its directory', t => {
     // rename created: without the last two a power loss can keep the rename
     // and lose the in-flight claim it was meant to preserve.
     assert.ok(synced.length >= 3, `expected the lock, claim file and directory to be fsynced, saw ${synced.length}`);
+});
+
+test('a rewrite keeps the store it replaced as a last-known-good copy', t => {
+    const { env } = tempStore(t);
+    const backup = payoutClaimStoreBackupPath('/root', env);
+
+    claimPayoutBatch('/root', claim(), { env });
+    assert.equal(fs.existsSync(backup), false, 'the first write replaces nothing');
+
+    claimPayoutBatch('/root', claim({ batch_id: 'BATCH_PAYONEER_aaaaaaaaaaaaaaaaaaaaaaaa', revenue_event_ids: ['rev-9'] }), { env });
+
+    const kept = readPayoutClaims('/root', { env: { ...env, PAYOUT_CLAIM_STORE: backup } });
+    assert.equal(kept.error, null);
+    assert.deepEqual(kept.integrity, []);
+    assert.deepEqual(kept.claims.map(entry => entry.batch_id), [claim().batch_id], 'the copy is the store before this rewrite');
+    assert.equal(readPayoutClaims('/root', { env }).claims.length, 2, 'the live store carries both claims');
+});
+
+test('a malformed store cannot replace the last-known-good copy', t => {
+    const { file, env } = tempStore(t);
+    const backup = payoutClaimStoreBackupPath('/root', env);
+
+    claimPayoutBatch('/root', claim(), { env });
+    claimPayoutBatch('/root', claim({ batch_id: 'BATCH_PAYONEER_aaaaaaaaaaaaaaaaaaaaaaaa', revenue_event_ids: ['rev-9'] }), { env });
+    const good = fs.readFileSync(backup, 'utf8');
+
+    // The store is damaged after the copy was made. The writers refuse it, so no
+    // later rewrite can copy the damage over the claims that still read cleanly.
+    const { claims } = readPayoutClaims('/root', { env });
+    fs.writeFileSync(file, `${JSON.stringify({ version: 1, claims: [claims[0], claims[0]] }, null, 2)}\n`);
+
+    const refused = claimPayoutBatch('/root', claim({ batch_id: 'BATCH_PAYONEER_bbbbbbbbbbbbbbbbbbbbbbbb', revenue_event_ids: ['rev-11'] }), { env });
+    assert.equal(refused.reason, 'claim_store_malformed');
+    assert.equal(fs.readFileSync(backup, 'utf8'), good, 'the last-known-good copy was rewritten');
+    assert.deepEqual(
+        readPayoutClaims('/root', { env: { ...env, PAYOUT_CLAIM_STORE: backup } }).claims.map(entry => entry.batch_id),
+        [claim().batch_id],
+        'the copy still names the claim the damaged store can no longer be read for'
+    );
 });
 
 test('a claim closed as never sent cannot be confirmed as paid', t => {

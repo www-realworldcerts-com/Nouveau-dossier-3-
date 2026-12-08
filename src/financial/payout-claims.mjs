@@ -81,6 +81,13 @@ export function payoutClaimStorePath(root = process.cwd(), env = process.env) {
     return path.resolve(root, DEFAULT_PAYOUT_CLAIM_FILE);
 }
 
+export const PAYOUT_CLAIM_STORE_BACKUP_SUFFIX = '.bak';
+
+/** The last-known-good copy `savePayoutClaims()` keeps beside the store. */
+export function payoutClaimStoreBackupPath(root = process.cwd(), env = process.env) {
+    return `${payoutClaimStorePath(root, env)}${PAYOUT_CLAIM_STORE_BACKUP_SUFFIX}`;
+}
+
 export const PAYOUT_CLAIM_STORE_INSTANCE_LOCAL = 'PAYOUT_CLAIM_STORE_INSTANCE_LOCAL';
 export const PAYOUT_CLAIM_STORE_UNCLASSIFIABLE = 'PAYOUT_CLAIM_STORE_UNCLASSIFIABLE';
 export const PAYOUT_CLAIM_STORE_UNMEASURED = 'PAYOUT_CLAIM_STORE_UNMEASURED';
@@ -1180,8 +1187,45 @@ export function readPayoutClaims(root = process.cwd(), { env = process.env } = {
     }
 }
 
+/**
+ * Keep the store as it was before a rewrite, one rewrite behind.
+ *
+ * A malformed store can only be refused, never repaired in place: the writers
+ * have no way to interpret the record it lost, and rewriting it would drop it.
+ * The copy made here is the last store that read cleanly, so an operator can
+ * compare a damaged store with it, or put its claims back, without giving up
+ * the claims the damaged file could not be read for.
+ *
+ * Only a store with no integrity problems is copied. Backing up a malformed one
+ * would replace that last good copy with the very file that needs it. A missing
+ * store has nothing to keep, and a backup that cannot be written stops the
+ * rewrite: overwriting the only copy without its safety copy is the loss this
+ * exists to prevent.
+ */
+function backupPayoutClaimStore(file) {
+    let text;
+    try {
+        text = fs.readFileSync(file, 'utf8');
+    } catch (error) {
+        if (error?.code === 'ENOENT') return null;
+        throw error;
+    }
+    let parsed;
+    try {
+        parsed = JSON.parse(text);
+    } catch {
+        return null;
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    if (!Array.isArray(parsed.claims) || inspectPayoutClaimStore(parsed).length > 0) return null;
+    const backup = `${file}${PAYOUT_CLAIM_STORE_BACKUP_SUFFIX}`;
+    writeJsonPlainAtomic(backup, parsed);
+    return backup;
+}
+
 function savePayoutClaims(file, claims) {
     fs.mkdirSync(path.dirname(file), { recursive: true });
+    backupPayoutClaimStore(file);
     writeJsonPlainAtomic(file, { version: 1, updated_at: new Date().toISOString(), claims });
     return claims;
 }

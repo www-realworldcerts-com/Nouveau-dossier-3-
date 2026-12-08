@@ -50,6 +50,7 @@ import {
   autoApprovedTotals as claimAutoApprovedTotals,
   claimPayoutBatch,
   claimedRevenueEventIds,
+  claimStoreProblemText,
   claimStoreUnwritable,
   claimSettlementCyclePayouts,
   completeSettlementCycle,
@@ -754,14 +755,6 @@ function reportSettlementFailure(error, meta) {
  * written before the field existed carry no cycle id and cannot be attributed
  * to a cycle; they still count against the day.
  */
-/** The first problems in a malformed claim store, for a refusal message. */
-function claimStoreProblemText(integrity) {
-  return (Array.isArray(integrity) ? integrity : [])
-    .slice(0, 4)
-    .map(problem => problem?.detail ?? problem?.kind ?? 'unknown problem')
-    .join('; ');
-}
-
 function readAutoApprovedTotals(cycleId, day, since) {
   const store = readPayoutClaims(process.cwd());
   if (store.error) {
@@ -3062,7 +3055,7 @@ function assertClaimStoreWritable(rail) {
   if (preflight.writable) return;
   noteClaimWriteRefusal(preflight, { phase: 'preflight', rail });
   const detail = preflight.reason === 'claim_store_malformed'
-    ? `it is malformed (${preflight.integrity.slice(0, 4).map(problem => problem.detail ?? problem.kind).join('; ')})`
+    ? `it is malformed (${claimStoreProblemText(preflight.integrity)})`
     : preflight.reason === 'claim_store_locked'
       ? 'another writer holds its lock'
       : (preflight.error ?? preflight.reason);

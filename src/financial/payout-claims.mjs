@@ -438,7 +438,7 @@ export function openSettlementCycle(root = process.cwd(), { env = process.env, i
             throw new Error(
                 `the settlement cycle record at ${read.path} ` +
                 `${read.error ? `cannot be read (${read.error})` : 'is missing'} and the payout claim store is malformed ` +
-                `(${store.integrity.slice(0, 4).map(problem => problem.detail ?? problem.kind).join('; ')}); ` +
+                `(${claimStoreProblemText(store.integrity)}); ` +
                 'no cycle budget can be established'
             );
         }
@@ -1202,6 +1202,20 @@ function savePayoutClaims(file, claims) {
  */
 export function claimStoreUnwritable(store) {
     return Array.isArray(store.integrity) && store.integrity.length > 0;
+}
+
+/**
+ * The first problems in a malformed claim store, for a refusal message.
+ *
+ * Every refusal that quotes the integrity problems goes through here, so the
+ * preflight, the writer checks and the cycle rebuild cannot describe the same
+ * store differently.
+ */
+export function claimStoreProblemText(integrity) {
+    return (Array.isArray(integrity) ? integrity : [])
+        .slice(0, 4)
+        .map(problem => problem?.detail ?? problem?.kind ?? 'unknown problem')
+        .join('; ');
 }
 
 /**

@@ -1041,12 +1041,18 @@ export function exportedClaimsAwaitingConfirmation(claims = []) {
  * and the claim store refuses to reuse it too. Records written before
  * `batch_key` existed fall back to their own id, which for an attempt-0 batch is
  * the same key.
+ *
+ * `null` means unknown, not zero: a store that cannot be read, or one that
+ * parsed but is malformed, may hold attempts this reader cannot count. Returning
+ * 0 would rebuild attempt 0 — reusing the batch id of a transfer the provider
+ * may already have seen — which is the same mistake the writers refuse to make
+ * by not rewriting such a store.
  */
 export function releasedPayoutAttempts(root = process.cwd(), baseBatchId = '', { env = process.env } = {}) {
     const id = String(baseBatchId ?? '').trim();
     if (!id) return 0;
     const store = readPayoutClaims(root, { env });
-    if (store.error) return 0;
+    if (store.error || claimStoreUnwritable(store)) return null;
     return store.claims.filter(claim =>
         String(claim?.batch_key ?? claim?.batch_id ?? '') === id &&
         ['not_sent', 'returned'].includes(claim?.resolution?.outcome)
@@ -1181,9 +1187,10 @@ function savePayoutClaims(file, claims) {
  * the record it lost may be money still in flight.
  *
  * A missing store has `integrity: null` and is writable; only a parsed store
- * with problems is refused.
+ * with problems is refused. Readers use it too: a malformed store is unknown to
+ * them, never empty.
  */
-function claimStoreUnwritable(store) {
+export function claimStoreUnwritable(store) {
     return Array.isArray(store.integrity) && store.integrity.length > 0;
 }
 

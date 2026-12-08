@@ -2,6 +2,7 @@ import { buildBase44Client } from '../base44-client.mjs';
 import { getRevenueConfigFromEnv } from '../base44-revenue.mjs';
 import {
     PAYOUT_CLAIM_CLOSED,
+    claimStoreUnwritable,
     readPayoutClaims,
     recordPayoutReturn
 } from './payout-claims.mjs';
@@ -95,6 +96,13 @@ export async function applyManualExportReturn({
     const empty = { applied: false, reopened: [], held: [], batch_id: null, reason: null };
     const store = readPayoutClaims(process.cwd());
     if (store.error) return { ...empty, reason: 'claim_store_unreadable', error: store.error };
+    // A store that parsed but is malformed is unknown, not empty: a claim the
+    // reader cannot interpret may be the export this return names, and the
+    // writers refuse to rewrite such a store. Recording the return would also
+    // rewrite it, dropping the claim it could not read.
+    if (claimStoreUnwritable(store)) {
+        return { ...empty, reason: 'claim_store_malformed', integrity: store.integrity };
+    }
 
     const claim = findManualExportClaim(store.claims, { batchId, reference });
     if (!claim) {

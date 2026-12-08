@@ -216,6 +216,29 @@ test('only a released attempt moves the next attempt number', t => {
     assert.equal(releasedPayoutAttempts('/root', base, { env }), 1, 'a live attempt is not released');
 });
 
+test('a malformed or unreadable store leaves the released-attempt count unknown, not zero', t => {
+    const { file, env } = tempStore(t);
+    const base = claim().batch_id;
+
+    claimPayoutBatch('/root', claim({ batch_key: base, attempt: 0 }), { env });
+    resolvePayoutClaim('/root', base, { note: 'never uploaded', fromAwaitingConfirmation: true }, { env });
+    assert.equal(releasedPayoutAttempts('/root', base, { env }), 1);
+
+    // A duplicated batch id is a store the writers refuse to rewrite: the
+    // reader must not answer "no released attempts", which would rebuild
+    // attempt 0 under an id the store already names.
+    const { claims } = readPayoutClaims('/root', { env });
+    fs.writeFileSync(file, JSON.stringify({
+        version: 1,
+        claims: [claims[0], { ...claims[0], resolution: null }]
+    }, null, 2));
+    assert.equal(releasedPayoutAttempts('/root', base, { env }), null);
+
+    // An unreadable store is equally unknown.
+    fs.writeFileSync(file, '{ not json');
+    assert.equal(releasedPayoutAttempts('/root', base, { env }), null);
+});
+
 test('only a closed export can be confirmed as paid, and only once', t => {
     const { env } = tempStore(t);
     claimPayoutBatch('/root', claim(), { env });

@@ -118,6 +118,33 @@ test('an operator return reopens a confirmed manual export for a new attempt', a
     assert.equal(rows[0].payout_return_count, 1);
 });
 
+test('a malformed claim store is unknown, so a return is not applied to it', async () => {
+    const rows = [paidRow('rev-1'), paidRow('rev-2')];
+    // A duplicated batch id is a store the writers refuse to rewrite; the return
+    // path must not read it as "the export is not there" and must not rewrite
+    // it, either.
+    writeClaims([claim(), { ...claim(), resolution: null }]);
+    const before = fs.readFileSync(claimStore, 'utf8');
+
+    const result = await applyManualExportReturn({ batchId: BATCH, entity: entityWith(rows) });
+    assert.equal(result.applied, false);
+    assert.equal(result.reason, 'claim_store_malformed');
+    assert.equal(result.integrity.some(problem => problem.kind === 'duplicate_batch_id'), true);
+    assert.equal(fs.readFileSync(claimStore, 'utf8'), before, 'the malformed store was not rewritten');
+    for (const row of rows) {
+        assert.equal(row.status, 'paid_out', 'no row moved on an unknown store');
+        assert.equal(row.payout_return_count, undefined);
+    }
+
+    const report = {
+        source: 'attijari',
+        applied: [{ status: 'returned', reference: `VIREMENT RECU rev-2 RETOUR` }]
+    };
+    const applied = await applyStatementReturns({ report, dryRun: false, entity: entityWith(rows) });
+    assert.deepEqual(applied.applied, []);
+    assert.equal(applied.issues[0]?.reason, 'claim_store_malformed', 'a statement line is held as an issue, not skipped');
+});
+
 test('a statement return holds the rows instead of re-exporting them', async () => {
     const rows = [paidRow('rev-1'), paidRow('rev-2')];
     writeClaims([claim()]);

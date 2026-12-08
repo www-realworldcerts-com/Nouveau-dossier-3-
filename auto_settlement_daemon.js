@@ -2116,7 +2116,7 @@ async function processRailBatch(rail, events, currency, base44Client = null, own
   // Step 2: Create payout batch. An attempt that was released as never sent
   // must not reuse its id: the export file written under that id may already
   // have been uploaded, and the closed claim keeps it.
-  const attempt = releasedPayoutAttempts(process.cwd(), computeBatchId(rail, validEvents));
+  const attempt = releasedAttemptForBatch(rail, computeBatchId(rail, validEvents));
   let batch = await createPayoutBatch(rail, validEvents, { attempt, currency });
   console.log(`📦 Created batch: ${batch.batch_id} (attempt ${attempt})`);
 
@@ -2242,7 +2242,7 @@ async function processRailBatch(rail, events, currency, base44Client = null, own
     // The batch id names each row's amount and its attempt, so dropping or
     // re-pricing a row is a different transfer: the batch is rebuilt from the
     // rows that can still be paid, and its new id is what the claim records.
-    const replannedAttempt = releasedPayoutAttempts(process.cwd(), computeBatchId(rail, validEvents));
+    const replannedAttempt = releasedAttemptForBatch(rail, computeBatchId(rail, validEvents));
     batch = await createPayoutBatch(rail, validEvents, { attempt: replannedAttempt, currency });
     totalAmount = validEvents.reduce((sum, event) => sum + payoutAmount(event), 0);
     await approveBatch(batch.batch_id);
@@ -3033,6 +3033,24 @@ function assertClaimStoreWritable(rail) {
   throw new Error(
     `PAYOUT_CLAIM_STORE_UNWRITABLE: ${rail} batch stopped before it was built or approved; ` +
     `the claim store ${preflight.path} cannot be written: ${detail}`
+  );
+}
+
+/**
+ * The attempt already released for these rows, or a refusal when the store
+ * cannot say.
+ *
+ * `releasedPayoutAttempts()` returns null for a store that cannot be read and
+ * for one that parsed but is malformed. Treating either as "no attempts
+ * released" would rebuild attempt 0 and reuse a batch id the store may already
+ * hold, so the batch stops here instead.
+ */
+function releasedAttemptForBatch(rail, baseBatchId) {
+  const attempt = releasedPayoutAttempts(process.cwd(), baseBatchId);
+  if (attempt !== null) return attempt;
+  throw new Error(
+    `PAYOUT_CLAIM_STORE_UNWRITABLE: ${rail} batch stopped before it was built or approved; ` +
+    'the claim store cannot be read or is malformed, so the attempts already released for these rows are unknown'
   );
 }
 

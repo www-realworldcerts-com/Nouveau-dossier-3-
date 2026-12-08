@@ -535,6 +535,78 @@ test('a store that parses but holds invalid or duplicated claims is a critical f
     );
 });
 
+test('a claim store with claims but no last-known-good copy is reported', () => {
+    const root = tempRoot();
+    writeClaims(root, [exportedClaim({ daysAgo: 5 })]);
+
+    const { findings, evidence } = detectSilentFailures(cleanOptions(root));
+
+    const finding = findings.find(item => item.code === 'PAYOUT_CLAIM_STORE_BACKUP_MISSING');
+    assert.ok(finding, 'a recovery copy nobody wrote is reported');
+    assert.equal(finding.severity, 'low');
+    assert.match(finding.detail, /payout-claims\.json\.bak/);
+    assert.equal(evidence.payout_claims.backup.status, 'missing');
+    assert.equal(evidence.payout_claims.backup.claims, 0);
+});
+
+test('a copy that predates claims the store already had is reported as stale', () => {
+    const root = tempRoot();
+    const old = exportedClaim({ daysAgo: 10, batch_id: 'BATCH_PAYONEER_aaaaaaaaaaaaaaaaaaaaaaaa', revenue_event_ids: ['rev-old'] });
+    const missed = exportedClaim({ daysAgo: 7, batch_id: 'BATCH_PAYONEER_bbbbbbbbbbbbbbbbbbbbbbbb', revenue_event_ids: ['rev-missed'] });
+    writeClaims(root, [old, missed]);
+    const backup = path.join(root, 'data', 'financial', 'payout-claims.json.bak');
+    fs.writeFileSync(backup, `${JSON.stringify({ version: 1, claims: [old] })}\n`);
+    // The copy says it was written five days ago, when the store already held
+    // the claim it lacks: that rewrite did not refresh it.
+    const between = new Date(NOW.getTime() - 5 * DAY);
+    fs.utimesSync(backup, between, between);
+
+    const { findings, evidence } = detectSilentFailures(cleanOptions(root));
+
+    const finding = findings.find(item => item.code === 'PAYOUT_CLAIM_STORE_BACKUP_STALE');
+    assert.ok(finding, 'a copy older than a claim it should hold is stale');
+    assert.equal(finding.severity, 'medium');
+    assert.match(finding.detail, /BATCH_PAYONEER_bbbbbbbbbbbbbbbbbbbbbbbb/);
+    assert.deepEqual(evidence.payout_claims.backup.out_of_sync, ['BATCH_PAYONEER_bbbbbbbbbbbbbbbbbbbbbbbb']);
+    assert.equal(evidence.payout_claims.backup.older_than_store, true);
+});
+
+test('a last-known-good copy that cannot recover the store is a high finding', () => {
+    const root = tempRoot();
+    const row = exportedClaim({ daysAgo: 5 });
+    writeClaims(root, [row]);
+    const backup = path.join(root, 'data', 'financial', 'payout-claims.json.bak');
+    fs.writeFileSync(backup, JSON.stringify({ version: 1, claims: [row, row] }));
+
+    const { findings, evidence } = detectSilentFailures(cleanOptions(root));
+
+    const finding = findings.find(item => item.code === 'PAYOUT_CLAIM_STORE_BACKUP_MALFORMED');
+    assert.ok(finding, 'a copy that does not parse is reported, not trusted');
+    assert.equal(finding.severity, 'high');
+    assert.match(finding.detail, /BATCH_PAYONEER_0123456789abcdef01234567/);
+    assert.equal(evidence.payout_claims.backup.status, 'malformed');
+    assert.equal(
+        findings.some(item => item.code === 'PAYOUT_CLAIM_STORE_BACKUP_MISSING'),
+        false,
+        'one bad copy is not also reported as missing'
+    );
+});
+
+test('a copy that matches the store is not a finding', () => {
+    const root = tempRoot();
+    const row = exportedClaim({ daysAgo: 5 });
+    writeClaims(root, [row]);
+    const backup = path.join(root, 'data', 'financial', 'payout-claims.json.bak');
+    fs.writeFileSync(backup, `${JSON.stringify({ version: 1, claims: [row] })}\n`);
+
+    const { findings, evidence } = detectSilentFailures(cleanOptions(root));
+
+    assert.equal(evidence.payout_claims.backup.status, 'ok');
+    for (const code of ['PAYOUT_CLAIM_STORE_BACKUP_MISSING', 'PAYOUT_CLAIM_STORE_BACKUP_STALE', 'PAYOUT_CLAIM_STORE_BACKUP_MALFORMED']) {
+        assert.equal(findings.some(item => item.code === code), false, `${code} was raised for a usable copy`);
+    }
+});
+
 test('the daemon\'s refused claim write is reported, and enriches a malformed-store finding', () => {
     const root = tempRoot();
     const claimedAt = NOW.toISOString();

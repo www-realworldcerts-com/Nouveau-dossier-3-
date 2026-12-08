@@ -103,6 +103,9 @@ export const PAYOUT_CLAIM_STORE_INSTANCE_LOCAL = 'PAYOUT_CLAIM_STORE_INSTANCE_LO
 export const PAYOUT_CLAIM_STORE_UNCLASSIFIABLE = 'PAYOUT_CLAIM_STORE_UNCLASSIFIABLE';
 export const PAYOUT_CLAIM_STORE_UNMEASURED = 'PAYOUT_CLAIM_STORE_UNMEASURED';
 export const PAYOUT_CLAIM_STORE_MALFORMED = 'PAYOUT_CLAIM_STORE_MALFORMED';
+export const PAYOUT_CLAIM_STORE_BACKUP_MISSING = 'PAYOUT_CLAIM_STORE_BACKUP_MISSING';
+export const PAYOUT_CLAIM_STORE_BACKUP_STALE = 'PAYOUT_CLAIM_STORE_BACKUP_STALE';
+export const PAYOUT_CLAIM_STORE_BACKUP_MALFORMED = 'PAYOUT_CLAIM_STORE_BACKUP_MALFORMED';
 
 /**
  * Whether the claim store's storage lets a claim survive a restart, and whether
@@ -1291,6 +1294,70 @@ export function comparePayoutClaimStoreBackup(root = process.cwd(), { env = proc
         changed,
         identical: storeExists && backupExists && !store.error && !backup.error &&
             onlyInBackup.length === 0 && onlyInStore.length === 0 && changed.length === 0
+    };
+}
+
+/**
+ * Whether the last-known-good copy can actually do the job it exists for.
+ *
+ * The copy matters at one moment: the store parses but cannot be trusted, or it
+ * is gone. If the copy is missing, out of date, or itself malformed, the safety
+ * net every malformed-store refusal points at is not there — and nothing else
+ * reads the file to notice.
+ *
+ * A copy written just before a rewrite is always older than the store it left
+ * behind, so age alone is not a fault. What is a fault is a copy that does not
+ * hold a claim the store already had when the copy was written: that rewrite did
+ * not refresh it, so restoring it would silently drop newer claims.
+ */
+export function assessPayoutClaimStoreBackup(root = process.cwd(), { env = process.env } = {}) {
+    const file = payoutClaimStorePath(root, env);
+    const backupFile = payoutClaimStoreBackupPath(root, env);
+    const store = readPayoutClaims(root, { env });
+    const backup = readPayoutClaims(root, { env: { ...env, [PAYOUT_CLAIM_STORE_ENV]: backupFile } });
+    const statOf = target => {
+        try {
+            return fs.statSync(target);
+        } catch {
+            return null;
+        }
+    };
+    const storeStat = statOf(file);
+    const backupStat = statOf(backupFile);
+    const storeClaims = (store.claims ?? []).length;
+    const backupIds = new Set((backup.claims ?? [])
+        .map(claim => String(claim?.batch_id ?? '').trim())
+        .filter(Boolean));
+    const outOfSync = (store.claims ?? [])
+        .filter(claim => {
+            const id = String(claim?.batch_id ?? '').trim();
+            if (!id || backupIds.has(id)) return false;
+            const claimedAt = Date.parse(claim?.claimed_at ?? '');
+            return backupStat !== null && Number.isFinite(claimedAt) && claimedAt < backupStat.mtimeMs;
+        })
+        .map(claim => String(claim.batch_id));
+
+    let status = 'ok';
+    if (backupStat === null) status = storeStat !== null && storeClaims > 0 ? 'missing' : 'absent';
+    else if (backup.error) status = 'unreadable';
+    else if (Array.isArray(backup.integrity) && backup.integrity.length > 0) status = 'malformed';
+    else if (outOfSync.length > 0) status = 'stale';
+
+    return {
+        status,
+        path: file,
+        backup_path: backupFile,
+        store_exists: storeStat !== null,
+        exists: backupStat !== null,
+        store_claims: storeClaims,
+        claims: (backup.claims ?? []).length,
+        error: backup.error,
+        integrity: backup.integrity,
+        out_of_sync: outOfSync,
+        mtime: backupStat ? backupStat.mtime.toISOString() : null,
+        store_mtime: storeStat ? storeStat.mtime.toISOString() : null,
+        age_ms: backupStat && storeStat ? storeStat.mtimeMs - backupStat.mtimeMs : null,
+        older_than_store: backupStat && storeStat ? backupStat.mtimeMs < storeStat.mtimeMs : null
     };
 }
 

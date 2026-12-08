@@ -256,6 +256,63 @@ test('a claim store that parses but holds invalid claims fails the preflight', a
     }
 });
 
+test('a claim store copy that cannot recover the store fails the backup step', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'doctor-money-claims-'));
+    const store = path.join(dir, 'payout-claims.json');
+    const row = {
+        batch_id: 'BATCH_DOCTOR_OK',
+        rail: 'PAYONEER',
+        revenue_event_ids: ['rev-1'],
+        amount: 10,
+        currency: 'USD',
+        status: 'closed',
+        claimed_at: new Date().toISOString()
+    };
+    fs.writeFileSync(store, JSON.stringify({ version: 1, claims: [row] }));
+    fs.writeFileSync(`${store}.bak`, JSON.stringify({ version: 1, claims: [row, row] }));
+
+    try {
+        const run = await runDoctor({ overrides: { ...COMPLETE, PAYOUT_CLAIM_STORE: store } });
+        assert.equal(run.status, 1, run.stdout + run.stderr);
+
+        const claim = steps(run).find(step => step.id === 'payout_claim_store_backup');
+        assert.equal(claim.status, 'fail');
+        assert.match(claim.detail, /payout-claims\.json\.bak/);
+        assert.match(claim.detail, /recorded more than once/);
+        assert.deepEqual(claim.env, ['PAYOUT_CLAIM_STORE']);
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('a claim store with no copy warns the backup step', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'doctor-money-claims-'));
+    const store = path.join(dir, 'payout-claims.json');
+    fs.writeFileSync(store, JSON.stringify({
+        version: 1,
+        claims: [{
+            batch_id: 'BATCH_DOCTOR_OK',
+            rail: 'PAYONEER',
+            revenue_event_ids: ['rev-1'],
+            amount: 10,
+            currency: 'USD',
+            status: 'closed',
+            claimed_at: new Date().toISOString()
+        }]
+    }));
+
+    try {
+        const run = await runDoctor({ overrides: { ...COMPLETE, PAYOUT_CLAIM_STORE: store } });
+        assert.equal(run.status, 0, run.stdout + run.stderr);
+
+        const claim = steps(run).find(step => step.id === 'payout_claim_store_backup');
+        assert.equal(claim.status, 'warn');
+        assert.match(claim.detail, /no last-known-good copy exists/);
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
 test('a valid claim store passes the integrity step', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'doctor-money-claims-'));
     const store = path.join(dir, 'payout-claims.json');

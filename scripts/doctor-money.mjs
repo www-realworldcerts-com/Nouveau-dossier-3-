@@ -15,7 +15,7 @@ import {
     planCheckoutReplayProtection,
     probeCheckoutAttemptStore
 } from '../src/sales/checkout-attempts.mjs';
-import { assessPayoutClaimStoreStorage, payoutClaimStoreBackupPath, readPayoutClaims } from '../src/financial/payout-claims.mjs';
+import { assessPayoutClaimStoreBackup, assessPayoutClaimStoreStorage, payoutClaimStoreBackupPath, readPayoutClaims } from '../src/financial/payout-claims.mjs';
 import { probeCheckoutGate, resolveCheckoutGateUrl } from '../src/resilience/checkout-gate-probe.mjs';
 import { intentStoreStatus } from '../src/sales/intent-store.mjs';
 import { resolvePriceQuoteKeys } from '../src/sales/price-quote.mjs';
@@ -362,6 +362,35 @@ if (claimStore.error) {
 } else {
     record('payout_claim_store_integrity', 'Payout claim store integrity', 'ok',
         `${claimStore.path} holds ${claimStore.claims.length} claim(s), each with the fields and batch id a reconcile needs; ${claimBackupNote}`);
+}
+
+// 10c ─ Payout claim store backup: the copy is the only recovery path a
+// malformed or deleted store has. Nobody reads it during normal operation, so
+// its absence, age and validity are checked here rather than discovered during
+// an incident.
+const claimBackupState = assessPayoutClaimStoreBackup(process.cwd(), { env });
+if (claimBackupState.status === 'malformed' || claimBackupState.status === 'unreadable') {
+    const listed = claimBackupState.status === 'unreadable'
+        ? `cannot be read (${claimBackupState.error})`
+        : `parses but is not a valid store: ${claimBackupState.integrity.slice(0, 3).map(problem => problem.detail).join('; ')}`;
+    record('payout_claim_store_backup', 'Payout claim store backup', 'fail',
+        `${claimBackupState.backup_path} ${listed}: the recovery copy cannot restore or be compared with ${claimBackupState.path}`,
+        { env: ['PAYOUT_CLAIM_STORE'], fix: 'Let the next successful claim write replace the copy; do not restore from a malformed one' });
+} else if (claimBackupState.status === 'stale') {
+    record('payout_claim_store_backup', 'Payout claim store backup', 'warn',
+        `${claimBackupState.backup_path} was written at ${claimBackupState.mtime ?? 'an unknown time'} and lacks ${claimBackupState.out_of_sync.join(', ')}, which the store already recorded by then: restoring it would drop those claims`,
+        { env: ['PAYOUT_CLAIM_STORE'], fix: 'Check `node auto_settlement_daemon.js --claim-store-backup`, then let the next rewrite refresh the copy' });
+} else if (claimBackupState.status === 'missing') {
+    record('payout_claim_store_backup', 'Payout claim store backup', 'warn',
+        `${claimBackupState.path} holds ${claimBackupState.store_claims} claim(s) but no last-known-good copy exists at ${claimBackupState.backup_path}: a damaged store has nothing to recover from until the next rewrite writes one`,
+        { env: ['PAYOUT_CLAIM_STORE'], fix: 'Let a settlement cycle record a claim, or confirm a payout, so the next rewrite writes the copy' });
+} else if (claimBackupState.status === 'absent') {
+    record('payout_claim_store_backup', 'Payout claim store backup', 'ok',
+        'no payout claim store exists, so no recovery copy is expected');
+} else {
+    record('payout_claim_store_backup', 'Payout claim store backup', 'ok',
+        `${claimBackupState.backup_path} holds ${claimBackupState.claims} claim(s) from before the store's last rewrite` +
+        `${claimBackupState.older_than_store ? ` (older than the store at ${claimBackupState.store_mtime})` : ''}`);
 }
 
 const failed = results.filter(result => result.status === 'fail');

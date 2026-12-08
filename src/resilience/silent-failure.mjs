@@ -17,11 +17,15 @@ import { probeVerdictHint } from './webhook-probe.mjs';
 import { storefrontVerdictHint } from './storefront-probe.mjs';
 import { isCompensationReversal, readLedgerRecords } from '../real/ledger/reversals.mjs';
 import {
+    assessPayoutClaimStoreBackup,
     assessPayoutClaimStoreStorage,
     autoApprovedTotals,
     exportedClaimsAwaitingConfirmation,
     openPayoutClaims,
     PAYOUT_CLAIM_STORE_ENV,
+    PAYOUT_CLAIM_STORE_BACKUP_MALFORMED,
+    PAYOUT_CLAIM_STORE_BACKUP_MISSING,
+    PAYOUT_CLAIM_STORE_BACKUP_STALE,
     PAYOUT_CLAIM_STORE_INSTANCE_LOCAL,
     PAYOUT_CLAIM_STORE_MALFORMED,
     PAYOUT_CLAIM_STORE_UNCLASSIFIABLE,
@@ -468,6 +472,55 @@ export const FINDING_CATALOG = {
         verification: 'The claim store passes `payout_claim_store_integrity`, a settlement cycle records its claim, and the next audit reports no PAYOUT_CLAIM_STORE_WRITE_REFUSED finding.',
         owner_action: 'Restore the claim store from its last good copy and reconcile the refused batch with the provider, then run `npm run doctor:money`.',
         sla_hours: 4
+    },
+    PAYOUT_CLAIM_STORE_BACKUP_MISSING: {
+        domain: 'revenue',
+        severity: 'low',
+        // The copy is written when a rewrite replaces the store, so a store with
+        // a single claim legitimately has none yet. Reported, never escalated:
+        // the next rewrite closes it, and there is no action that forces one.
+        escalates: false,
+        title: 'The payout claim store has no last-known-good copy',
+        impact: 'Every malformed-store refusal points an operator at a last-known-good copy to compare with or restore from. This store holds claims but that copy does not exist, so recovering from a damaged or deleted store would mean reconstructing its claims from the provider instead.',
+        containment: 'Do not damage, truncate or delete the store: it is currently the only record of its claims. Keep a copy before any hand repair.',
+        obligation: 'Get a last-known-good copy written beside the store.',
+        remedy: 'Let the next successful claim write replace the store: `savePayoutClaims()` copies the store it replaces to `<store>.bak` first, so any new claim, outcome or confirmation creates it. If settlement is paused, copy the store aside before editing it by hand.',
+        mitigation: '`savePayoutClaims()` writes the copy before every successful rewrite, and this audit and `npm run doctor:money` report when it is missing.',
+        verification: '`<store>.bak` exists and the next audit reports no PAYOUT_CLAIM_STORE_BACKUP_MISSING finding.',
+        owner_action: 'Run a settlement cycle, or confirm a payout, so the next rewrite writes the copy.',
+        sla_hours: 72
+    },
+    PAYOUT_CLAIM_STORE_BACKUP_STALE: {
+        domain: 'revenue',
+        severity: 'medium',
+        // A stale copy is repaired by the next rewrite, which nothing here can
+        // force; escalating would leave a quiet host permanently red.
+        escalates: false,
+        title: 'The payout claim store copy predates claims it should already hold',
+        impact: 'The last-known-good copy is meant to be the store as it was before the last rewrite. This copy lacks claims the store had already recorded when the copy was written, so a restore would silently drop them and a comparison would not show them. A recovery from this copy would pay less than the store recorded — or hide a claim that may have moved money.',
+        containment: 'Do not restore this copy over the store. Keep the store: it holds claims the copy does not.',
+        obligation: 'Refresh the copy from a store that is known to be valid, or investigate why a rewrite bypassed the copy.',
+        remedy: 'Run `node auto_settlement_daemon.js --claim-store-backup` to see the differences. If the store is valid, let the next successful claim write replace the copy; if a writer other than `savePayoutClaims()` is editing the store, stop it.',
+        mitigation: 'The audit compares the copy with the store by batch id and claim time, and reports a copy that lacks claims the store already had when it was written.',
+        verification: 'The copy holds every claim the store held when it was written, and the next audit reports no PAYOUT_CLAIM_STORE_BACKUP_STALE finding.',
+        owner_action: 'Check the differences with `--claim-store-backup` and let the next rewrite refresh the copy.',
+        sla_hours: 48
+    },
+    PAYOUT_CLAIM_STORE_BACKUP_MALFORMED: {
+        domain: 'revenue',
+        severity: 'high',
+        // The copy is replaced by the next successful rewrite, so this clears
+        // without an operator action that this protocol could require.
+        escalates: false,
+        title: 'The payout claim store copy cannot be used to recover the store',
+        impact: 'The last-known-good copy is the file every malformed-store refusal names as the recovery path. This copy does not parse or does not hold valid claims, so it can neither be restored nor compared with the store. A store damaged before the next rewrite would have no usable recovery copy.',
+        containment: 'Do not restore this copy over the store; a restore refuses a malformed copy for exactly this reason. Keep the store and the damaged copy for inspection.',
+        obligation: 'Replace the copy with one that reads cleanly, or find out why it does not.',
+        remedy: 'Let the next successful claim write replace the copy (`savePayoutClaims()` only copies a store with no integrity problems). If the store is itself malformed, restore it by hand from a known-good state first; until then settlement refuses and this copy cannot help.',
+        mitigation: '`savePayoutClaims()` only copies a clean store, the restore command refuses a malformed copy, and this audit and `npm run doctor:money` report one so it is not discovered mid-incident.',
+        verification: 'The copy parses, passes the store integrity check, and the next audit reports no PAYOUT_CLAIM_STORE_BACKUP_MALFORMED finding.',
+        owner_action: 'Let the next claim rewrite replace the copy, and check the store\'s own integrity step.',
+        sla_hours: 24
     },
     PAYOUT_CLAIM_UNRESOLVED: {
         domain: 'revenue',
@@ -1813,6 +1866,9 @@ export function detectSilentFailures({
     const payoutClaimStore = payoutClaims === undefined
         ? readPayoutClaims(root, { env })
         : payoutClaims;
+    // The last-known-good copy is the recovery path every malformed-store
+    // refusal names, and nothing else reads it: assess it beside the store.
+    const payoutClaimStoreBackup = assessPayoutClaimStoreBackup(root, { env });
 
     // The store is a settlement host's state: a CI checkout that neither has one
     // nor names one has no settlement to judge, so the snapshot is not read there
@@ -1929,6 +1985,40 @@ export function detectSilentFailures({
                 `${problems ? `: ${problems}` : ''}. That stops settlement until the store is repaired` +
                 `${claimStoreIntegrity?.length ? '' : ' — and this audit reads a different or already-repaired file, so the refusal is the only evidence the daemon is not paying'}.`,
             claimStoreEvidenceWithRefusal
+        );
+    }
+
+    // A refusal points an operator at the last-known-good copy, so the copy has
+    // to be able to do that job. A copy nobody reads is discovered only when it
+    // is needed — which is when the store is already the only record of a payout.
+    if (payoutClaimStoreBackup.status === 'malformed' || payoutClaimStoreBackup.status === 'unreadable') {
+        const listed = payoutClaimStoreBackup.status === 'unreadable'
+            ? `cannot be read (${payoutClaimStoreBackup.error})`
+            : `parses but is not a valid store (${payoutClaimStoreBackup.integrity.slice(0, 4).map(problem => problem.detail).join('; ')})`;
+        add(
+            PAYOUT_CLAIM_STORE_BACKUP_MALFORMED,
+            `The last-known-good copy of the payout claim store at ${payoutClaimStoreBackup.backup_path} ${listed}, ` +
+                `so it cannot restore or be compared with the store at ${payoutClaimStoreBackup.path}. The copy is rewritten by the next successful claim write; ` +
+                'until then a malformed store has nothing to recover from.',
+            payoutClaimStoreBackup
+        );
+    } else if (payoutClaimStoreBackup.status === 'stale') {
+        const ids = payoutClaimStoreBackup.out_of_sync;
+        add(
+            PAYOUT_CLAIM_STORE_BACKUP_STALE,
+            `The last-known-good copy of the payout claim store at ${payoutClaimStoreBackup.backup_path} was written at ` +
+                `${payoutClaimStoreBackup.mtime ?? 'an unknown time'} and does not hold ${ids.length === 1 ? 'claim' : 'claims'} ${ids.join(', ')}, ` +
+                'which the store already recorded by then. A rewrite did not refresh the copy, so restoring it would silently drop those claims ' +
+                'and comparing the two hides them.',
+            payoutClaimStoreBackup
+        );
+    } else if (payoutClaimStoreBackup.status === 'missing') {
+        add(
+            PAYOUT_CLAIM_STORE_BACKUP_MISSING,
+            `The payout claim store at ${payoutClaimStoreBackup.path} holds ${payoutClaimStoreBackup.store_claims} claim(s) but no last-known-good copy exists at ` +
+                `${payoutClaimStoreBackup.backup_path}. The copy is written when a rewrite replaces the store, so if the store is malformed before then ` +
+                'there is nothing to compare it with or restore from.',
+            payoutClaimStoreBackup
         );
     }
 
@@ -2506,6 +2596,9 @@ export function detectSilentFailures({
                 // Null where the audit did not look: no claim store, so this is
                 // not a settlement host and no class is claimed for it.
                 storage: claimStoreReport,
+                // The recoverable copy itself: a missing, outdated or malformed
+                // one is a safety net that is not there.
+                backup: payoutClaimStoreBackup,
                 published_storage: publishedClaimStore,
                 // Null when they agree or there is nothing to compare: a
                 // disagreement is a warning (printed by the audit), never a

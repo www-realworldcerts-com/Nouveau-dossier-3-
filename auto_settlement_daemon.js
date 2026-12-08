@@ -50,6 +50,7 @@ import {
   autoApprovedTotals as claimAutoApprovedTotals,
   claimPayoutBatch,
   claimedRevenueEventIds,
+  claimStoreBackupText,
   claimStoreProblemText,
   comparePayoutClaimStoreBackup,
   claimStoreUnwritable,
@@ -770,7 +771,7 @@ function readAutoApprovedTotals(cycleId, day, since) {
     // so reading what parsed would under-count and approve past the cap.
     throw new Error(
       'the auto-approved totals are unknown: the payout claim store is malformed ' +
-      `(${claimStoreProblemText(store.integrity)})`
+      `(${claimStoreProblemText(store.integrity)}); ${claimStoreBackupText()}`
     );
   }
   // The counting itself is shared with the audit, which checks the published
@@ -1248,7 +1249,7 @@ async function reconcilePayoutClaims() {
     const problem = store.error
       ? `PAYOUT_CLAIM_STORE_UNREADABLE: ${store.error}`
       : `PAYOUT_CLAIM_STORE_MALFORMED: the store holds records this code cannot trust (${claimStoreProblemText(store.integrity)})`;
-    const message = `${problem}; refusing to pay while it is unknown whether a payout is in flight`;
+    const message = `${problem}; refusing to pay while it is unknown whether a payout is in flight; ${claimStoreBackupText()}`;
     console.error(`❌ ${message}`);
     const finding = store.error ? 'PAYOUT_CLAIM_STORE_UNREADABLE' : 'PAYOUT_CLAIM_STORE_MALFORMED';
     process.stderr.write(`FINDING ${finding} [critical] ${message}\n`);
@@ -1618,7 +1619,7 @@ export async function reconcileSettlementLedger({ fetchDetails = getPayoutBatchD
   if (store?.error || claimStoreUnwritable(store)) {
     const message = store?.error
       ? `SETTLEMENT_LEDGER_RECONCILE_UNREADABLE: ${store.error}`
-      : `SETTLEMENT_LEDGER_RECONCILE_MALFORMED: the payout claim store holds records this code cannot trust (${claimStoreProblemText(store.integrity)})`;
+      : `SETTLEMENT_LEDGER_RECONCILE_MALFORMED: the payout claim store holds records this code cannot trust (${claimStoreProblemText(store.integrity)}); ${claimStoreBackupText()}`;
     const finding = store?.error ? 'SETTLEMENT_LEDGER_RECONCILE_UNREADABLE' : 'SETTLEMENT_LEDGER_RECONCILE_MALFORMED';
     console.error(`❌ ${message}`);
     process.stderr.write(`FINDING ${finding} [critical] ${message}\n`);
@@ -2603,7 +2604,7 @@ async function confirmExportedBatch(batchId, { by = 'operator', note = null } = 
   if (store.error) throw new Error(`PAYOUT_CLAIM_STORE_UNREADABLE: ${store.error}`);
   if (claimStoreUnwritable(store)) {
     throw new Error(
-      `PAYOUT_CLAIM_STORE_MALFORMED: ${claimStoreProblemText(store.integrity)}; ` +
+      `PAYOUT_CLAIM_STORE_MALFORMED: ${claimStoreProblemText(store.integrity)}; ${claimStoreBackupText()}; ` +
       'refusing to confirm a batch from a store this code cannot read cleanly'
     );
   }
@@ -2796,7 +2797,7 @@ async function resolveExportedBatch(batchId, { by = 'operator', note = null } = 
   if (store.error) throw new Error(`PAYOUT_CLAIM_STORE_UNREADABLE: ${store.error}`);
   if (claimStoreUnwritable(store)) {
     throw new Error(
-      `PAYOUT_CLAIM_STORE_MALFORMED: ${claimStoreProblemText(store.integrity)}; ` +
+      `PAYOUT_CLAIM_STORE_MALFORMED: ${claimStoreProblemText(store.integrity)}; ${claimStoreBackupText()}; ` +
       'refusing to release a batch from a store this code cannot read cleanly'
     );
   }
@@ -3063,7 +3064,8 @@ function assertClaimStoreWritable(rail) {
       : (preflight.error ?? preflight.reason);
   throw new Error(
     `PAYOUT_CLAIM_STORE_UNWRITABLE: ${rail} batch stopped before it was built or approved; ` +
-    `the claim store ${preflight.path} cannot be written: ${detail}`
+    `the claim store ${preflight.path} cannot be written: ${detail}` +
+    (preflight.reason === 'claim_store_malformed' ? `; ${claimStoreBackupText()}` : '')
   );
 }
 
@@ -3081,7 +3083,8 @@ function releasedAttemptForBatch(rail, baseBatchId) {
   if (attempt !== null) return attempt;
   throw new Error(
     `PAYOUT_CLAIM_STORE_UNWRITABLE: ${rail} batch stopped before it was built or approved; ` +
-    'the claim store cannot be read or is malformed, so the attempts already released for these rows are unknown'
+    'the claim store cannot be read or is malformed, so the attempts already released for these rows are unknown' +
+    `; ${claimStoreBackupText()}`
   );
 }
 

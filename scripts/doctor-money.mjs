@@ -15,7 +15,7 @@ import {
     planCheckoutReplayProtection,
     probeCheckoutAttemptStore
 } from '../src/sales/checkout-attempts.mjs';
-import { assessPayoutClaimStoreStorage, readPayoutClaims } from '../src/financial/payout-claims.mjs';
+import { assessPayoutClaimStoreStorage, payoutClaimStoreBackupPath, readPayoutClaims } from '../src/financial/payout-claims.mjs';
 import { probeCheckoutGate, resolveCheckoutGateUrl } from '../src/resilience/checkout-gate-probe.mjs';
 import { intentStoreStatus } from '../src/sales/intent-store.mjs';
 import { resolvePriceQuoteKeys } from '../src/sales/price-quote.mjs';
@@ -342,19 +342,26 @@ if (claimStorage.blocked) {
 // the same way, so this fails before a cycle can rely on the empty-looking file.
 const claimStore = readPayoutClaims(process.cwd(), { env });
 const claimProblems = Array.isArray(claimStore.integrity) ? claimStore.integrity : [];
+// The recoverable copy is named whether or not it exists yet: a refusal that
+// only points at the broken file leaves the operator guessing where to restore
+// from, and `--claim-store-backup --restore` acts on exactly this path.
+const claimBackup = payoutClaimStoreBackupPath(process.cwd(), env);
+const claimBackupNote = fs.existsSync(claimBackup)
+    ? `last-known-good copy: ${claimBackup}`
+    : `no last-known-good copy has been written yet (${claimBackup})`;
 if (claimStore.error) {
     record('payout_claim_store_integrity', 'Payout claim store integrity', 'fail',
-        `${claimStore.path} cannot be read (${claimStore.error}): no claim in flight can be ruled out`,
-        { env: ['PAYOUT_CLAIM_STORE'], fix: 'Restore the store from its last good copy before the daemon runs' });
+        `${claimStore.path} cannot be read (${claimStore.error}): no claim in flight can be ruled out; ${claimBackupNote}`,
+        { env: ['PAYOUT_CLAIM_STORE'], fix: `Restore the store from its last good copy (${claimBackup}) before the daemon runs` });
 } else if (claimProblems.length) {
     const listed = claimProblems.slice(0, 3).map(problem => problem.detail).join('; ');
     const more = claimProblems.length > 3 ? ` (${claimProblems.length - 3} more)` : '';
     record('payout_claim_store_integrity', 'Payout claim store integrity', 'fail',
-        `${claimStore.path} parses but is not a valid store: ${listed}${more} — the claims it cannot describe are invisible to every reader, so "no open claims" is not proof that nothing is in flight`,
-        { env: ['PAYOUT_CLAIM_STORE'], fix: 'Restore the store from its last good copy and reconcile each claim with the provider; do not let the daemon pay from it' });
+        `${claimStore.path} parses but is not a valid store: ${listed}${more} — the claims it cannot describe are invisible to every reader, so "no open claims" is not proof that nothing is in flight; ${claimBackupNote}`,
+        { env: ['PAYOUT_CLAIM_STORE'], fix: `Restore the store from its last good copy (${claimBackup}) and reconcile each claim with the provider; do not let the daemon pay from it` });
 } else {
     record('payout_claim_store_integrity', 'Payout claim store integrity', 'ok',
-        `${claimStore.path} holds ${claimStore.claims.length} claim(s), each with the fields and batch id a reconcile needs`);
+        `${claimStore.path} holds ${claimStore.claims.length} claim(s), each with the fields and batch id a reconcile needs; ${claimBackupNote}`);
 }
 
 const failed = results.filter(result => result.status === 'fail');

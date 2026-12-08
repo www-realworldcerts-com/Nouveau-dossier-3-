@@ -248,6 +248,8 @@ test('a claim store that parses but holds invalid claims fails the preflight', a
         assert.equal(claim.status, 'fail');
         assert.match(claim.detail, /BATCH_DOCTOR_1/);
         assert.match(claim.detail, /no open claims/);
+        assert.match(claim.detail, /no last-known-good copy has been written yet \(.*payout-claims\.json\.bak\)/);
+        assert.match(claim.fix, /payout-claims\.json\.bak/);
         assert.deepEqual(claim.env, ['PAYOUT_CLAIM_STORE']);
     } finally {
         fs.rmSync(dir, { recursive: true, force: true });
@@ -277,6 +279,7 @@ test('a valid claim store passes the integrity step', async () => {
         const claim = steps(run).find(step => step.id === 'payout_claim_store_integrity');
         assert.equal(claim.status, 'ok');
         assert.match(claim.detail, /1 claim\(s\)/);
+        assert.match(claim.detail, /payout-claims\.json\.bak/);
     } finally {
         fs.rmSync(dir, { recursive: true, force: true });
     }

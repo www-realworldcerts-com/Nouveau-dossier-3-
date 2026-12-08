@@ -3332,7 +3332,12 @@ test('auto-approved totals are unknown, not zero, for a malformed claim store', 
 
     assert.throws(
         () => daemon.readAutoApprovedTotals('CYCLE_TEST', new Date().toISOString().slice(0, 10), new Date().toISOString()),
-        /auto-approved totals are unknown: the payout claim store is malformed/
+        error => {
+            assert.match(error.message, /auto-approved totals are unknown: the payout claim store is malformed/);
+            // The refusal says where the recoverable copy is, not only what broke.
+            assert.ok(error.message.includes(`${claimStore}.bak`), error.message);
+            return true;
+        }
     );
 });
 
@@ -3344,6 +3349,7 @@ test('claim reconciliation blocks on a malformed store instead of reading it as 
 
     assert.equal(result.blocked, true);
     assert.match(result.reason, /PAYOUT_CLAIM_STORE_MALFORMED/);
+    assert.ok(result.reason.includes(`${claimStore}.bak`), 'the refusal names the recoverable copy');
     assert.equal(result.claimedEventIds.size, 0, 'no rows are withheld from or paid by an unknown store');
 });
 
@@ -3378,6 +3384,7 @@ test('ledger reconciliation reports a malformed store as unknown and reads no pr
     assert.equal(fetched, 0);
     assert.equal(result.unreadable, true);
     assert.match(result.errors[0], /SETTLEMENT_LEDGER_RECONCILE_MALFORMED/);
+    assert.ok(result.errors[0].includes(`${claimStore}.bak`));
 });
 
 test('confirming or releasing an export refuses a malformed claim store', async () => {
@@ -3385,8 +3392,16 @@ test('confirming or releasing an export refuses a malformed claim store', async 
     writeMalformedClaims();
     const before = fs.readFileSync(claimStore, 'utf8');
 
-    await assert.rejects(daemon.confirmExportedBatch(claimRecord().batch_id), /PAYOUT_CLAIM_STORE_MALFORMED/);
-    await assert.rejects(daemon.resolveExportedBatch(claimRecord().batch_id), /PAYOUT_CLAIM_STORE_MALFORMED/);
+    for (const refuse of [
+        () => daemon.confirmExportedBatch(claimRecord().batch_id),
+        () => daemon.resolveExportedBatch(claimRecord().batch_id)
+    ]) {
+        await assert.rejects(refuse, error => {
+            assert.match(error.message, /PAYOUT_CLAIM_STORE_MALFORMED/);
+            assert.ok(error.message.includes(`${claimStore}.bak`), 'the refusal names the recoverable copy');
+            return true;
+        });
+    }
     assert.equal(fs.readFileSync(claimStore, 'utf8'), before, 'the malformed store was not rewritten');
 });
 
@@ -3397,7 +3412,11 @@ test('opening a settlement cycle refuses to rebuild a budget from a malformed st
 
     assert.throws(
         () => openSettlementCycle(process.cwd(), { intervalMs: 60_000 }),
-        /payout claim store is malformed/
+        error => {
+            assert.match(error.message, /payout claim store is malformed/);
+            assert.ok(error.message.includes(`${claimStore}.bak`), 'the refusal names the recoverable copy');
+            return true;
+        }
     );
     assert.equal(fs.existsSync(settlementCyclePath(process.cwd())), false, 'no cycle record is written');
 });

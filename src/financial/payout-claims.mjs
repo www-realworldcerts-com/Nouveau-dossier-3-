@@ -88,6 +88,17 @@ export function payoutClaimStoreBackupPath(root = process.cwd(), env = process.e
     return `${payoutClaimStorePath(root, env)}${PAYOUT_CLAIM_STORE_BACKUP_SUFFIX}`;
 }
 
+/**
+ * Where the recoverable copy is, for a refusal that leaves the store to a human.
+ *
+ * A malformed store is never repaired in place, so a refusal that names only the
+ * problem leaves the operator with no copy to compare or restore. Every such
+ * message says where the last-known-good copy is, phrased here once.
+ */
+export function claimStoreBackupText(root = process.cwd(), env = process.env) {
+    return `the last-known-good copy is ${payoutClaimStoreBackupPath(root, env)}`;
+}
+
 export const PAYOUT_CLAIM_STORE_INSTANCE_LOCAL = 'PAYOUT_CLAIM_STORE_INSTANCE_LOCAL';
 export const PAYOUT_CLAIM_STORE_UNCLASSIFIABLE = 'PAYOUT_CLAIM_STORE_UNCLASSIFIABLE';
 export const PAYOUT_CLAIM_STORE_UNMEASURED = 'PAYOUT_CLAIM_STORE_UNMEASURED';
@@ -445,7 +456,7 @@ export function openSettlementCycle(root = process.cwd(), { env = process.env, i
             throw new Error(
                 `the settlement cycle record at ${read.path} ` +
                 `${read.error ? `cannot be read (${read.error})` : 'is missing'} and the payout claim store is malformed ` +
-                `(${claimStoreProblemText(store.integrity)}); ` +
+                `(${claimStoreProblemText(store.integrity)}); ${claimStoreBackupText(root, env)}; ` +
                 'no cycle budget can be established'
             );
         }

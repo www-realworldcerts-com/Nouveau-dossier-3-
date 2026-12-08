@@ -854,7 +854,7 @@ test('an approved batch is stamped with the cycle it was approved in', async () 
     assert.equal(snapshot.day, claimed.claimed_at.slice(0, 10));
 });
 
-test('a cycle refused by a malformed store builds no batch, approves nothing and publishes the refusal', async () => {
+test('a malformed store stops the cycle before a batch, an approval or an export', async () => {
     resetStop();
     resetClaims();
     fs.rmSync(exportsDir, { recursive: true, force: true });
@@ -878,34 +878,22 @@ test('a cycle refused by a malformed store builds no batch, approves nothing and
     assert.deepEqual(exportFiles(), [], 'no export file was written for a batch with no claim to record');
     assert.equal(readEvents()[0].status, 'VERIFIED', 'the row is still unpaid');
 
-    // The cycle stopped before the batch was built, so the refusal names no
-    // batch: nothing was approved to be recorded against one.
+    // Reconciliation refused before any batch was built, so the failure names
+    // the claims phase and no batch: nothing was approved to be recorded.
     const failure = readSettlementBlocks(process.cwd(), { env: process.env }).records
-        .filter(entry => entry.outcome === 'daemon_error' && /evt-malformed-1|PAYOUT_CLAIM_STORE_UNWRITABLE/.test(entry.error ?? ''))
+        .filter(entry => entry.outcome === 'daemon_error' && /PAYOUT_CLAIM_STORE_MALFORMED/.test(entry.error ?? ''))
         .at(-1);
-    assert.match(failure?.error ?? '', /PAYOUT_CLAIM_STORE_UNWRITABLE/);
-    assert.equal(failure?.phase, 'batch');
+    assert.match(failure?.error ?? '', /PAYOUT_CLAIM_STORE_MALFORMED/);
+    assert.equal(failure?.phase, 'claims');
 
     const health = daemon.getDaemonHealth();
     assert.equal(health.payout_claims.writable, false);
     assert.ok(health.payout_claims.integrity.some(problem => problem.kind === 'duplicate_batch_id'));
-    assert.equal(health.payout_claims.last_write_refusal.reason, 'claim_store_malformed');
-    assert.equal(health.payout_claims.last_write_refusal.phase, 'preflight');
-    assert.equal(health.payout_claims.last_write_refusal.batch_id, null);
-    assert.equal(health.payout_claims.last_write_refusal.path, claimStore);
 
-    // The snapshot carries the same refusal, so the audit can report the stopped
-    // payout without reading this process's stderr.
-    const snapshot = JSON.parse(fs.readFileSync(path.join(path.dirname(claimStore), 'daemon-health.json'), 'utf8'));
-    assert.equal(snapshot.payout_claim_write_refusal.reason, 'claim_store_malformed');
-    assert.equal(snapshot.payout_claim_write_refusal.phase, 'preflight');
-    assert.equal(snapshot.payout_claim_write_refusal.batch_id, null);
-
-    // A repaired store closes the signal: the refusal names a live state, not history.
+    // A repaired store is writable again.
     writeClaims([closed]);
     const repaired = daemon.getDaemonHealth();
     assert.equal(repaired.payout_claims.writable, true);
-    assert.equal(repaired.payout_claims.last_write_refusal, null);
 });
 
 test('a locked claim store stops the cycle before a batch is built or approved', async () => {
@@ -3258,4 +3246,93 @@ test('a lock that never frees is reported after the last attempt', async () => {
     assert.equal(result.reason, 'record_locked');
     assert.equal(result.allowed, false);
     assert.equal(calls, 3, 'the retry has a bound');
+});
+
+// ============================================================================
+// MALFORMED CLAIM STORE READERS
+// ============================================================================
+
+/**
+ * A store the writers refuse: one batch id recorded twice, and closed with a
+ * provider batch so every reader below would otherwise have something to do.
+ */
+function writeMalformedClaims(overrides = {}) {
+    const record = claimRecord({ status: 'closed', execution: { provider_batch_id: 'PB-1' }, ...overrides });
+    writeClaims([record, { ...record }]);
+}
+
+test('auto-approved totals are unknown, not zero, for a malformed claim store', () => {
+    resetClaims();
+    writeMalformedClaims();
+
+    assert.throws(
+        () => daemon.readAutoApprovedTotals('CYCLE_TEST', new Date().toISOString().slice(0, 10), new Date().toISOString()),
+        /auto-approved totals are unknown: the payout claim store is malformed/
+    );
+});
+
+test('claim reconciliation blocks on a malformed store instead of reading it as empty', async () => {
+    resetClaims();
+    writeMalformedClaims();
+
+    const result = await daemon.reconcilePayoutClaims();
+
+    assert.equal(result.blocked, true);
+    assert.match(result.reason, /PAYOUT_CLAIM_STORE_MALFORMED/);
+    assert.equal(result.claimedEventIds.size, 0, 'no rows are withheld from or paid by an unknown store');
+});
+
+test('the provider return check skips a malformed store instead of reading it as empty', async () => {
+    resetClaims();
+    writeMalformedClaims();
+    let fetched = 0;
+
+    const result = await daemon.reconcileReturnedPayouts({
+        fetchDetails: async () => {
+            fetched += 1;
+            return { batch_header: { batch_status: 'SUCCESS' }, items: [] };
+        }
+    });
+
+    assert.deepEqual(result, { reopened: [], errors: [], unreadable: [] });
+    assert.equal(fetched, 0, 'nothing is read from the provider for an unknown store');
+});
+
+test('ledger reconciliation reports a malformed store as unknown and reads no provider', async () => {
+    resetClaims();
+    writeMalformedClaims();
+    let fetched = 0;
+
+    const result = await daemon.reconcileSettlementLedger({
+        fetchDetails: async () => {
+            fetched += 1;
+            throw new Error('unexpected provider read');
+        }
+    });
+
+    assert.equal(fetched, 0);
+    assert.equal(result.unreadable, true);
+    assert.match(result.errors[0], /SETTLEMENT_LEDGER_RECONCILE_MALFORMED/);
+});
+
+test('confirming or releasing an export refuses a malformed claim store', async () => {
+    resetClaims();
+    writeMalformedClaims();
+    const before = fs.readFileSync(claimStore, 'utf8');
+
+    await assert.rejects(daemon.confirmExportedBatch(claimRecord().batch_id), /PAYOUT_CLAIM_STORE_MALFORMED/);
+    await assert.rejects(daemon.resolveExportedBatch(claimRecord().batch_id), /PAYOUT_CLAIM_STORE_MALFORMED/);
+    assert.equal(fs.readFileSync(claimStore, 'utf8'), before, 'the malformed store was not rewritten');
+});
+
+test('opening a settlement cycle refuses to rebuild a budget from a malformed store', () => {
+    resetClaims();
+    fs.rmSync(settlementCyclePath(process.cwd()), { force: true });
+    writeMalformedClaims();
+
+    assert.throws(
+        () => openSettlementCycle(process.cwd(), { intervalMs: 60_000 }),
+        /payout claim store is malformed/
+    );
+    assert.equal(fs.existsSync(settlementCyclePath(process.cwd())), false, 'no cycle record is written');
 });

@@ -50,6 +50,7 @@ import {
   autoApprovedTotals as claimAutoApprovedTotals,
   claimPayoutBatch,
   claimedRevenueEventIds,
+  claimStoreUnwritable,
   claimSettlementCyclePayouts,
   completeSettlementCycle,
   confirmPayoutBatch,
@@ -753,6 +754,14 @@ function reportSettlementFailure(error, meta) {
  * written before the field existed carry no cycle id and cannot be attributed
  * to a cycle; they still count against the day.
  */
+/** The first problems in a malformed claim store, for a refusal message. */
+function claimStoreProblemText(integrity) {
+  return (Array.isArray(integrity) ? integrity : [])
+    .slice(0, 4)
+    .map(problem => problem?.detail ?? problem?.kind ?? 'unknown problem')
+    .join('; ');
+}
+
 function readAutoApprovedTotals(cycleId, day, since) {
   const store = readPayoutClaims(process.cwd());
   if (store.error) {
@@ -760,6 +769,14 @@ function readAutoApprovedTotals(cycleId, day, since) {
     // store; a read that fails here is reported as the cycle failure it is,
     // never as an empty day that approves everything.
     throw new Error(`the auto-approved totals are unknown: the payout claims could not be read (${store.error})`);
+  }
+  if (claimStoreUnwritable(store)) {
+    // A malformed store may be missing the very approvals this budget counts,
+    // so reading what parsed would under-count and approve past the cap.
+    throw new Error(
+      'the auto-approved totals are unknown: the payout claim store is malformed ' +
+      `(${claimStoreProblemText(store.integrity)})`
+    );
   }
   // The counting itself is shared with the audit, which checks the published
   // budget against the same claims; two definitions would let them disagree.
@@ -1232,11 +1249,14 @@ function revenueRowAccountedFor(row) {
  */
 async function reconcilePayoutClaims() {
   const store = readPayoutClaims(process.cwd());
-  if (store.error) {
-    const message =
-      `PAYOUT_CLAIM_STORE_UNREADABLE: ${store.error}; refusing to pay while it is unknown whether a payout is in flight`;
+  if (store.error || claimStoreUnwritable(store)) {
+    const problem = store.error
+      ? `PAYOUT_CLAIM_STORE_UNREADABLE: ${store.error}`
+      : `PAYOUT_CLAIM_STORE_MALFORMED: the store holds records this code cannot trust (${claimStoreProblemText(store.integrity)})`;
+    const message = `${problem}; refusing to pay while it is unknown whether a payout is in flight`;
     console.error(`❌ ${message}`);
-    process.stderr.write(`FINDING PAYOUT_CLAIM_STORE_UNREADABLE [critical] ${message}\n`);
+    const finding = store.error ? 'PAYOUT_CLAIM_STORE_UNREADABLE' : 'PAYOUT_CLAIM_STORE_MALFORMED';
+    process.stderr.write(`FINDING ${finding} [critical] ${message}\n`);
     state.addError(new Error(message));
     return { blocked: true, reason: message, claimedEventIds: new Set() };
   }
@@ -1404,9 +1424,10 @@ const PAYOUT_RETURN_RECHECK_MS = (() => {
  */
 export async function reconcileReturnedPayouts({ fetchDetails = getPayoutBatchDetails } = {}) {
   const store = readPayoutClaims(process.cwd());
-  // An unreadable store is already fatal in reconcilePayoutClaims, which runs
-  // before this; there is nothing to check and nothing may be paid from it.
-  if (store.error) return { reopened: [], errors: [], unreadable: [] };
+  // An unreadable or malformed store is already fatal in reconcilePayoutClaims,
+  // which runs before this; a claim this reader cannot parse is not a claim it
+  // may skip, so there is nothing to check and nothing may be paid from it.
+  if (store.error || claimStoreUnwritable(store)) return { reopened: [], errors: [], unreadable: [] };
 
   const now = Date.now();
   const candidates = store.claims.filter(claim => {
@@ -1599,10 +1620,13 @@ export async function reconcileSettlementLedger({ fetchDetails = getPayoutBatchD
   const drifts = [];
   const errors = [];
   const checked = [];
-  if (store?.error) {
-    const message = `SETTLEMENT_LEDGER_RECONCILE_UNREADABLE: ${store.error}`;
+  if (store?.error || claimStoreUnwritable(store)) {
+    const message = store?.error
+      ? `SETTLEMENT_LEDGER_RECONCILE_UNREADABLE: ${store.error}`
+      : `SETTLEMENT_LEDGER_RECONCILE_MALFORMED: the payout claim store holds records this code cannot trust (${claimStoreProblemText(store.integrity)})`;
+    const finding = store?.error ? 'SETTLEMENT_LEDGER_RECONCILE_UNREADABLE' : 'SETTLEMENT_LEDGER_RECONCILE_MALFORMED';
     console.error(`❌ ${message}`);
-    process.stderr.write(`FINDING SETTLEMENT_LEDGER_RECONCILE_UNREADABLE [critical] ${message}\n`);
+    process.stderr.write(`FINDING ${finding} [critical] ${message}\n`);
     state.addError(new Error(message));
     return { drifts, errors: [message], checked, unreadable: true };
   }
@@ -2582,6 +2606,12 @@ function rowPaidOut(row) {
 async function confirmExportedBatch(batchId, { by = 'operator', note = null } = {}) {
   const store = readPayoutClaims(process.cwd());
   if (store.error) throw new Error(`PAYOUT_CLAIM_STORE_UNREADABLE: ${store.error}`);
+  if (claimStoreUnwritable(store)) {
+    throw new Error(
+      `PAYOUT_CLAIM_STORE_MALFORMED: ${claimStoreProblemText(store.integrity)}; ` +
+      'refusing to confirm a batch from a store this code cannot read cleanly'
+    );
+  }
 
   const id = String(batchId ?? '').trim();
   const claim = store.claims.find(record => String(record?.batch_id ?? '') === id);
@@ -2769,6 +2799,12 @@ async function confirmExportedBatch(batchId, { by = 'operator', note = null } = 
 async function resolveExportedBatch(batchId, { by = 'operator', note = null } = {}) {
   const store = readPayoutClaims(process.cwd());
   if (store.error) throw new Error(`PAYOUT_CLAIM_STORE_UNREADABLE: ${store.error}`);
+  if (claimStoreUnwritable(store)) {
+    throw new Error(
+      `PAYOUT_CLAIM_STORE_MALFORMED: ${claimStoreProblemText(store.integrity)}; ` +
+      'refusing to release a batch from a store this code cannot read cleanly'
+    );
+  }
 
   const id = String(batchId ?? '').trim();
   const claim = store.claims.find(record => String(record?.batch_id ?? '') === id);
@@ -3398,7 +3434,7 @@ export async function writeOffReturnedRow(eventId, { by = 'operator', note = nul
  * Confirms that an exported (manual CSV) batch was paid, marking its rows
  * `paid_out`. The only way an exported row stops being `export_ready`.
  */
-export { confirmExportedBatch, createPayoutBatch, resolveExportedBatch };
+export { confirmExportedBatch, createPayoutBatch, readAutoApprovedTotals, reconcilePayoutClaims, resolveExportedBatch };
 
 export async function triggerManualSettlement() {
   const latch = emergencyStopState();

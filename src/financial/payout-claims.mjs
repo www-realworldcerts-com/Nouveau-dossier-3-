@@ -432,6 +432,16 @@ export function openSettlementCycle(root = process.cwd(), { env = process.env, i
                 `(${store.error}); no cycle budget can be established`
             );
         }
+        if (claimStoreUnwritable(store)) {
+            // A malformed store can hide the approvals a rebuilt budget counts;
+            // reading what parsed would start the cycle under its cap.
+            throw new Error(
+                `the settlement cycle record at ${read.path} ` +
+                `${read.error ? `cannot be read (${read.error})` : 'is missing'} and the payout claim store is malformed ` +
+                `(${store.integrity.slice(0, 4).map(problem => problem.detail ?? problem.kind).join('; ')}); ` +
+                'no cycle budget can be established'
+            );
+        }
         const earliestMs = earliestAutoApprovedClaimAt(store.claims ?? [], at.getTime() - durationMs, at.getTime());
         // Only an approval whose window is still open is adopted. One older than
         // an interval means a new cycle is legitimate, and nothing is reset: the

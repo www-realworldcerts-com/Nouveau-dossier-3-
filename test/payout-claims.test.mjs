@@ -17,6 +17,8 @@ import {
     readPayoutClaims,
     readSettlementCycle,
     recordPayoutOutcome,
+    recordPayoutReturn,
+    recordPayoutReturnCheck,
     releaseSettlementCyclePayouts,
     releasedPayoutAttempts,
     resolvePayoutClaim
@@ -172,19 +174,25 @@ test('a second paid confirmation for the same id is refused', t => {
     recordPayoutOutcome('/root', claim().batch_id, { status: PAYOUT_CLAIM_CLOSED, error: null }, { env });
     assert.equal(confirmPayoutBatch('/root', claim().batch_id, { by: 'owner' }, { env }).confirmed, true);
 
-    // Even if an older store holds a second record for the id, the paid one wins.
+    // An older store can hold two records for the id, one of them already paid.
+    // That store is malformed and cannot be rewritten: the paid one wins, but only
+    // by refusing the write outright, so the duplicate is reported instead of
+    // dropped by a rewrite.
     const { claims } = readPayoutClaims('/root', { env });
-    fs.writeFileSync(file, JSON.stringify({
+    const duplicated = JSON.stringify({
         version: 1,
         claims: [
             { ...claims[0], resolution: null },
             claims[0]
         ]
-    }, null, 2));
+    }, null, 2);
+    fs.writeFileSync(file, duplicated);
 
     const second = confirmPayoutBatch('/root', claim().batch_id, {}, { env });
     assert.equal(second.confirmed, false);
-    assert.equal(second.reason, 'already_confirmed');
+    assert.equal(second.reason, 'claim_store_malformed');
+    assert.equal(second.integrity.some(problem => problem.kind === 'duplicate_batch_id'), true);
+    assert.equal(fs.readFileSync(file, 'utf8'), duplicated, 'the duplicate record was not dropped');
 });
 
 test('only a released attempt moves the next attempt number', t => {
@@ -342,6 +350,43 @@ test('a released payout-run key lets the same cycle be claimed again', t => {
     const record = readSettlementCycle(root, { env }).cycle;
     assert.equal(record.payout_run_released_key, 'run-A');
     assert.equal(record.payout_run_release_reason, 'cycle_failed');
+});
+
+test('a store that parsed but is malformed is refused, not overwritten', t => {
+    const { file, env } = tempStore(t);
+    const closed = {
+        batch_id: 'BATCH_PAYONEER_0123456789abcdef01234567',
+        rail: 'PAYONEER',
+        revenue_event_ids: ['rev-1'],
+        amount: 19,
+        currency: 'USD',
+        status: 'closed',
+        claimed_at: '2026-01-01T00:00:00.000Z',
+        closed_at: '2026-01-01T00:05:00.000Z',
+        execution: { method: 'manual_csv', export_filename: 'payoneer_x.csv' },
+        error: null
+    };
+    // A duplicate batch id is exactly the record the store must never lose: one
+    // id would cover two payments. Every writer patches the whole array it read,
+    // so rewriting this store would drop the copy and hide the problem.
+    const original = `${JSON.stringify({ version: 1, claims: [closed, closed] }, null, 2)}\n`;
+    fs.writeFileSync(file, original);
+
+    const id = closed.batch_id;
+    const refusals = [
+        ['claimPayoutBatch', claimPayoutBatch('/root', claim({ batch_id: 'BATCH_PAYONEER_aaaaaaaaaaaaaaaaaaaaaaaa', revenue_event_ids: ['rev-9'] }), { env })],
+        ['recordPayoutOutcome', recordPayoutOutcome('/root', id, { status: 'executed' }, { env })],
+        ['confirmPayoutBatch', confirmPayoutBatch('/root', id, { by: 'ops' }, { env })],
+        ['recordPayoutReturnCheck', recordPayoutReturnCheck('/root', id, { outcome: 'paid' }, { env })],
+        ['recordPayoutReturn', recordPayoutReturn('/root', id, { statuses: ['returned'] }, { env })],
+        ['resolvePayoutClaim', resolvePayoutClaim('/root', id, { note: 'never sent' }, { env })]
+    ];
+    for (const [name, result] of refusals) {
+        assert.equal(result.reason, 'claim_store_malformed', `${name} wrote to a malformed store`);
+        assert.equal(result.integrity.some(problem => problem.kind === 'duplicate_batch_id'), true, `${name} did not report why`);
+        assert.equal(result.claimed ?? result.recorded ?? result.confirmed ?? result.resolved, false);
+    }
+    assert.equal(fs.readFileSync(file, 'utf8'), original, 'a refused write changed the store');
 });
 
 test('a released key is cleared from every name a reader may use', t => {

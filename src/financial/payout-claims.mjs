@@ -1171,6 +1171,23 @@ function savePayoutClaims(file, claims) {
 }
 
 /**
+ * Whether a store that parsed is nonetheless unsafe to rewrite.
+ *
+ * The writers patch the whole array they read: they spread the existing claims
+ * back out and write the result, so a record the reader could not interpret — a
+ * duplicated batch id, a status no lifecycle writes, a claim with no amount —
+ * would be overwritten by a store that suddenly reads as well-formed. The
+ * malformed store must stop the write (and be reported), not be repaired by it:
+ * the record it lost may be money still in flight.
+ *
+ * A missing store has `integrity: null` and is writable; only a parsed store
+ * with problems is refused.
+ */
+function claimStoreUnwritable(store) {
+    return Array.isArray(store.integrity) && store.integrity.length > 0;
+}
+
+/**
  * Record that this batch is about to be paid. Refuses when the batch id or any
  * of its rows is already claimed: that is the case a retry would double-pay.
  */
@@ -1185,6 +1202,11 @@ export function claimPayoutBatch(root = process.cwd(), claim = {}, { env = proce
         if (store.error) {
             // An unreadable store cannot prove this batch is new, so it is not paid.
             return { claimed: false, reason: 'claim_store_unreadable', error: store.error };
+        }
+        if (claimStoreUnwritable(store)) {
+            // The store parsed but holds records this code cannot trust; writing
+            // would replace them with a well-formed store that lost them.
+            return { claimed: false, reason: 'claim_store_malformed', integrity: store.integrity };
         }
 
         const ids = new Set((claim.revenue_event_ids ?? []).map(id => String(id)).filter(Boolean));
@@ -1232,6 +1254,9 @@ export function recordPayoutOutcome(root = process.cwd(), batchId = '', { status
     try {
         const store = readPayoutClaims(root, { env });
         if (store.error) return { recorded: false, reason: 'claim_store_unreadable', error: store.error };
+        if (claimStoreUnwritable(store)) {
+            return { recorded: false, reason: 'claim_store_malformed', integrity: store.integrity };
+        }
 
         const id = String(batchId ?? '').trim();
         const existing = store.claims.find(claim => String(claim?.batch_id ?? '') === id);
@@ -1268,6 +1293,9 @@ export function confirmPayoutBatch(root = process.cwd(), batchId = '', { by = nu
     try {
         const store = readPayoutClaims(root, { env });
         if (store.error) return { confirmed: false, reason: 'claim_store_unreadable', error: store.error };
+        if (claimStoreUnwritable(store)) {
+            return { confirmed: false, reason: 'claim_store_malformed', integrity: store.integrity };
+        }
 
         const id = String(batchId ?? '').trim();
         const existing = store.claims.find(claim => String(claim?.batch_id ?? '') === id);
@@ -1332,6 +1360,9 @@ export function recordPayoutReturnCheck(root = process.cwd(), batchId = '', {
     try {
         const store = readPayoutClaims(root, { env });
         if (store.error) return { recorded: false, reason: 'claim_store_unreadable', error: store.error };
+        if (claimStoreUnwritable(store)) {
+            return { recorded: false, reason: 'claim_store_malformed', integrity: store.integrity };
+        }
 
         const id = String(batchId ?? '').trim();
         const existing = store.claims.find(claim => String(claim?.batch_id ?? '') === id);
@@ -1366,6 +1397,9 @@ export function recordPayoutReturn(root = process.cwd(), batchId = '', {
     try {
         const store = readPayoutClaims(root, { env });
         if (store.error) return { recorded: false, reason: 'claim_store_unreadable', error: store.error };
+        if (claimStoreUnwritable(store)) {
+            return { recorded: false, reason: 'claim_store_malformed', integrity: store.integrity };
+        }
 
         const id = String(batchId ?? '').trim();
         const existing = store.claims.find(claim => String(claim?.batch_id ?? '') === id);
@@ -1427,6 +1461,9 @@ export function resolvePayoutClaim(root = process.cwd(), batchId = '', { note = 
     try {
         const store = readPayoutClaims(root, { env });
         if (store.error) return { resolved: false, reason: 'claim_store_unreadable', error: store.error };
+        if (claimStoreUnwritable(store)) {
+            return { resolved: false, reason: 'claim_store_malformed', integrity: store.integrity };
+        }
 
         const id = String(batchId ?? '').trim();
         const existing = store.claims.find(claim => String(claim?.batch_id ?? '') === id);

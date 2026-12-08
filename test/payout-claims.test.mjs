@@ -14,6 +14,7 @@ import {
     confirmPayoutBatch,
     openPayoutClaims,
     openSettlementCycle,
+    preflightPayoutClaimStore,
     readPayoutClaims,
     readSettlementCycle,
     recordPayoutOutcome,
@@ -410,6 +411,31 @@ test('a store that parsed but is malformed is refused, not overwritten', t => {
         assert.equal(result.claimed ?? result.recorded ?? result.confirmed ?? result.resolved, false);
     }
     assert.equal(fs.readFileSync(file, 'utf8'), original, 'a refused write changed the store');
+});
+
+test('the claim-store preflight reports a malformed store instead of writing it', t => {
+    const { file, env } = tempStore(t);
+    const closed = {
+        batch_id: 'BATCH_PAYONEER_0123456789abcdef01234567',
+        rail: 'PAYONEER',
+        revenue_event_ids: ['rev-1'],
+        amount: 19,
+        currency: 'USD',
+        status: 'closed',
+        claimed_at: '2026-01-01T00:00:00.000Z',
+        closed_at: '2026-01-01T00:05:00.000Z',
+        execution: { method: 'manual_csv', export_filename: 'payoneer_x.csv' },
+        error: null
+    };
+    const original = `${JSON.stringify({ version: 1, claims: [closed, closed] }, null, 2)}\n`;
+    fs.writeFileSync(file, original);
+
+    const preflight = preflightPayoutClaimStore('/root', { env });
+    assert.equal(preflight.writable, false);
+    assert.equal(preflight.reason, 'claim_store_malformed');
+    assert.equal(preflight.integrity.some(problem => problem.kind === 'duplicate_batch_id'), true);
+    assert.equal(preflight.path, file);
+    assert.equal(fs.readFileSync(file, 'utf8'), original, 'the preflight changed the store');
 });
 
 test('a released key is cleared from every name a reader may use', t => {

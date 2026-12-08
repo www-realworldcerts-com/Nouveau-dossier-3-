@@ -407,7 +407,7 @@ const CREDENTIAL_META = {
     PAYPAL_MODE: { entrypoint: 'src/paypal-api.mjs / src/paypal-webhook-server.mjs', template: 'env.production.template' },
     SWARM_LIVE: { entrypoint: 'src/authority.mjs (enforceAuthorityProtocol)', template: 'env.production.template' },
     NO_PLATFORM_WALLET: { entrypoint: 'src/authority.mjs (enforceAuthorityProtocol)', template: 'env.production.template' },
-    'OWNER_PAYPAL_EMAIL (or OWNER_PAYONEER_ID / OWNER_BANK_ACCOUNT)': { entrypoint: 'src/owner-directive.mjs / src/policy/owner-settlement.mjs', template: 'env.production.template' },
+    OWNER_PAYPAL_EMAIL: { entrypoint: 'src/owner-directive.mjs / src/policy/owner-settlement.mjs', template: 'env.production.template' },
     OWNER_PAYONEER_ID: { entrypoint: 'src/owner-directive.mjs', template: 'env.production.template' },
     OWNER_BANK_ACCOUNT: { entrypoint: 'src/owner-directive.mjs', template: 'env.real-revenue.template' },
     BASE44_OFFLINE: { entrypoint: 'src/base44-client.mjs', template: 'env.production.template (add if missing)' },
@@ -422,18 +422,18 @@ const CREDENTIAL_META = {
     FULFILLMENT_ACCESS_LINK_ENABLED: { entrypoint: 'src/financial/fulfillment-service.mjs', template: 'env.production.template (add if missing)' },
     CHECKOUT_INTENTS_URL: { entrypoint: 'src/sales/intent-store.mjs', template: 'env.production.template (add if missing)' },
     PAYPAL_WEBHOOK_ID: { entrypoint: 'src/real/psp/webhook-registry.mjs / src/paypal-webhook-server.mjs', template: 'env.production.template (add if missing)' },
-    PAYOUT_CLAIM_STORE: { entrypoint: 'src/financial/payout-claims.mjs (assessPayoutClaimStoreStorage)', template: 'env.production.template (add if missing)' },
-    SETTLEMENT_LEDGER_PATH: { entrypoint: 'src/financial/payout-ledger.mjs (loadPayoutLedger)', template: 'env.production.template (add if missing)' }
+    PAYOUT_CLAIM_STORE: { entrypoint: 'src/financial/payout-claims.mjs (assessPayoutClaimStoreStorage)', template: 'env.production.template (add if missing)' }
 };
 
 function credentialKey(raw) {
-    return String(raw).split(/[=\s(]/)[0].trim();
+    return String(raw).match(/^[A-Za-z_][A-Za-z0-9_]*/)?.[0] ?? String(raw);
 }
 
 function credentialMeta(raw) {
-    const key = credentialKey(raw);
-    const meta = CREDENTIAL_META[key] || CREDENTIAL_META[raw];
-    return meta || { entrypoint: '(see the failing step above)', template: '(not documented in any template — add it)' };
+    return CREDENTIAL_META[credentialKey(raw)] ?? {
+        entrypoint: '(see the failing step above)',
+        template: '(not documented in any template — add it)'
+    };
 }
 
 const missingCredentials = [];

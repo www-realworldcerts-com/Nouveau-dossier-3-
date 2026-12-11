@@ -1,5 +1,10 @@
 # Changelog
 
+## 2026-12-11
+
+- A failing swarm preflight or tick now fails the job. Both steps in `swarm-tick.yml` carried `continue-on-error: true`, so a doctor that found a broken credential or a tick that could not earn still produced a green run, and only the later sentinel could say otherwise. The two steps now report their own failure, so a red run means the loop is broken rather than merely reported.
+- `env.production.template` no longer carries the owner's real payout identifiers as defaults. It shipped the Payoneer ID, the account number and the Moroccan RIB as ordinary values, so any copy of the template was a copy of the payout details, and a deployment that set nothing still looked configured. The live values are now `YOUR_PAYONEER_ID`, `YOUR_ACCOUNT_NUMBER` and `YOUR_RIB`, which the doctor already reads as placeholders; the real values belong in the deployment's environment only.
+
 ## 2026-12-08
 
 - The storefront price audit now checks the prices the shop actually renders, not only the catalog. `src/sales/storefront-price-audit.mjs` compares each rendered price with the catalog entry for the same product and flags a price derived from the product slug, and `scripts/audit-storefront-pricing.mjs` reports both as `rendered_price_matches_catalog` and `slug_derived_price`; a slug-derived price is a guess that survives review because it looks like a price. `test/storefront-price-audit.test.mjs` covers a match, a mismatch and a slug-derived figure.

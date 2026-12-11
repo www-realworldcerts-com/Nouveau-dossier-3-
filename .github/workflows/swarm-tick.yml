@@ -37,7 +37,6 @@ jobs:
         run: npm ci --no-audit --no-fund
 
       - name: Preflight (doctor)
-        continue-on-error: true
         env: &swarm_env
           SWARM_LIVE: ${{ secrets.SWARM_LIVE }}
           BASE44_APP_ID: ${{ secrets.BASE44_APP_ID }}
@@ -59,7 +58,6 @@ jobs:
         run: node scripts/doctor-money.mjs --deployed-checkout-gate
 
       - name: Tick
-        continue-on-error: true
         env: *swarm_env
         run: node scripts/swarm-tick.mjs
 

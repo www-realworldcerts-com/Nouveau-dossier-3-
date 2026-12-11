@@ -2,7 +2,7 @@
 
 ## 2026-12-11
 
-- A failing swarm preflight or tick now fails the job. Both steps in `swarm-tick.yml` carried `continue-on-error: true`, so a doctor that found a broken credential or a tick that could not earn still produced a green run, and only the later sentinel could say otherwise. The two steps now report their own failure, so a red run means the loop is broken rather than merely reported.
+- A failing swarm step now fails the job without hiding the steps after it. Each step in `swarm-tick.yml` keeps `continue-on-error: true`, so a failed preflight no longer skips the tick, the liveness check or the sentinel, which is when their output matters most. A final step reads every step's outcome and fails the run if any did not succeed, so a red run means a broken loop and names the broken step.
 - `env.production.template` no longer carries the owner's real payout identifiers as defaults. It shipped the Payoneer ID, the account number and the Moroccan RIB as ordinary values, so any copy of the template was a copy of the payout details, and a deployment that set nothing still looked configured. The live values are now `YOUR_PAYONEER_ID`, `YOUR_ACCOUNT_NUMBER` and `YOUR_RIB`, which the doctor already reads as placeholders; the real values belong in the deployment's environment only.
 
 ## 2026-12-08

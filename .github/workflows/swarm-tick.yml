@@ -36,7 +36,13 @@ jobs:
       - name: Install dependencies
         run: npm ci --no-audit --no-fund
 
+      # Every step below is allowed to fail so the ones after it still run: a
+      # failed preflight is exactly when the tick, the liveness check and the
+      # sentinel have something to say. The last step then fails the run if any
+      # of them failed, so a red run still means a broken loop.
       - name: Preflight (doctor)
+        id: doctor
+        continue-on-error: true
         env: &swarm_env
           SWARM_LIVE: ${{ secrets.SWARM_LIVE }}
           BASE44_APP_ID: ${{ secrets.BASE44_APP_ID }}
@@ -48,6 +54,8 @@ jobs:
         run: node scripts/swarm-doctor.mjs
 
       - name: Checkout gate
+        id: gate
+        continue-on-error: true
         # A blocked checkout gate answers 503 on every order, so the storefront
         # takes no money while the loop still looks alive. The runner's own env
         # is not the deployment's, so this asks the deployed /health instead.
@@ -58,10 +66,14 @@ jobs:
         run: node scripts/doctor-money.mjs --deployed-checkout-gate
 
       - name: Tick
+        id: tick
+        continue-on-error: true
         env: *swarm_env
         run: node scripts/swarm-tick.mjs
 
       - name: Verify the loop is alive
+        id: verify
+        continue-on-error: true
         # Fails only when nothing has ticked for 90 minutes, i.e. the scheduler
         # itself is broken. A tick that ran but is blocked by missing config
         # leaves a fresh heartbeat and stays visible through the doctor step.
@@ -69,6 +81,8 @@ jobs:
         run: node scripts/swarm-tick.mjs --check-only --max-silence-min 90
 
       - name: Silent-failure sentinel (faillite silencieuse)
+        id: sentinel
+        continue-on-error: true
         # A fresh heartbeat that cannot earn is still a silent failure. This
         # audit fails the run for high/critical findings and records the
         # incident, redress plan and mitigations. Set the repository variable
@@ -101,6 +115,33 @@ jobs:
             args+=(--shopify-price-drift)
           fi
           node scripts/silent-failure.mjs "${args[@]}"
+
+      - name: Fail the run on any failed step
+        # continue-on-error keeps the later steps running but hides the failure
+        # from the job result. This step reads the outcome of each one and fails
+        # the run if any did not succeed, so a green run still means a healthy
+        # loop and a red one names what broke.
+        if: always()
+        env:
+          DOCTOR: ${{ steps.doctor.outcome }}
+          GATE: ${{ steps.gate.outcome }}
+          TICK: ${{ steps.tick.outcome }}
+          VERIFY: ${{ steps.verify.outcome }}
+          SENTINEL: ${{ steps.sentinel.outcome }}
+        run: |
+          failed=()
+          [ "$DOCTOR" = failure ] && failed+=("Preflight (doctor)")
+          [ "$GATE" = failure ] && failed+=("Checkout gate")
+          [ "$TICK" = failure ] && failed+=("Tick")
+          [ "$VERIFY" = failure ] && failed+=("Verify the loop is alive")
+          [ "$SENTINEL" = failure ] && failed+=("Silent-failure sentinel")
+          if [ ${#failed[@]} -gt 0 ]; then
+            names=""
+            for name in "${failed[@]}"; do names="${names:+$names, }$name"; done
+            printf '::error::Failed steps: %s\n' "$names"
+            exit 1
+          fi
+          echo "Every step passed."
 
       - name: Upload tick state
         if: always()

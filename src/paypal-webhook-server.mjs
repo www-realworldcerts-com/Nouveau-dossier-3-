@@ -37,6 +37,7 @@ import { addSecurityHeaders, validateRequest, validateAuth } from "./security-mi
 import { escapeHtml, fulfillPaidOrder, verifyAccessToken } from "./financial/fulfillment-service.mjs";
 import { fulfillVerifiedWebhookEvent } from "./financial/webhook-fulfillment.mjs";
 import { loadCourseCatalog, productsFromCatalog, storefrontPricePayload } from "./sales/course-catalog.mjs";
+import { getCheckoutOrderStore } from "./sales/checkout-order-store.mjs";
 import {
   createPriceQuote,
   encodePayPalCustomId,
@@ -2489,6 +2490,27 @@ if (args.check === true || args["config-check"] === true) {
         });
         return;
       }
+      // Write the order before PayPal is called. If the database is configured
+      // and cannot take it, refuse the checkout: a PayPal order with no local
+      // record is exactly the hole the orders table closes.
+      let orderStore = null;
+      try {
+        orderStore = await getCheckoutOrderStore();
+        await orderStore?.beginOrder({
+          quoteId: quote.qid,
+          productId: picked.slug,
+          amountCents: Number(quote.a),
+          currency,
+          requestId
+        });
+      } catch (error) {
+        json(res, 503, {
+          ok: false,
+          code: "ORDER_STORE_UNAVAILABLE",
+          error: `Refusing to create a PayPal order: the order database is not available (${error?.message ?? error}).`
+        });
+        return;
+      }
       let order;
       try {
         ({ order } = await checkoutAttempts.run(
@@ -2536,6 +2558,13 @@ if (args.check === true || args["config-check"] === true) {
           request_id: requestId
         });
         return;
+      }
+      if (orderStore && order?.id) {
+        try {
+          await orderStore.markOrderCreated({ quoteId: quote.qid, providerOrderId: String(order.id) });
+        } catch (error) {
+          process.stderr.write(`order store update failed for quote ${quote.qid}: ${error?.message ?? error}\n`);
+        }
       }
       const approvalUrl = pickApprovalUrl(order);
       json(res, 200, {

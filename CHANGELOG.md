@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026-12-12
+
+- The checkout can now record an order in Postgres before PayPal is called. `db/schema.sql` defines one table, `orders`, with a unique `quote_id` and a unique `provider_order_id`, so a retried request cannot write a second order. `src/data/postgres-store.mjs` loads the `pg` driver only when `DATABASE_URL` is set. `src/sales/checkout-order-store.mjs` connects and applies the schema once. `POST /acp/v1/transactions` writes the order with `beginOrder()` before `createPayPalCheckoutOrder()` and attaches the provider order id with `markOrderCreated()` after; if a database is configured and cannot take the order, the checkout is refused with `503 ORDER_STORE_UNAVAILABLE` instead of creating a PayPal order with no local record. A host without `DATABASE_URL` keeps the JSON path unchanged. Apply the schema with `npm run db:migrate`.
+
 ## 2026-12-11
 
 - A failing swarm step now fails the job without hiding the steps after it. Each step in `swarm-tick.yml` keeps `continue-on-error: true`, so a failed preflight no longer skips the tick, the liveness check or the sentinel, which is when their output matters most. A final step reads every step's outcome and fails the run if any did not succeed, so a red run means a broken loop and names the broken step.

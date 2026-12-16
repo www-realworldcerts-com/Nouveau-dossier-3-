@@ -1,0 +1,105 @@
+<p><strong>SOLIDWORKS Certification — study guide</strong></p>
+<p>This guide covers the core skills that SOLIDWORKS associate and professional exams test: sketching, part features, configurations, assemblies, drawings and basic analysis. Work through one unit at a time and try each step in the software. Commands and exam rules change between releases, so also check the official exam guide for your SOLIDWORKS version.</p>
+
+<p><strong>Unit 1 — Sketches and relations</strong></p>
+<p>A sketch is fully defined when every entity is black. Blue entities are under-defined and still have freedom to move. Dimensions and geometric relations remove that freedom. Common relations are coincident, concentric, tangent, perpendicular, parallel, equal, symmetric, midpoint, fix, pierce and merge points.</p>
+<ul>
+<li>Choose the sketch plane first. Use the origin for the first dimension so the part stays anchored.</li>
+<li>Use centerlines for revolve axes, symmetry and mirror lines. Construction geometry helps the sketch but is ignored by features.</li>
+<li>Trim, extend, offset, convert entities and mirror keep sketches short and stable.</li>
+<li>Remove over-defining relations when the sketch turns red or yellow. A clean sketch has no conflicting or redundant relations.</li>
+</ul>
+<p><strong>Self-check</strong></p>
+<ul>
+<li>Which relation keeps two lines at the same angle to each other? Answer: parallel. A perpendicular relation holds them at 90 degrees.</li>
+<li>What does a black sketch entity mean? Answer: the sketch is fully defined.</li>
+<li>Name two tools that copy existing model edges into a sketch. Answer: convert entities and offset entities.</li>
+</ul>
+
+<p><strong>Unit 2 — Part features and reference geometry</strong></p>
+<p>Boss features add material: extrude, revolve, sweep, loft and boundary. Cut features remove material: extruded cut, revolve cut, swept cut, lofted cut and the Hole Wizard. Modify features change shape: fillet, chamfer, draft, shell, rib and wrap.</p>
+<ul>
+<li>Learn the end conditions: Blind, Through All, Up to Surface, Offset from Surface, Mid Plane and Up to Body. Pick the one that keeps the feature linked to the design intent.</li>
+<li>Reference geometry includes planes, axes, coordinate systems and points. Use it when no existing face gives the right sketch plane or axis.</li>
+<li>Patterns copy features: linear, circular, sketch-driven and mirror. You can skip single instances without deleting the pattern.</li>
+<li>Order matters. Place fillets and shells after the features they depend on, and roll the feature bar back to inspect each step.</li>
+</ul>
+<p><strong>Self-check</strong></p>
+<ul>
+<li>Which end condition extrudes until the feature reaches an existing face? Answer: Up to Surface.</li>
+<li>Which feature makes a thin-walled part from a solid? Answer: shell.</li>
+<li>Why put a fillet after a draft? Answer: the fillet then follows the drafted faces and the result stays stable.</li>
+</ul>
+
+<p><strong>Unit 3 — Configurations and design tables</strong></p>
+<p>Configurations store different states of the same part or assembly: alternate dimensions, suppressed features, different materials and different component choices. A design table is an Excel table that drives several configurations from one place.</p>
+<ul>
+<li>Create a configuration manually, rename it clearly, and set the default configuration.</li>
+<li>Insert a design table and let SOLIDWORKS fill the column headers from the model. Each row becomes a configuration.</li>
+<li>Use configuration-specific dimensions and suppression states. Changes to one configuration do not change the others.</li>
+<li>For assemblies, use configuration-specific mate values to show the same product in different positions.</li>
+</ul>
+<p><strong>Self-check</strong></p>
+<ul>
+<li>What does a design table do? Answer: it creates configurations from rows of parameter values.</li>
+<li>How do you hide a feature in one configuration only? Answer: suppress it in that configuration.</li>
+</ul>
+
+<p><strong>Unit 4 — Assemblies and mates</strong></p>
+<p>An assembly places components and holds them with mates. The first component is normally fixed. Other components are added floating and then positioned.</p>
+<ul>
+<li>Standard mates: coincident, concentric, distance, angle, parallel, perpendicular, tangent, lock and width.</li>
+<li>Advanced mates: limit distance, limit angle, path, cam, gear, screw and slot. They allow controlled motion between parts.</li>
+<li>A concentric mate lets a shaft turn and slide in a hole until another mate stops it. Add a coincident or distance mate to fix its position along the axis.</li>
+<li>Check for over-defined mates when the assembly turns yellow or red. Use interference detection to find parts that occupy the same space.</li>
+<li>Subassemblies keep large designs manageable. Lightweight components speed up loading without changing the mates.</li>
+</ul>
+<p><strong>Self-check</strong></p>
+<ul>
+<li>Which mate allows only rotation around a common axis? Answer: concentric, when paired with a mate that stops axial motion.</li>
+<li>Which tool finds overlapping volumes between parts? Answer: interference detection.</li>
+</ul>
+
+<p><strong>Unit 5 — Drawings and annotations</strong></p>
+<p>Drawings present the model on sheets. A drawing template supplies the sheet format, units and standards.</p>
+<ul>
+<li>View types: model views, projected views, auxiliary views, section views, detail views, broken-out sections, crop views and alternate position views.</li>
+<li>Annotations include dimensions, geometric tolerance, datum features, surface finish symbols, weld symbols, balloons and a bill of materials.</li>
+<li>Link dimensions to the model so they update when the model changes. Avoid typing over driven dimensions.</li>
+<li>Set the sheet scale and view scale on purpose. Check that the bill of materials matches the assembly components.</li>
+</ul>
+<p><strong>Self-check</strong></p>
+<ul>
+<li>Which view shows the inside of a part along a cutting plane? Answer: a section view.</li>
+<li>Which annotation lists the parts in an assembly? Answer: the bill of materials.</li>
+</ul>
+
+<p><strong>Unit 6 — Mass properties and simulation basics</strong></p>
+<p>Every model needs the right material before mass properties have meaning. Material sets density, and in simulation it also sets yield strength and elastic modulus.</p>
+<ul>
+<li>Use the Measure tool for distances, angles and volume. Use Mass Properties for mass, center of mass and moments of inertia.</li>
+<li>In linear static simulation, apply fixtures to represent supports, loads to represent forces, and a mesh to divide the model.</li>
+<li>Judge results by the factor of safety, the stress plot and the displacement plot. Check that the mesh is fine enough at high-stress corners.</li>
+<li>Linear static analysis assumes small deformation and linear material behavior. Treat results near yield or in buckling cases with care.</li>
+</ul>
+<p><strong>Self-check</strong></p>
+<ul>
+<li>What must you assign before mass properties are accurate? Answer: the material.</li>
+<li>What do fixtures represent in a static study? Answer: the supports that hold the part in place.</li>
+</ul>
+
+<p><strong>Study plan</strong></p>
+<ol>
+<li>Work in the software for each unit. Reading the steps is not enough.</li>
+<li>Build one small model per unit without following a tutorial, then compare your steps with the guide.</li>
+<li>Time yourself on a practice modeling task. Note where you lose time, such as sketching planes or choosing end conditions.</li>
+<li>On the day before the exam, review the end conditions, mate types and drawing view names.</li>
+</ol>
+
+<p><strong>Exam-day checklist</strong></p>
+<ul>
+<li>Read each question fully. Several questions ask for the best or first step, not only a correct tool.</li>
+<li>Check the units, the material and the configuration named in the question.</li>
+<li>If a model will not rebuild, read the feature error before changing the sketch.</li>
+<li>Keep time to check that every question has an answer.</li>
+</ul>

@@ -125,7 +125,8 @@ test('the access pass carries the paid course material, not a link to the catalo
   const material = courseMaterialFor('financial-risk-manager-test-bank');
   assert.ok(material, 'the catalog course has no material');
   assert.equal(material.title, 'Financial Risk Manager Test Bank');
-  assert.match(material.html, /<p>Are you preparing/);
+  assert.match(material.html, /Financial Risk Manager Test Bank — study guide/);
+  assert.match(material.html, /Self-check/);
   assert.doesNotMatch(material.html, /https?:\/\//i);
 
   const pass = buildAccessPass({
@@ -136,8 +137,10 @@ test('the access pass carries the paid course material, not a link to the catalo
     materialHtml: material.html
   });
   assert.match(pass.html, /Financial Risk Manager Test Bank/);
-  assert.match(pass.html, /interactive multiple-choice questions/);
-  assert.match(pass.text, /interactive multiple-choice questions/);
+  assert.match(pass.html, /Market, Credit, Operational, and Liquidity Risk Management/);
+  assert.match(pass.html, /Self-check/);
+  assert.match(pass.text, /Study units/);
+  assert.ok(!pass.html.includes('interactive multiple-choice questions'));
   assert.doesNotMatch(pass.html, /\/catalog\//);
   assert.doesNotMatch(pass.html, /https?:\/\//i);
 

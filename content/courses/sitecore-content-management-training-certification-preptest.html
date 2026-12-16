@@ -1,0 +1,119 @@
+<p><strong>Sitecore Content Management Training — study guide</strong></p>
+<p>This guide covers the main ideas that Sitecore content management exams test: items and the content tree, templates, editing tools, presentation, workflow, publishing, security and the media library. Names and screens differ between Sitecore versions, so also check the documentation for the version you use.</p>
+
+<p><strong>Unit 1 — Items, fields and the content tree</strong></p>
+<p>In Sitecore, all content and configuration is stored as items. An item has fields, a template, a parent item and a unique ID. The content tree arranges items in a hierarchy, like folders in a file system.</p>
+<ul>
+<li>Every item has standard fields such as name, display name, template and ID. Content fields come from its template.</li>
+<li>Field types decide how data is entered and stored: single-line text, rich text, image, general link, date, number, checklist, droplink and many more.</li>
+<li>An item ID is a GUID. It stays the same even if the item is moved or renamed, so code should refer to IDs or paths carefully.</li>
+<li>Use the Content Editor to browse the tree and edit fields. Use the search box or the Go to function to jump to an item by ID or path.</li>
+</ul>
+<p><strong>Self-check</strong></p>
+<ul>
+<li>What defines the fields an item can have? Answer: its template.</li>
+<li>Why can moving an item break code that uses a path? Answer: the path changes, while the item ID does not.</li>
+</ul>
+
+<p><strong>Unit 2 — Templates and inheritance</strong></p>
+<p>A template defines a set of fields. Items created from that template get those fields. Templates can inherit fields from base templates, so common fields are defined once and reused.</p>
+<ul>
+<li>Template sections group related fields. A template may have several sections.</li>
+<li>Base templates let a child template inherit all fields from its parents. This keeps shared fields consistent across content types.</li>
+<li>Standard values are default field values for items of a template. They fill new items and can also supply default presentation and insert options.</li>
+<li>If a field value looks inherited and cannot be edited on the item, check the Standard Values item and the template definition.</li>
+</ul>
+<p><strong>Self-check</strong></p>
+<ul>
+<li>Which item supplies default values for new items of a template? Answer: the Standard Values item.</li>
+<li>What is the benefit of base templates? Answer: shared fields are defined once and inherited by child templates.</li>
+</ul>
+
+<p><strong>Unit 3 — Content Editor and Experience Editor</strong></p>
+<p>The Content Editor is a tree-based tool for structure, bulk edits, workflows and publishing. The Experience Editor lets you edit a page in place, with the page layout visible.</p>
+<ul>
+<li>Insert options control which templates a user may add below an item. Set them on the template's Standard Values.</li>
+<li>Item versions let you keep several versions of the same item in the same language. A new version starts from the last version.</li>
+<li>Cloning creates an item linked to a source item; changes to the source flow to clones unless a field is overridden. Duplicating makes an independent copy with no link.</li>
+<li>Check out and lock an item before editing when other editors work on the same tree. Locking prevents two people from overwriting each other.</li>
+<li>Use the Media Library for images, documents and other files. Store files as media items, not in field text.</li>
+</ul>
+<p><strong>Self-check</strong></p>
+<ul>
+<li>Which tool edits a page in place? Answer: the Experience Editor.</li>
+<li>What is the difference between clone and duplicate? Answer: a clone stays linked to the source; a duplicate is independent.</li>
+</ul>
+
+<p><strong>Unit 4 — Presentation: layouts, renderings and placeholders</strong></p>
+<p>Presentation controls how an item appears. A layout defines the page structure. Renderings fill parts of that page. Placeholders are named slots in the layout where renderings are placed.</p>
+<ul>
+<li>A layout is usually a view or page file that contains placeholders. Renderings are components such as a header, a banner or a list.</li>
+<li>A data source points a rendering to an item that holds its content. A banner rendering may read its title and image from a banner item.</li>
+<li>Presentation Details on an item assign the layout and renderings for that item. Device-specific details let you show different layouts for mobile.</li>
+<li>Standard Values can hold the default presentation for a template. When a page looks empty, check its own Presentation Details and its template's Standard Values.</li>
+<li>Placeholder settings control which renderings are allowed in a placeholder.</li>
+</ul>
+<p><strong>Self-check</strong></p>
+<ul>
+<li>Where do renderings go in a layout? Answer: into placeholders.</li>
+<li>What does a data source do? Answer: it gives a rendering the item that holds its content.</li>
+</ul>
+
+<p><strong>Unit 5 — Workflow and publishing</strong></p>
+<p>Workflow controls the states an item moves through before it is approved, such as Draft, Awaiting Approval and Approved. Each state offers commands such as Submit or Approve. Publishing copies an approved item version from the master database to the web database that serves the public site.</p>
+<ul>
+<li>Workflow states and commands are defined on the workflow item. An item enters a workflow through its template's default workflow field.</li>
+<li>Publishing targets: publish an item, a subtree, or the whole site. You can restrict a publish by language and by target database.</li>
+<li>Publishing modes: full publish republishes everything; incremental publish sends only changed items and their related items such as referenced media.</li>
+<li>Publish related items so that linked media and data sources exist on the web database.</li>
+<li>Use the publishing queue and publish restrictions to schedule or limit publishing. Check the Publish tab to see if the item is published and in which languages.</li>
+</ul>
+<p><strong>Self-check</strong></p>
+<ul>
+<li>Which database serves the public website? Answer: the web database.</li>
+<li>What does an incremental publish send? Answer: only changed items and the related items they need.</li>
+</ul>
+
+<p><strong>Unit 6 — Security and roles</strong></p>
+<p>Sitecore security is role-based and item-based. Users get access rights through the roles they belong to. Rights set on an item also flow down to its child items unless a child overrides them.</p>
+<ul>
+<li>Common access rights: read, write, create or insert, delete and administer. Rights can be granted or denied.</li>
+<li>Use the Security Editor to view and set rights on an item. Check the effective rights for a user or role.</li>
+<li>Deny usually wins over allow when the two conflict. Inherited rights from a parent item may explain an unexpected restriction.</li>
+<li>Keep roles small and named by job function. Give administrator rights only to people who need to change configuration.</li>
+</ul>
+<p><strong>Self-check</strong></p>
+<ul>
+<li>How does a user get rights in Sitecore? Answer: through the roles assigned to the user.</li>
+<li>What happens to rights when an item is moved to a new parent? Answer: inherited rights from the new parent apply, and explicit rights on the item remain unless removed.</li>
+</ul>
+
+<p><strong>Unit 7 — Media library and search</strong></p>
+<p>The Media Library stores images, videos, documents and other files as media items in the content tree. Large libraries often use item buckets, which organise many items without a deep folder tree.</p>
+<ul>
+<li>Upload media through the Media Library. Set alt text on images and keep file names clear.</li>
+<li>Media items have fields such as title, alt text and description. Renderings read those fields when they show the media.</li>
+<li>Search indexes let users and code query content quickly. The search engine depends on the Sitecore version and setup, such as Solr or a cloud search service.</li>
+<li>After changing a template or creating many items, rebuild or update the index if search results look out of date.</li>
+</ul>
+<p><strong>Self-check</strong></p>
+<ul>
+<li>How is an image stored in Sitecore? Answer: as a media item in the Media Library.</li>
+<li>Why might new content not appear in search? Answer: the search index has not been updated or rebuilt.</li>
+</ul>
+
+<p><strong>Study plan</strong></p>
+<ol>
+<li>Read one unit, then open a Sitecore environment and find the matching screen or setting.</li>
+<li>Create a small template, an item, a rendering and a data source by hand.</li>
+<li>Use the course questions to test yourself. For each wrong answer, return to its unit.</li>
+<li>On the day before the exam, review the differences between clone and duplicate, full and incremental publish, layout and rendering.</li>
+</ol>
+
+<p><strong>Exam-day checklist</strong></p>
+<ul>
+<li>Read each question fully and note the key word: first, default, inherited, allowed.</li>
+<li>Check whether the question asks about the master database or the web database.</li>
+<li>When two answers look close, choose the one that describes the default behavior or the safest change.</li>
+<li>Keep time to check that every question has an answer.</li>
+</ul>

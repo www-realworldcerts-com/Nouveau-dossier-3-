@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import { SettlementLedger } from './SettlementLedger.mjs';
 import { FulfillmentManager } from '../real/fulfillment/FulfillmentManager.mjs';
 import { loadCourseCatalog } from '../sales/course-catalog.mjs';
+import { loadCourseContent } from '../sales/course-content.mjs';
 import { parsePayPalCustomId } from '../sales/price-quote.mjs';
 
 /**
@@ -140,16 +141,17 @@ function materialText(html) {
 }
 
 /**
- * The paid material for a course, taken from the canonical catalog. Null when
- * the product id names no course or the course has no description.
+ * The paid material for a course, taken from its content file
+ * (`content/courses/<slug>.html`). Null when the product id names no course or
+ * its content file is missing.
  */
-export function courseMaterialFor(productId, { file } = {}) {
+export function courseMaterialFor(productId) {
   const slug = String(productId ?? '').trim();
   if (!slug) return null;
   try {
-    const course = loadCourseCatalog(file).bySlug[slug];
+    const course = loadCourseCatalog().bySlug[slug];
     if (!course) return null;
-    const html = sanitizeCourseMaterial(course.description);
+    const html = sanitizeCourseMaterial(loadCourseContent(slug));
     if (!html) return null;
     return { title: course.title, html, text: materialText(html) };
   } catch {

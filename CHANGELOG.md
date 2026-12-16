@@ -2,6 +2,7 @@
 
 ## 2026-12-16
 
+- Each of the 298 catalog courses now has a paid study guide at `content/courses/<slug>.html`, written in the language of the course. `scripts/build-course-content.mjs` detects the language (English, French, Spanish or Turkish) from the course text and writes the labels and study steps in that language. Three courses have no catalog description (SOLIDWORKS, ANAB food handler, Sitecore); their guides are authored by hand with real subject content and the builder keeps them as they are. `src/sales/course-content.mjs` loads the file for a course, and `courseMaterialFor()` in `src/financial/fulfillment-service.mjs` uses it when the file exists. The pass and the `/access/<token>` page carry this guide through the same sanitizer. Build the files with `npm run content:build`.
 - The signed access pass and the `/access/<token>` page now carry the paid course material from `config/course-catalog.json` instead of a link to the public catalog page. `courseMaterialFor()` in `src/financial/fulfillment-service.mjs` reads the course description, and `sanitizeCourseMaterial()` keeps only text tags with no attributes, so the pass keeps no links, images or scripts. When a product has no material, the page says so and gives the support email.
 
 ## 2026-12-12

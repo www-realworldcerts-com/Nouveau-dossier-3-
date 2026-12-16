@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026-12-16
+
+- The signed access pass and the `/access/<token>` page now carry the paid course material from `config/course-catalog.json` instead of a link to the public catalog page. `courseMaterialFor()` in `src/financial/fulfillment-service.mjs` reads the course description, and `sanitizeCourseMaterial()` keeps only text tags with no attributes, so the pass keeps no links, images or scripts. When a product has no material, the page says so and gives the support email.
+
 ## 2026-12-12
 
 - The checkout can now record an order in Postgres before PayPal is called. `db/schema.sql` defines one table, `orders`, with a unique `quote_id` and a unique `provider_order_id`, so a retried request cannot write a second order. `src/data/postgres-store.mjs` loads the `pg` driver only when `DATABASE_URL` is set. `src/sales/checkout-order-store.mjs` connects and applies the schema once. `POST /acp/v1/transactions` writes the order with `beginOrder()` before `createPayPalCheckoutOrder()` and attaches the provider order id with `markOrderCreated()` after; if a database is configured and cannot take the order, the checkout is refused with `503 ORDER_STORE_UNAVAILABLE` instead of creating a PayPal order with no local record. A host without `DATABASE_URL` keeps the JSON path unchanged. Apply the schema with `npm run db:migrate`.

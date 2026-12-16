@@ -3,8 +3,11 @@ import crypto from 'node:crypto';
 import test from 'node:test';
 
 import {
+  buildAccessPass,
+  courseMaterialFor,
   createAccessToken,
   fulfillPaidOrder,
+  sanitizeCourseMaterial,
   verifyAccessToken
 } from '../src/financial/fulfillment-service.mjs';
 
@@ -116,6 +119,37 @@ test('a captured order is prepaid from swarm revenue and emailed access', async 
   assert.equal(verifyAccessToken(token, 'test-secret').ok, true);
   // The pass carries the same signed token, so support can verify it offline.
   assert.ok(passHtml.includes(token));
+});
+
+test('the access pass carries the paid course material, not a link to the catalog', () => {
+  const material = courseMaterialFor('financial-risk-manager-test-bank');
+  assert.ok(material, 'the catalog course has no material');
+  assert.equal(material.title, 'Financial Risk Manager Test Bank');
+  assert.match(material.html, /<p>Are you preparing/);
+  assert.doesNotMatch(material.html, /https?:\/\//i);
+
+  const pass = buildAccessPass({
+    orderId: 'ORDER-1',
+    productId: 'financial-risk-manager-test-bank',
+    productName: material.title,
+    token: 'header.signature',
+    materialHtml: material.html
+  });
+  assert.match(pass.html, /Financial Risk Manager Test Bank/);
+  assert.match(pass.html, /interactive multiple-choice questions/);
+  assert.match(pass.text, /interactive multiple-choice questions/);
+  assert.doesNotMatch(pass.html, /\/catalog\//);
+  assert.doesNotMatch(pass.html, /https?:\/\//i);
+
+  assert.equal(courseMaterialFor('no-such-course'), null);
+  assert.equal(courseMaterialFor(null), null);
+});
+
+test('course material drops links, images and scripts but keeps formatted text', () => {
+  const html = sanitizeCourseMaterial(
+    '<p>Lesson <a href="https://example.com">link</a><img src="x.png"><script>alert(1)</script><strong>one</strong></p>'
+  );
+  assert.equal(html, '<p>Lesson link<strong>one</strong></p>');
 });
 
 test('the online access route is emailed only when it is enabled', async () => {

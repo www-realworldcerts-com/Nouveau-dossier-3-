@@ -34,7 +34,7 @@ import {
 } from "./real/psp/webhook-registry.mjs";
 import { enforceAuthorityProtocol } from "./authority.mjs";
 import { addSecurityHeaders, validateRequest, validateAuth } from "./security-middleware.mjs";
-import { escapeHtml, fulfillPaidOrder, verifyAccessToken } from "./financial/fulfillment-service.mjs";
+import { courseMaterialFor, escapeHtml, fulfillPaidOrder, verifyAccessToken } from "./financial/fulfillment-service.mjs";
 import { fulfillVerifiedWebhookEvent } from "./financial/webhook-fulfillment.mjs";
 import { loadCourseCatalog, productsFromCatalog, storefrontPricePayload } from "./sales/course-catalog.mjs";
 import { getCheckoutOrderStore } from "./sales/checkout-order-store.mjs";
@@ -767,11 +767,12 @@ function buySuccessPage() {
 </script></body></html>`;
 }
 
-function accessPage({ orderId, product }) {
-  const name = escapeHtml(product?.name || product?.title || 'Your course');
-  const slug = product?.slug || product?.id;
-  const target = product?.url || (slug ? `/catalog/${encodeURIComponent(slug)}.html` : '/catalog/index.html');
-  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Your access · RealWorldCerts</title><style>body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#0b0c10;color:#eaeef2}main{max-width:640px;margin:0 auto;padding:28px 20px}.card{border:1px solid #1e2532;border-radius:12px;padding:20px;background:#0e1118}a{color:#8ab4ff}h1{font-size:24px;margin:0 0 8px}p{line-height:1.55;color:#b8c1cf}.btn{display:inline-block;margin-top:12px;background:#2f81f7;color:#fff;text-decoration:none;padding:12px 18px;border-radius:8px;font-weight:700}</style></head><body><main><div class="card"><h1>${name}</h1><p>Your payment is confirmed and your access is ready.</p><p><a class="btn" href="${escapeHtml(target)}">Open course</a></p><p style="font-size:13px;color:#8b949e">Order ${escapeHtml(orderId)}</p></div></main></body></html>`;
+function accessPage({ orderId, material }) {
+  const name = escapeHtml(material?.title || 'Your course');
+  const body = material?.html
+    ? `<div>${material.html}</div>`
+    : `<p>Your course material is not available for this link. Email billing@realworldcerts.com quoting order ${escapeHtml(orderId)} and we will send it.</p>`;
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Your course · RealWorldCerts</title><style>body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#0b0c10;color:#eaeef2}main{max-width:640px;margin:0 auto;padding:28px 20px}.card{border:1px solid #1e2532;border-radius:12px;padding:20px;background:#0e1118}h1{font-size:24px;margin:0 0 8px}p,li{line-height:1.55;color:#b8c1cf}</style></head><body><main><div class="card"><h1>${name}</h1><p>Your payment is confirmed. This page holds the course material for your order.</p>${body}<p style="font-size:13px;color:#8b949e">Order ${escapeHtml(orderId)}</p></div></main></body></html>`;
 }
 
 function buyCancelPage() {
@@ -1981,8 +1982,7 @@ if (args.check === true || args["config-check"] === true) {
           html(res, verified.reason === 'EXPIRED_TOKEN' ? 410 : 401, "<!doctype html><html><body style='font-family:system-ui;background:#0b0c10;color:#eaeef2;padding:40px'><h1>Access link unavailable</h1><p>This link is invalid or has expired. Email billing@realworldcerts.com for help.</p></body></html>");
           return;
         }
-        const product = publicProducts().find((item) => String(item.id ?? '') === String(verified.productId ?? '')) || null;
-        html(res, 200, accessPage({ orderId: verified.orderId, product }));
+        html(res, 200, accessPage({ orderId: verified.orderId, material: courseMaterialFor(verified.productId) }));
       } catch {
         html(res, 401, "<!doctype html><html><body style='font-family:system-ui;background:#0b0c10;color:#eaeef2;padding:40px'><h1>Access link unavailable</h1><p>Email billing@realworldcerts.com for help.</p></body></html>");
       }

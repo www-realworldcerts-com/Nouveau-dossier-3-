@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 
 import { SettlementLedger } from './SettlementLedger.mjs';
 import { FulfillmentManager } from '../real/fulfillment/FulfillmentManager.mjs';
+import { loadCourseCatalog } from '../sales/course-catalog.mjs';
 import { parsePayPalCustomId } from '../sales/price-quote.mjs';
 
 /**
@@ -102,6 +103,60 @@ export function capturedOrderDetails(order) {
 
 export const DEFAULT_SUPPORT_EMAIL = 'billing@realworldcerts.com';
 
+const MATERIAL_TAGS = /^(?:p|br|ul|ol|li|strong|em)$/i;
+
+/**
+ * Keep only the text-level tags of a course description and drop every
+ * attribute, so the paid material in a pass or an access page has no links,
+ * images, scripts or external references.
+ */
+export function sanitizeCourseMaterial(html) {
+  return String(html ?? '')
+    .replace(/<(script|style|iframe|object|embed)\b[\s\S]*?<\/\1\s*>/gi, '')
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/<\/?([a-z][a-z0-9]*)\b[^>]*>/gi, (tag, name) => {
+      if (!MATERIAL_TAGS.test(name)) return '';
+      const lower = name.toLowerCase();
+      return tag.startsWith('</') ? `</${lower}>` : `<${lower}>`;
+    })
+    .trim();
+}
+
+function materialText(html) {
+  return String(html ?? '')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<li>/gi, '- ')
+    .replace(/<\/(?:p|li|ul|ol)>/gi, '\n')
+    .replace(/<[^>]+>/g, '')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+/**
+ * The paid material for a course, taken from the canonical catalog. Null when
+ * the product id names no course or the course has no description.
+ */
+export function courseMaterialFor(productId, { file } = {}) {
+  const slug = String(productId ?? '').trim();
+  if (!slug) return null;
+  try {
+    const course = loadCourseCatalog(file).bySlug[slug];
+    if (!course) return null;
+    const html = sanitizeCourseMaterial(course.description);
+    if (!html) return null;
+    return { title: course.title, html, text: materialText(html) };
+  } catch {
+    return null;
+  }
+}
+
 function amountLabel(amount, currency) {
   return amount == null ? '' : `${Number(amount).toFixed(2)} ${String(currency || 'USD').toUpperCase()}`;
 }
@@ -130,7 +185,8 @@ export function buildAccessPass({
   issuedAt = new Date(),
   expiresAt = null,
   supportEmail = DEFAULT_SUPPORT_EMAIL,
-  onlineUrl = null
+  onlineUrl = null,
+  materialHtml = ''
 } = {}) {
   if (!orderId) throw new Error('buildAccessPass requires an orderId');
   if (!token) throw new Error('buildAccessPass requires a token');
@@ -155,6 +211,7 @@ export function buildAccessPass({
   const text = [
     `${name} — access pass`,
     ...rows.map(([label, value]) => `${label}: ${value}`),
+    materialHtml ? materialText(materialHtml) : null,
     '',
     `This pass confirms your paid access to ${name}. Keep this file; it is yours and does not expire when a website goes offline.`,
     `To activate or restore access, email ${support} quoting order ${order}.`,
@@ -175,6 +232,8 @@ export function buildAccessPass({
 <table style="width:100%;border-collapse:collapse;font-size:14px">
 ${rows.map(([label, value]) => `<tr><td style="padding:6px 0;color:#8b949e">${esc(label)}</td><td style="padding:6px 0;text-align:right;color:#eaeef2">${esc(value)}</td></tr>`).join('\n')}
 </table>
+${materialHtml ? `<h2 style="font-size:18px;margin:24px 0 10px">Course material</h2>
+<div style="line-height:1.6;color:#b8c1cf">${materialHtml}</div>` : ''}
 <p style="line-height:1.6;color:#b8c1cf;margin:18px 0 8px">This pass confirms your paid access to ${esc(name)}. Keep this file: it is yours, and it does not stop working when a website goes offline.</p>
 <p style="line-height:1.6;color:#b8c1cf;margin:0 0 16px">To activate or restore access, email <a href="${esc(redeem)}" style="color:#8ab4ff">${esc(support)}</a> quoting order <strong>${esc(order)}</strong>.</p>
 ${onlineUrl ? `<p style="line-height:1.6;color:#b8c1cf;margin:0 0 16px">Online copy (when the site is available): <a href="${esc(onlineUrl)}" style="color:#8ab4ff">${esc(onlineUrl)}</a></p>` : ''}
@@ -323,6 +382,7 @@ export async function fulfillPaidOrder({
 
   const productName = product?.name || details.productName || 'Your course';
   const productId = product?.id || details.productId || null;
+  const material = courseMaterialFor(productId);
   let accessUrl = null;
   let accessPass = null;
   if (secret) {
@@ -343,7 +403,8 @@ export async function fulfillPaidOrder({
       issuedAt: now,
       expiresAt: granted.ok ? new Date(granted.exp * 1000) : null,
       supportEmail,
-      onlineUrl: includeAccessUrl ? accessUrl : null
+      onlineUrl: includeAccessUrl ? accessUrl : null,
+      materialHtml: material?.html || ''
     });
   }
   const passSummary = accessPass ? { filename: accessPass.filename, sha256: accessPass.sha256 } : null;

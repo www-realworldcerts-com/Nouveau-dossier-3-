@@ -248,6 +248,12 @@ test('the buyer receives one access email with a pass that unlocks the course', 
     assert.match(result.access.headers['Content-Type'], /text\/html/);
     assert.doesNotMatch(result.access.body, /Access link unavailable/);
     assert.equal(result.tampered.status, 401, 'a tampered token must not unlock anything');
+
+    // The paid material is inside the pass and the signed page, not behind a
+    // link to the public catalog page.
+    assert.match(result.pass_html, /interactive multiple-choice questions/);
+    assert.match(result.access.body, /interactive multiple-choice questions/);
+    assert.doesNotMatch(result.access.body, /\/catalog\//);
 });
 
 test('delivery is recorded for reconciliation', () => {

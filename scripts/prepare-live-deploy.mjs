@@ -58,9 +58,8 @@ function readHead(rel) {
 const serverFiles = new Set();
 function walkServer(rel) {
     if (serverFiles.has(rel)) return;
-    readHead(rel);
-    serverFiles.add(rel);
     const src = readHead(rel).toString('utf8');
+    serverFiles.add(rel);
     const re = /(?:import\s[^'"]*?from\s*|import\s*|export\s[^'"]*?from\s*)['"]([^'"]+)['"]|import\(\s*['"]([^'"]+)['"]\s*\)/g;
     for (const match of src.matchAll(re)) {
         const spec = match[1] || match[2];
@@ -89,10 +88,10 @@ const rootFiles = [
 // generated guides are never served to buyers (checkout is gated), so shipping
 // them only bloats the function bundle.
 const authoredList = JSON.parse(readHead('content/authored-courses.json').toString('utf8'));
-const sellableSlugs = new Set((authoredList?.slugs || []).map((slug) => String(slug ?? '').trim()));
+const sellableSlugs = new Set((Array.isArray(authoredList?.slugs) ? authoredList.slugs : []).map((slug) => String(slug ?? '').trim()));
 const courseGuides = [...committed]
-    .filter((rel) => rel.startsWith('content/courses/') && rel.endsWith('.html'))
-    .filter((rel) => sellableSlugs.has(rel.slice('content/courses/'.length, -'.html'.length)))
+    .filter((rel) => rel.startsWith('content/courses/') && rel.endsWith('.html')
+        && sellableSlugs.has(rel.slice('content/courses/'.length, -'.html'.length)))
     .sort();
 for (const rel of [...rootFiles, ...courseGuides]) readHead(rel);
 

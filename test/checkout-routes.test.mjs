@@ -39,7 +39,7 @@ globalThis.fetch = async (url, init = {}) => {
       status: 'COMPLETED',
       purchase_units: [{
         custom_id: encodePayPalCustomId({
-          productId: 'financial-risk-manager-test-bank',
+          productId: 'solidworks-certification-preptest',
           quoteId: quoteBody.quote_id,
           catalogVersion: quoteBody.catalog_version
         }),
@@ -94,22 +94,22 @@ function call(url, method = 'GET', body = '{}') {
   });
 }
 
-const buy = await call('/buy?product_id=financial-risk-manager-test-bank');
+const buy = await call('/buy?product_id=solidworks-certification-preptest');
 const discovery = await call('/acp/v1/discovery');
 const prices = await call('/data/store-prices.json');
-const quote = await call('/acp/v1/price-quote?product_id=financial-risk-manager-test-bank&return_url=' + encodeURIComponent('https://www.realworldcerts.com/buy/success') + '&cancel_url=' + encodeURIComponent('https://www.realworldcerts.com/buy/cancel'));
+const quote = await call('/acp/v1/price-quote?product_id=solidworks-certification-preptest&return_url=' + encodeURIComponent('https://www.realworldcerts.com/buy/success') + '&cancel_url=' + encodeURIComponent('https://www.realworldcerts.com/buy/cancel'));
 const quoteBody = JSON.parse(quote.body);
-const badOriginQuote = await call('/acp/v1/price-quote?product_id=financial-risk-manager-test-bank&return_url=' + encodeURIComponent('https://evil.example/buy/success') + '&cancel_url=' + encodeURIComponent('https://evil.example/buy/cancel'));
-const badPathQuote = await call('/acp/v1/price-quote?product_id=financial-risk-manager-test-bank&return_url=' + encodeURIComponent('https://www.realworldcerts.com/checkout/success') + '&cancel_url=' + encodeURIComponent('https://www.realworldcerts.com/buy/cancel'));
+const badOriginQuote = await call('/acp/v1/price-quote?product_id=solidworks-certification-preptest&return_url=' + encodeURIComponent('https://evil.example/buy/success') + '&cancel_url=' + encodeURIComponent('https://evil.example/buy/cancel'));
+const badPathQuote = await call('/acp/v1/price-quote?product_id=solidworks-certification-preptest&return_url=' + encodeURIComponent('https://www.realworldcerts.com/checkout/success') + '&cancel_url=' + encodeURIComponent('https://www.realworldcerts.com/buy/cancel'));
 const missing = await call('/acp/v1/transactions', 'POST', JSON.stringify({
-  product_id: 'financial-risk-manager-test-bank',
+  product_id: 'solidworks-certification-preptest',
   amount: 19,
   currency: 'USD',
   return_url: 'https://www.realworldcerts.com/buy/success',
   cancel_url: 'https://www.realworldcerts.com/buy/cancel'
 }));
 const stale = await call('/acp/v1/transactions', 'POST', JSON.stringify({
-  product_id: 'financial-risk-manager-test-bank',
+  product_id: 'solidworks-certification-preptest',
   amount: 0.01,
   currency: 'EUR',
   price_quote: quoteBody.quote,
@@ -117,7 +117,7 @@ const stale = await call('/acp/v1/transactions', 'POST', JSON.stringify({
   cancel_url: 'https://www.realworldcerts.com/buy/cancel'
 }));
 const createBody = JSON.stringify({
-  product_id: 'financial-risk-manager-test-bank',
+  product_id: 'solidworks-certification-preptest',
   amount: 19,
   currency: 'USD',
   price_quote: quoteBody.quote,
@@ -125,7 +125,7 @@ const createBody = JSON.stringify({
   cancel_url: 'https://www.realworldcerts.com/buy/cancel'
 });
 const redirectMismatch = await call('/acp/v1/transactions', 'POST', JSON.stringify({
-  product_id: 'financial-risk-manager-test-bank',
+  product_id: 'solidworks-certification-preptest',
   amount: 19,
   currency: 'USD',
   price_quote: quoteBody.quote,
@@ -139,10 +139,10 @@ const orderCallsAfterReplay = globalThis.__orderCreateCalls;
 // A second quote for the same cart belongs to a different customer just as
 // easily as to a reload, so it is its own attempt and must not replay the order
 // and approval link the first quote created.
-const dupQuote = await call('/acp/v1/price-quote?product_id=financial-risk-manager-test-bank&return_url=' + encodeURIComponent('https://www.realworldcerts.com/buy/success') + '&cancel_url=' + encodeURIComponent('https://www.realworldcerts.com/buy/cancel'));
+const dupQuote = await call('/acp/v1/price-quote?product_id=solidworks-certification-preptest&return_url=' + encodeURIComponent('https://www.realworldcerts.com/buy/success') + '&cancel_url=' + encodeURIComponent('https://www.realworldcerts.com/buy/cancel'));
 const dupQuoteBody = JSON.parse(dupQuote.body);
 const duplicate = await call('/acp/v1/transactions', 'POST', JSON.stringify({
-  product_id: 'financial-risk-manager-test-bank',
+  product_id: 'solidworks-certification-preptest',
   amount: 19,
   currency: 'USD',
   price_quote: dupQuoteBody.quote,
@@ -161,7 +161,7 @@ const orderCallsBeforeBusy = globalThis.__orderCreateCalls;
 // Another instance holds the claim for a different cart: the store directory
 // has its lock file but no published order yet. A different course keeps this
 // independent from the cart already ordered above.
-const busyProduct = 'certified-blockchain-expert-cbe-preptest-2025';
+const busyProduct = 'anab-accredited-food-handler-certification-preptest';
 const busyQuote = await call('/acp/v1/price-quote?product_id=' + busyProduct + '&return_url=' + encodeURIComponent('https://www.realworldcerts.com/buy/success') + '&cancel_url=' + encodeURIComponent('https://www.realworldcerts.com/buy/cancel'));
 const busyQuoteBody = JSON.parse(busyQuote.body);
 const busyLock = process.env.CHECKOUT_ATTEMPT_STORE_DIR + '/' + checkoutAttemptKey(busyQuoteBody.quote_id) + '.lock';
@@ -179,6 +179,36 @@ const busy = await call('/acp/v1/transactions', 'POST', busyBody);
 const busyOrderCalls = globalThis.__orderCreateCalls;
 await fs.unlink(busyLock);
 const busyRetry = await call('/acp/v1/transactions', 'POST', busyBody);
+const busyRetryOrderCalls = globalThis.__orderCreateCalls;
+
+// A course whose guide is a generated catalog summary is closed to checkout,
+// even when a valid signed quote for it is presented.
+const { createPriceQuote } = await import('./src/sales/price-quote.mjs');
+const { loadCourseCatalog } = await import('./src/sales/course-catalog.mjs');
+const catalog = loadCourseCatalog();
+const blockedCourse = catalog.bySlug['financial-risk-manager-test-bank'];
+const blockedForUrl = 'https://www.realworldcerts.com/buy/success';
+const blockedCancelUrl = 'https://www.realworldcerts.com/buy/cancel';
+const mintedBlocked = createPriceQuote({
+  productId: blockedCourse.slug,
+  amountCents: blockedCourse.price_cents,
+  currency: catalog.currency,
+  catalogVersion: catalog.version,
+  catalogDigest: catalog.digest,
+  returnUrl: blockedForUrl,
+  cancelUrl: blockedCancelUrl,
+  ttlSeconds: 600
+}, process.env.PRICE_QUOTE_SECRET);
+const blockedQuote = await call('/acp/v1/price-quote?product_id=' + blockedCourse.slug + '&return_url=' + encodeURIComponent(blockedForUrl) + '&cancel_url=' + encodeURIComponent(blockedCancelUrl));
+const blockedCreate = await call('/acp/v1/transactions', 'POST', JSON.stringify({
+  product_id: blockedCourse.slug,
+  amount: 19,
+  currency: 'USD',
+  price_quote: mintedBlocked.token,
+  return_url: blockedForUrl,
+  cancel_url: blockedCancelUrl
+}));
+const orderCallsAfterBlocked = globalThis.__orderCreateCalls;
 
 const intentsPath = process.env.CHECKOUT_INTENTS_FILE;
 const funnel = intentsPath
@@ -187,7 +217,7 @@ const funnel = intentsPath
       .catch(() => [])
   : [];
 
-process.stdout.write(JSON.stringify({ buy, discovery, prices, quote, badOriginQuote, badPathQuote, missing, stale, redirectMismatch, create, replay, duplicate, dup_quote_id: dupQuoteBody.quote_id, duplicate_order_calls: duplicateOrderCalls, order_calls_after_replay: orderCallsAfterReplay, capture, capture_created: captureCreated, capture_created_again: captureCreatedAgain, intents: funnel, busy, busy_quote_id: busyQuoteBody.quote_id, busy_order_calls: busyOrderCalls, busy_retry: busyRetry, busy_retry_order_calls: globalThis.__orderCreateCalls, order_create_calls: orderCallsBeforeBusy, order_bodies: globalThis.__orderBodies, order_headers: globalThis.__orderHeaders }) + '\n');
+process.stdout.write(JSON.stringify({ buy, discovery, prices, quote, badOriginQuote, badPathQuote, missing, stale, redirectMismatch, create, replay, duplicate, dup_quote_id: dupQuoteBody.quote_id, duplicate_order_calls: duplicateOrderCalls, order_calls_after_replay: orderCallsAfterReplay, capture, capture_created: captureCreated, capture_created_again: captureCreatedAgain, intents: funnel, busy, busy_quote_id: busyQuoteBody.quote_id, busy_order_calls: busyOrderCalls, busy_retry: busyRetry, busy_retry_order_calls: busyRetryOrderCalls, blocked_quote: blockedQuote, blocked_create: blockedCreate, order_calls_after_blocked: orderCallsAfterBlocked, order_create_calls: orderCallsBeforeBusy, order_bodies: globalThis.__orderBodies, order_headers: globalThis.__orderHeaders }) + '\n');
 `;
 
 const rateLimitProbe = String.raw`
@@ -229,7 +259,7 @@ function call(body, clientIp) {
 
 // These attempts carry no price quote, so they fail before PayPal is called, and
 // they still count against the client: an endless loop is cut off either way.
-const body = JSON.stringify({ product_id: 'financial-risk-manager-test-bank', amount: 19, currency: 'USD' });
+const body = JSON.stringify({ product_id: 'solidworks-certification-preptest', amount: 19, currency: 'USD' });
 const first = await call(body, '203.0.113.9');
 const second = await call(body, '203.0.113.9');
 const limited = await call(body, '203.0.113.9');
@@ -303,11 +333,39 @@ test('the checkout page is reachable and calls the order API', () => {
 test('checkout discovery and the public payload use the explicit price file', () => {
     const probe = result();
     const discovery = JSON.parse(probe.discovery.body);
-    const product = discovery.products.find((row) => row.id === 'financial-risk-manager-test-bank');
+    assert.deepEqual(
+        discovery.products.map((row) => row.id).sort(),
+        [
+            'anab-accredited-food-handler-certification-preptest',
+            'sitecore-content-management-training-certification-preptest',
+            'solidworks-certification-preptest'
+        ],
+        'only courses with a hand-authored guide are offered for sale'
+    );
+    assert.equal(discovery.products.some((row) => row.id === 'financial-risk-manager-test-bank'), false);
+    const product = discovery.products.find((row) => row.id === 'solidworks-certification-preptest');
     assert.equal(product.price, 19);
     assert.equal(product.currency, 'USD');
-    assert.equal(JSON.parse(probe.prices.body).prices['financial-risk-manager-test-bank'], 19);
+    assert.equal(JSON.parse(probe.prices.body).prices['solidworks-certification-preptest'], 19);
     assert.equal(discovery.endpoints.price_quote, '/acp/v1/price-quote?product_id=:id');
+});
+
+test('checkout is closed for a course whose guide is a generated catalog summary', () => {
+    const probe = result();
+    assert.equal(probe.blocked_quote.status, 409);
+    let body = JSON.parse(probe.blocked_quote.body);
+    assert.equal(body.ok, false);
+    assert.equal(body.code, 'COURSE_NOT_SELLABLE');
+
+    assert.equal(probe.blocked_create.status, 409, 'a valid signed quote cannot open a blocked course');
+    body = JSON.parse(probe.blocked_create.body);
+    assert.equal(body.ok, false);
+    assert.equal(body.code, 'COURSE_NOT_SELLABLE');
+    assert.equal(
+        probe.order_calls_after_blocked,
+        probe.busy_retry_order_calls,
+        'no PayPal order is created for a blocked course'
+    );
 });
 
 test('ACP issues a short-lived quote bound to the catalog price and version', () => {
@@ -315,7 +373,7 @@ test('ACP issues a short-lived quote bound to the catalog price and version', ()
     assert.equal(probe.quote.status, 200);
     const body = JSON.parse(probe.quote.body);
     assert.equal(body.ok, true);
-    assert.equal(body.product_id, 'financial-risk-manager-test-bank');
+    assert.equal(body.product_id, 'solidworks-certification-preptest');
     assert.deepEqual(body.amount, { value: '19.00', currency: 'USD' });
     assert.equal(body.key_id, 'primary');
     assert.equal(body.catalog_version, '1');
@@ -375,7 +433,7 @@ test('ACP checkout accepts the displayed amount when it matches the catalog', ()
     assert.equal(body.catalog_version, '1');
     assert.equal(body.catalog_digest, issued.catalog_digest);
     const unit = probe.order_bodies[0].purchase_units[0];
-    assert.match(unit.custom_id, /financial-risk-manager-test-bank\|q=q_/);
+    assert.match(unit.custom_id, /solidworks-certification-preptest\|q=q_/);
     assert.match(unit.custom_id, /\|v=1$/);
     assert.equal(unit.invoice_id, `q=${issued.quote_id}|d=${issued.catalog_digest}`);
 });
@@ -557,7 +615,7 @@ test('opening checkout for a named course records one checkout intent', () => {
     const intents = probe.intents.filter((row) => row.event === 'checkout_intent');
     assert.equal(intents.length, 1, JSON.stringify(probe.intents));
     const [intent] = intents;
-    assert.equal(intent.course_id, 'financial-risk-manager-test-bank');
+    assert.equal(intent.course_id, 'solidworks-certification-preptest');
     assert.equal(intent.amount_cents, 1900);
     assert.equal(intent.currency, 'USD');
     assert.equal(intent.price_mad, 190, 'the MAD price comes from the catalog FX table');
@@ -572,7 +630,7 @@ test('a completed capture records exactly one paid order', () => {
     const paid = probe.intents.filter((row) => row.event === 'paid_order');
     assert.equal(paid.length, 1, JSON.stringify(probe.intents));
     assert.equal(paid[0].order_id, 'ORDER-NEW');
-    assert.equal(paid[0].course_id, 'financial-risk-manager-test-bank');
+    assert.equal(paid[0].course_id, 'solidworks-certification-preptest');
     assert.equal(paid[0].amount_cents, 1900);
     assert.equal(paid[0].currency, 'USD');
     assert.equal(probe.capture_created_again.status, 200, 'the replay still answers 200');

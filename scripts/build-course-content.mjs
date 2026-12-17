@@ -3,6 +3,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import { loadCourseCatalog } from '../src/sales/course-catalog.mjs';
+import { readAuthoredSlugs } from '../src/sales/course-content.mjs';
+import { detectCourseLanguage } from '../src/sales/course-language.mjs';
+
+export { detectCourseLanguage };
 
 /**
  * Build the paid course content files.
@@ -11,38 +15,15 @@ import { loadCourseCatalog } from '../src/sales/course-catalog.mjs';
  * course, written in the language of that course (detected from its title and
  * description). The study units come from the course's own syllabus topics.
  *
- * Courses with no description have no source text, so this builder skips them
- * and requires their hand-authored file to exist already.
+ * Courses whose slug is in `content/authored-courses.json` and courses with no
+ * description have no generated source text, so this builder keeps their
+ * hand-authored file as it is and requires it to exist already.
  *
  * Only text-level tags are written (p, ul, ol, li, strong, em, br), so the
  * material sanitizer keeps every word and drops nothing it needs to.
  */
 
 export const DEFAULT_CONTENT_DIR = path.join(process.cwd(), 'content', 'courses');
-
-const LANGUAGE_DICTIONARIES = {
-    en: /\b(the|and|of|to|is|for|with|you|your|this|that|course|learn|exam|prepare)\b/gi,
-    fr: /\b(le|la|les|des|du|un|une|et|pour|vous|votre|cours|avec|dans|sur|ce|cette|qui|que|sont|être|apprendre|préparer|examen|au|aux|par|plus)\b/gi,
-    es: /\b(el|la|los|las|un|una|y|para|usted|su|curso|con|en|del|que|por|aprender|preparar|examen|este|esta|como|certificación|más)\b/gi,
-    tr: /\b(ve|bir|ile|için|bu|kurs|sınav|olarak|daha)\b/gi
-};
-
-/** Detect the language of a course from its title and description. */
-export function detectCourseLanguage(course) {
-    const text = `${course?.title || ''} ${course?.description || ''}`.replace(/<[^>]+>/g, ' ');
-    const scores = {};
-    for (const [lang, pattern] of Object.entries(LANGUAGE_DICTIONARIES)) {
-        scores[lang] = (text.match(pattern) || []).length;
-    }
-    if (/[ñ¿¡]/i.test(text)) scores.es += 15;
-    if (/[àâçéèêëîïôùûüœ]/i.test(text)) scores.fr += 10;
-    if (/[şğıİ]/i.test(text)) scores.tr += 15;
-    let best = 'en';
-    for (const lang of Object.keys(LANGUAGE_DICTIONARIES)) {
-        if (lang !== 'en' && scores[lang] > scores[best] && scores[lang] > 8) best = lang;
-    }
-    return best;
-}
 
 const TEMPLATES = {
     en: {
@@ -264,17 +245,21 @@ export function buildCourseContent(course) {
 if (import.meta.url === `file://${process.argv[1]}`) {
     const catalog = loadCourseCatalog();
     try {
+        const authored = readAuthoredSlugs();
         fs.mkdirSync(DEFAULT_CONTENT_DIR, { recursive: true });
         let generated = 0;
         let kept = 0;
         for (const course of catalog.courses) {
             const file = path.join(DEFAULT_CONTENT_DIR, `${course.slug}.html`);
-            if (!String(course.description || '').trim()) {
+            if (authored.has(course.slug)) {
                 if (!fs.existsSync(file)) {
-                    throw new Error(`Course ${course.slug} has no description; add its authored content file at ${file}`);
+                    throw new Error(`Sellable course ${course.slug} has no authored content file at ${file}; add it with npm run content:authored -- add ${course.slug} <source-file>`);
                 }
                 kept += 1;
                 continue;
+            }
+            if (!String(course.description || '').trim()) {
+                throw new Error(`Course ${course.slug} has no description; add its authored content file at ${file}`);
             }
             fs.writeFileSync(file, buildCourseContent(course));
             generated += 1;

@@ -7,7 +7,7 @@ import test from 'node:test';
 
 import { planCheckoutReplayProtection } from '../src/sales/checkout-attempts.mjs';
 
-const PRODUCT = 'financial-risk-manager-test-bank';
+const PRODUCT = 'solidworks-certification-preptest';
 const RETURN_URL = encodeURIComponent('https://www.realworldcerts.com/buy/success');
 const CANCEL_URL = encodeURIComponent('https://www.realworldcerts.com/buy/cancel');
 

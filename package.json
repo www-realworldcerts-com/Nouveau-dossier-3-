@@ -23,6 +23,7 @@
     "sales": "node scripts/sales-agent.mjs",
     "catalog:generate": "node scripts/generate-course-catalog.mjs",
     "content:build": "node scripts/build-course-content.mjs",
+    "content:authored": "node scripts/authored-course-content.mjs",
     "shopify:oauth": "node scripts/shopify-oauth.mjs",
     "shopify:publish": "node scripts/publish-shopify-catalog.mjs",
     "shopify:reprice": "node scripts/reprice-shopify-catalog.mjs",

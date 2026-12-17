@@ -35,6 +35,7 @@ import {
 import { enforceAuthorityProtocol } from "./authority.mjs";
 import { addSecurityHeaders, validateRequest, validateAuth } from "./security-middleware.mjs";
 import { courseMaterialFor, escapeHtml, fulfillPaidOrder, verifyAccessToken } from "./financial/fulfillment-service.mjs";
+import { isCourseSellable } from "./sales/course-content.mjs";
 import { fulfillVerifiedWebhookEvent } from "./financial/webhook-fulfillment.mjs";
 import { loadCourseCatalog, productsFromCatalog, storefrontPricePayload } from "./sales/course-catalog.mjs";
 import { getCheckoutOrderStore } from "./sales/checkout-order-store.mjs";
@@ -562,6 +563,10 @@ function publicProducts() {
     console.warn(`[course-catalog] ${error.message}`);
     return [];
   }
+}
+
+function sellableProducts() {
+  return publicProducts().filter((item) => isCourseSellable(item.id));
 }
 
 function buyPage() {
@@ -1994,10 +1999,10 @@ if (args.check === true || args["config-check"] === true) {
         json(res, 405, { ok: false, error: "Method not allowed" });
         return;
       }
-      const products = publicProducts();
-      json(res, 200, {
-        ok: true,
-        protocol: "ACP-1.0",
+              const products = sellableProducts();
+        json(res, 200, {
+          ok: true,
+          protocol: "ACP-1.0",
         merchant: {
           id: "swarm_owner",
           name: process.env.ACP_MERCHANT_NAME ?? "Autonomous Swarm Commerce",
@@ -2052,6 +2057,14 @@ if (args.check === true || args["config-check"] === true) {
         const course = catalog.bySlug[String(productId)];
         if (!course) {
           json(res, 404, { ok: false, error: "Unknown product_id" });
+          return;
+        }
+        if (!isCourseSellable(course.slug)) {
+          json(res, 409, {
+            ok: false,
+            code: "COURSE_NOT_SELLABLE",
+            error: "This course is not open for sale yet."
+          });
           return;
         }
         const currency = normalizeCurrency(catalog.currency, String(process.env.PAYPAL_CURRENCY ?? "USD"));
@@ -2341,6 +2354,14 @@ if (args.check === true || args["config-check"] === true) {
       const picked = catalog.bySlug[String(productId)];
       if (!picked) {
         json(res, 400, { ok: false, error: "Unknown product_id" });
+        return;
+      }
+      if (!isCourseSellable(picked.slug)) {
+        json(res, 409, {
+          ok: false,
+          code: "COURSE_NOT_SELLABLE",
+          error: "This course is not open for sale yet."
+        });
         return;
       }
       const amount = Number(picked.price_cents) / 100;

@@ -11,7 +11,7 @@ import {
 } from '../scripts/build-course-content.mjs';
 import { loadCourseCatalog } from '../src/sales/course-catalog.mjs';
 import { courseMaterialFor, sanitizeCourseMaterial } from '../src/financial/fulfillment-service.mjs';
-import { courseContentFile, loadCourseContent } from '../src/sales/course-content.mjs';
+import { AUTHORED_COURSE_SLUGS, courseContentFile, isCourseSellable, loadCourseContent } from '../src/sales/course-content.mjs';
 
 const ALLOWED_TAGS = new Set(['p', 'br', 'ul', 'ol', 'li', 'strong', 'em']);
 
@@ -170,6 +170,28 @@ test('content files cannot escape the content directory or serve unknown slugs',
     assert.equal(courseContentFile('', { dir }), null);
     assert.equal(loadCourseContent('no-such-course', { dir }), null);
     assert.equal(courseMaterialFor('no-such-course'), null);
+});
+
+test('checkout is open only for courses with a hand-authored guide file', () => {
+    const catalog = loadCourseCatalog();
+    assert.deepEqual([...AUTHORED_COURSE_SLUGS].sort(), [
+        'anab-accredited-food-handler-certification-preptest',
+        'sitecore-content-management-training-certification-preptest',
+        'solidworks-certification-preptest'
+    ]);
+
+    for (const course of catalog.courses) {
+        assert.equal(isCourseSellable(course.slug), AUTHORED_COURSE_SLUGS.has(course.slug), course.slug);
+    }
+    assert.equal(catalog.courses.filter((course) => isCourseSellable(course.slug)).length, 3);
+    assert.equal(isCourseSellable('financial-risk-manager-test-bank'), false, 'a generated guide is not sellable');
+    assert.equal(isCourseSellable('no-such-course'), false);
+
+    // The gate also needs the file on disk: an authored slug with no file is closed.
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'course-sellable-'));
+    assert.equal(isCourseSellable('solidworks-certification-preptest', { dir }), false);
+    fs.writeFileSync(path.join(dir, 'solidworks-certification-preptest.html'), '<p>Real content</p>');
+    assert.equal(isCourseSellable('solidworks-certification-preptest', { dir }), true);
 });
 
 test('the content builder keeps a guide free of scripts and links even when a topic has them', () => {

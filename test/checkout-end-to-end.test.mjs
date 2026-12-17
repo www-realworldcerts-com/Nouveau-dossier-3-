@@ -16,7 +16,7 @@ import { pathToFileURL } from 'node:url';
  * sends real mail is a test failure rather than a charge.
  */
 const STUB_HREF = pathToFileURL(path.join(process.cwd(), 'scripts', 'lib', 'http-stub.mjs')).href;
-const PRODUCT_ID = 'financial-risk-manager-test-bank';
+const PRODUCT_ID = 'solidworks-certification-preptest';
 const BUYER_EMAIL = 'buyer@example.com';
 
 const probe = String.raw`
@@ -250,14 +250,11 @@ test('the buyer receives one access email with a pass that unlocks the course', 
     assert.equal(result.tampered.status, 401, 'a tampered token must not unlock anything');
 
     // The paid material is inside the pass and the signed page, not behind a
-    // link to the public catalog page. It is the course content file, not the
-    // public catalog description.
+    // link to the public catalog page. It is the authored course content file.
     assert.match(result.pass_html, /Self-check/);
-    assert.match(result.pass_html, /Market, Credit, Operational, and Liquidity Risk Management/);
+    assert.match(result.pass_html, /fully defined/);
     assert.match(result.access.body, /Self-check/);
-    assert.match(result.access.body, /Market, Credit, Operational, and Liquidity Risk Management/);
-    assert.doesNotMatch(result.pass_html, /interactive multiple-choice questions/);
-    assert.doesNotMatch(result.access.body, /interactive multiple-choice questions/);
+    assert.match(result.access.body, /fully defined/);
     assert.doesNotMatch(result.access.body, /\/catalog\//);
 });
 

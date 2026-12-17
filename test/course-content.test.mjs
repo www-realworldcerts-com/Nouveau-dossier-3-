@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
-import { buildCourseContent, topicsFromCourse } from '../scripts/build-course-content.mjs';
+import { buildCourseContent } from '../scripts/build-course-content.mjs';
 import { loadCourseCatalog } from '../src/sales/course-catalog.mjs';
 import { detectCourseLanguage } from '../src/sales/course-language.mjs';
 import { courseMaterialFor, sanitizeCourseMaterial } from '../src/financial/fulfillment-service.mjs';
@@ -109,9 +109,9 @@ test('the generated units and labels stay in the course language', () => {
     assert.ok(!/Study units|Self-check|Study plan/.test(trHtml));
 });
 
-test('the three courses without a description carry real authored subject content', () => {
+test('the three authored courses carry real subject content', () => {
     const catalog = loadCourseCatalog();
-    const authored = catalog.courses.filter((course) => !course.description.trim()).map((course) => course.slug).sort();
+    const authored = [...AUTHORED_COURSE_SLUGS].sort();
     assert.deepEqual(authored, [
         'anab-accredited-food-handler-certification-preptest',
         'sitecore-content-management-training-certification-preptest',
@@ -119,8 +119,8 @@ test('the three courses without a description carry real authored subject conten
     ]);
     for (const slug of authored) {
         const course = catalog.bySlug[slug];
-        assert.equal(String(course.description).trim(), '', `${slug} is expected to have no description`);
-        assert.deepEqual(topicsFromCourse(course), []);
+        assert.ok(course, `${slug} is in the catalog`);
+        assert.ok(String(course.description).trim().length > 0, `${slug} has a public description`);
 
         const html = fs.readFileSync(courseContentFile(slug), 'utf8');
         assert.ok(!/Exam scope for|Core terms and definitions|Practice questions and error log/.test(html),

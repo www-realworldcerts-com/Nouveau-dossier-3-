@@ -1,0 +1,226 @@
+#!/usr/bin/env node
+/**
+ * Rebuild out/live-deploy from the files committed in HEAD, then check that the
+ * overlay still matches HEAD. Uncommitted working-tree edits are not included.
+ *
+ * Usage:
+ *   node scripts/prepare-live-deploy.mjs           rebuild the overlay, then check it
+ *   node scripts/prepare-live-deploy.mjs --check   check the existing overlay only
+ */
+import { execFileSync, spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const deployRoot = path.join(repoRoot, 'out', 'live-deploy');
+const overlayRoot = path.join(deployRoot, 'overlay');
+const manifestPath = path.join(deployRoot, 'MANIFEST.sha256');
+const additionsPath = path.join(deployRoot, 'PACKAGE_JSON_ADDITIONS.json');
+const tarPath = path.join(deployRoot, 'rwc-live-server-overlay.tar.gz');
+const vercelPath = path.join(overlayRoot, 'vercel.json');
+const wrapperRel = 'api/live-server.mjs';
+const wrapperText = 'export { default } from "../live-server/api/index.mjs";\n';
+
+const args = new Set(process.argv.slice(2));
+if (args.has('--help') || args.has('-h')) {
+    process.stdout.write('Usage: node scripts/prepare-live-deploy.mjs [--check]\n');
+    process.exit(0);
+}
+for (const arg of args) {
+    if (arg !== '--check') {
+        process.stderr.write(`Unknown argument: ${arg}\nUsage: node scripts/prepare-live-deploy.mjs [--check]\n`);
+        process.exit(2);
+    }
+}
+const checkOnly = args.has('--check');
+
+function gitText(argv) {
+    return execFileSync('git', argv, { cwd: repoRoot, encoding: 'utf8', maxBuffer: 128 * 1024 * 1024 });
+}
+function gitBuffer(argv) {
+    return execFileSync('git', argv, { cwd: repoRoot, maxBuffer: 128 * 1024 * 1024 });
+}
+
+const head = gitText(['rev-parse', 'HEAD']).trim();
+const headShort = gitText(['rev-parse', '--short', 'HEAD']).trim();
+const committed = new Set(gitText(['ls-tree', '-r', '--name-only', 'HEAD']).split('\n').filter(Boolean));
+
+const blobCache = new Map();
+function readHead(rel) {
+    if (!committed.has(rel)) throw new Error(`Not in HEAD: ${rel}`);
+    if (!blobCache.has(rel)) blobCache.set(rel, gitBuffer(['show', `HEAD:${rel}`]));
+    return blobCache.get(rel);
+}
+
+// Find api/index.mjs and every local module it imports at runtime.
+const serverFiles = new Set();
+function walkServer(rel) {
+    if (serverFiles.has(rel)) return;
+    readHead(rel);
+    serverFiles.add(rel);
+    const src = readHead(rel).toString('utf8');
+    const re = /(?:import\s[^'"]*?from\s*|import\s*|export\s[^'"]*?from\s*)['"]([^'"]+)['"]|import\(\s*['"]([^'"]+)['"]\s*\)/g;
+    for (const match of src.matchAll(re)) {
+        const spec = match[1] || match[2];
+        if (!spec || !spec.startsWith('.')) continue;
+        const base = path.posix.normalize(path.posix.join(path.posix.dirname(rel), spec));
+        const hit = [base, `${base}.mjs`, `${base}.js`, `${base}.json`, path.posix.join(base, 'index.mjs')]
+            .find((candidate) => committed.has(candidate));
+        if (!hit) throw new Error(`${rel} imports ${spec}, but that file is not committed`);
+        walkServer(hit);
+    }
+}
+walkServer('api/index.mjs');
+for (const rel of serverFiles) {
+    if (rel !== 'api/index.mjs' && !rel.startsWith('src/')) {
+        throw new Error(`Unexpected server module: ${rel}`);
+    }
+}
+
+const rootFiles = [
+    'config/course-catalog.json',
+    'content/authored-courses.json',
+    'data/store-prices.json',
+    'db/schema.sql'
+];
+const courseGuides = [...committed]
+    .filter((rel) => rel.startsWith('content/courses/') && rel.endsWith('.html'))
+    .sort();
+for (const rel of [...rootFiles, ...courseGuides]) readHead(rel);
+
+// Build the live repo's vercel.json from the committed vercel.json.
+const sourceVercel = JSON.parse(readHead('vercel.json').toString('utf8'));
+const sourceFunction = sourceVercel.functions?.['api/index.mjs'];
+if (!sourceFunction) throw new Error('vercel.json has no functions["api/index.mjs"]');
+const liveVercel = {
+    version: sourceVercel.version ?? 2,
+    cleanUrls: true,
+    trailingSlash: false,
+    functions: {
+        'api/live-server.mjs': {
+            ...sourceFunction,
+            includeFiles: '{content/**,config/**,live-server/**}'
+        }
+    },
+    rewrites: (sourceVercel.rewrites || []).map((rule) => {
+        if (rule.destination !== '/api/index') {
+            throw new Error(`Unexpected rewrite destination: ${rule.destination}`);
+        }
+        return { source: rule.source, destination: '/api/live-server' };
+    })
+};
+const liveVercelText = `${JSON.stringify(liveVercel, null, 2)}\n`;
+
+const pkg = JSON.parse(readHead('package.json').toString('utf8'));
+if (!pkg.dependencies?.pg) throw new Error('package.json has no dependencies.pg');
+const additions = {
+    dependencies: { pg: pkg.dependencies.pg },
+    engines: { node: pkg.engines?.node || '22.x' }
+};
+const additionsText = `${JSON.stringify(additions, null, 2)}\n`;
+
+// Map each overlay path to its committed source path.
+// Wrapper and merged vercel.json have no HEAD source and are checked separately.
+const overlaySources = new Map();
+for (const rel of serverFiles) {
+    const dest = rel === 'api/index.mjs' ? 'live-server/api/index.mjs' : `live-server/${rel}`;
+    overlaySources.set(dest, rel);
+}
+for (const rel of [...rootFiles, ...courseGuides]) overlaySources.set(rel, rel);
+const expectedNames = [...overlaySources.keys(), wrapperRel, 'vercel.json'].sort();
+
+function listFiles(dir, rel = '') {
+    if (!fs.existsSync(dir)) return [];
+    const files = [];
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const next = rel ? `${rel}/${entry.name}` : entry.name;
+        if (entry.isDirectory()) files.push(...listFiles(path.join(dir, entry.name), next));
+        else files.push(next);
+    }
+    return files;
+}
+
+function manifestText(files) {
+    return files.map((rel) => {
+        const hash = crypto.createHash('sha256').update(fs.readFileSync(path.join(overlayRoot, rel))).digest('hex');
+        return `${hash}  ${rel}`;
+    }).join('\n') + '\n';
+}
+
+if (!checkOnly) {
+    fs.mkdirSync(deployRoot, { recursive: true });
+    fs.rmSync(overlayRoot, { recursive: true, force: true });
+    for (const file of [manifestPath, additionsPath, tarPath]) fs.rmSync(file, { force: true });
+    fs.mkdirSync(overlayRoot, { recursive: true });
+
+    for (const [dest, source] of overlaySources) {
+        const full = path.join(overlayRoot, dest);
+        fs.mkdirSync(path.dirname(full), { recursive: true });
+        fs.writeFileSync(full, readHead(source));
+    }
+    fs.mkdirSync(path.dirname(path.join(overlayRoot, wrapperRel)), { recursive: true });
+    fs.writeFileSync(path.join(overlayRoot, wrapperRel), wrapperText);
+    fs.writeFileSync(vercelPath, liveVercelText);
+
+    const overlayFiles = listFiles(overlayRoot).sort();
+    fs.writeFileSync(manifestPath, manifestText(overlayFiles));
+    fs.writeFileSync(additionsPath, additionsText);
+
+    const tar = spawnSync('tar', ['-czf', tarPath, '-C', overlayRoot, '.'], { encoding: 'utf8' });
+    if (tar.error || tar.status !== 0) {
+        throw new Error(`tar failed: ${tar.error?.message || tar.stderr || `exit ${tar.status}`}`);
+    }
+}
+
+// Check the overlay against HEAD and against the generated files.
+const problems = [];
+const actualFiles = listFiles(overlayRoot).sort();
+const expectedSet = new Set(expectedNames);
+const actualSet = new Set(actualFiles);
+
+for (const rel of expectedNames) {
+    if (!actualSet.has(rel)) problems.push(`missing from overlay: ${rel}`);
+}
+for (const rel of actualFiles) {
+    if (!expectedSet.has(rel)) problems.push(`unexpected file in overlay: ${rel}`);
+}
+
+let matched = 0;
+for (const [rel, source] of overlaySources) {
+    const full = path.join(overlayRoot, rel);
+    if (!fs.existsSync(full)) continue;
+    if (fs.readFileSync(full).equals(readHead(source))) matched += 1;
+    else problems.push(`overlay differs from HEAD: ${rel}`);
+}
+const wrapperFull = path.join(overlayRoot, wrapperRel);
+if (fs.existsSync(wrapperFull) && fs.readFileSync(wrapperFull, 'utf8') !== wrapperText) {
+    problems.push(`unexpected content: ${wrapperRel}`);
+}
+if (fs.existsSync(vercelPath) && fs.readFileSync(vercelPath, 'utf8') !== liveVercelText) {
+    problems.push('vercel.json is stale against committed vercel.json');
+}
+
+if (!fs.existsSync(manifestPath)) problems.push('MANIFEST.sha256 is missing');
+else if (actualFiles.length && fs.readFileSync(manifestPath, 'utf8') !== manifestText(actualFiles)) {
+    problems.push('MANIFEST.sha256 does not match the overlay files');
+}
+if (!fs.existsSync(additionsPath)) problems.push('PACKAGE_JSON_ADDITIONS.json is missing');
+else if (fs.readFileSync(additionsPath, 'utf8') !== additionsText) {
+    problems.push('PACKAGE_JSON_ADDITIONS.json is stale against committed package.json');
+}
+
+if (problems.length) {
+    process.stderr.write(`Overlay check failed against HEAD ${headShort} (${head}):\n`);
+    for (const problem of problems) process.stderr.write(`- ${problem}\n`);
+    process.exit(1);
+}
+
+const action = checkOnly ? 'Checked' : 'Rebuilt and checked';
+process.stdout.write(
+    `${action} out/live-deploy against HEAD ${headShort} (${head}): `
+    + `${matched} copied files match HEAD, `
+    + `${courseGuides.length} committed course guides, `
+    + `wrapper and merged vercel.json valid, manifest matches.\n`
+);

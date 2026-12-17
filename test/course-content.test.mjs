@@ -8,7 +8,7 @@ import { buildCourseContent } from '../scripts/build-course-content.mjs';
 import { loadCourseCatalog } from '../src/sales/course-catalog.mjs';
 import { detectCourseLanguage } from '../src/sales/course-language.mjs';
 import { courseMaterialFor, sanitizeCourseMaterial } from '../src/financial/fulfillment-service.mjs';
-import { AUTHORED_COURSE_SLUGS, courseContentFile, isCourseSellable, loadCourseContent } from '../src/sales/course-content.mjs';
+import { courseContentFile, isCourseSellable, loadCourseContent, readAuthoredSlugs } from '../src/sales/course-content.mjs';
 
 const ALLOWED_TAGS = new Set(['p', 'br', 'ul', 'ol', 'li', 'strong', 'em']);
 
@@ -111,7 +111,7 @@ test('the generated units and labels stay in the course language', () => {
 
 test('the three authored courses carry real subject content', () => {
     const catalog = loadCourseCatalog();
-    const authored = [...AUTHORED_COURSE_SLUGS].sort();
+    const authored = [...readAuthoredSlugs()].sort();
     assert.deepEqual(authored, [
         'anab-accredited-food-handler-certification-preptest',
         'sitecore-content-management-training-certification-preptest',
@@ -171,14 +171,15 @@ test('content files cannot escape the content directory or serve unknown slugs',
 
 test('checkout is open only for courses with a hand-authored guide file', () => {
     const catalog = loadCourseCatalog();
-    assert.deepEqual([...AUTHORED_COURSE_SLUGS].sort(), [
+    const sellable = readAuthoredSlugs();
+    assert.deepEqual([...sellable].sort(), [
         'anab-accredited-food-handler-certification-preptest',
         'sitecore-content-management-training-certification-preptest',
         'solidworks-certification-preptest'
     ]);
 
     for (const course of catalog.courses) {
-        assert.equal(isCourseSellable(course.slug), AUTHORED_COURSE_SLUGS.has(course.slug), course.slug);
+        assert.equal(isCourseSellable(course.slug), sellable.has(course.slug), course.slug);
     }
     assert.equal(catalog.courses.filter((course) => isCourseSellable(course.slug)).length, 3);
     assert.equal(isCourseSellable('financial-risk-manager-test-bank'), false, 'a generated guide is not sellable');

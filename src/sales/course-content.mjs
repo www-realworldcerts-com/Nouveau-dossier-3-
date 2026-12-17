@@ -35,8 +35,6 @@ export function writeAuthoredSlugs(slugs, { file = DEFAULT_AUTHORED_LIST_FILE } 
     fs.writeFileSync(file, JSON.stringify({ slugs: sorted }, null, 2) + '\n');
 }
 
-export const AUTHORED_COURSE_SLUGS = readAuthoredSlugs();
-
 export function courseContentFile(slug, { dir = DEFAULT_COURSE_CONTENT_DIR } = {}) {
     const safe = String(slug ?? '').trim();
     if (!SAFE_SLUG.test(safe)) return null;
@@ -56,6 +54,8 @@ export function loadCourseContent(slug, options = {}) {
 /** A course is sellable only when its guide is hand-authored and present. */
 export function isCourseSellable(slug, { dir, sellableFile } = {}) {
     const safe = String(slug ?? '').trim();
-    const list = sellableFile ? readAuthoredSlugs({ file: sellableFile }) : AUTHORED_COURSE_SLUGS;
+    // Read the sellable list on every call so a changed file is the one source
+    // of truth.
+    const list = readAuthoredSlugs({ file: sellableFile ?? DEFAULT_AUTHORED_LIST_FILE });
     return list.has(safe) && loadCourseContent(safe, { dir }) !== null;
 }

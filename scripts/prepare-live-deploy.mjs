@@ -85,8 +85,14 @@ const rootFiles = [
     'data/store-prices.json',
     'db/schema.sql'
 ];
+// Only the hand-authored (sellable) guides ship to the live repo. The 295
+// generated guides are never served to buyers (checkout is gated), so shipping
+// them only bloats the function bundle.
+const authoredList = JSON.parse(readHead('content/authored-courses.json').toString('utf8'));
+const sellableSlugs = new Set((authoredList?.slugs || []).map((slug) => String(slug ?? '').trim()));
 const courseGuides = [...committed]
     .filter((rel) => rel.startsWith('content/courses/') && rel.endsWith('.html'))
+    .filter((rel) => sellableSlugs.has(rel.slice('content/courses/'.length, -'.html'.length)))
     .sort();
 for (const rel of [...rootFiles, ...courseGuides]) readHead(rel);
 

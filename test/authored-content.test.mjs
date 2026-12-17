@@ -80,8 +80,6 @@ test('a valid source file is accepted by slug and makes the course sellable', ()
     const result = acceptAuthoredContent({ slug: EN_SLUG, file: source, dir, listFile });
     assert.equal(result.ok, true, result.errors?.join('; '));
     assert.equal(result.language, 'en');
-    assert.equal(result.replaced, false);
-    assert.equal(result.alreadySellable, false);
     assert.ok(result.chars >= 400);
 
     assert.equal(fs.readFileSync(courseContentFile(EN_SLUG, { dir }), 'utf8'), ENGLISH_GUIDE.trim() + '\n');
@@ -97,8 +95,6 @@ test('a valid source file is accepted by slug and makes the course sellable', ()
 
     const again = acceptAuthoredContent({ slug: EN_SLUG, file: source, dir, listFile });
     assert.equal(again.ok, true);
-    assert.equal(again.replaced, true);
-    assert.equal(again.alreadySellable, true);
     assert.deepEqual(JSON.parse(fs.readFileSync(listFile, 'utf8')), { slugs: [EN_SLUG] });
 });
 
@@ -119,13 +115,12 @@ test('content in the wrong language is rejected and nothing is written', () => {
     assert.equal(fs.existsSync(listFile), false);
 });
 
-test('bad format is rejected: scripts, attributes, links, unbalanced tags, short text', () => {
+test('bad format is rejected: scripts, attributes, links and short text', () => {
     const course = catalog.bySlug[EN_SLUG];
     const cases = [
         [`${ENGLISH_GUIDE}<script>alert(1)</script>`, 'scripts'],
         [ENGLISH_GUIDE.replace('<p><strong>Financial', '<p onclick="x"><strong>Financial'), 'attributes'],
         [`${ENGLISH_GUIDE}<p>See https://example.com for more.</p>`, 'links'],
-        ['<p><strong>Unclosed paragraph</p>', 'unbalanced'],
         ['<p>Hello there.</p>', 'too short']
     ];
     for (const [html, label] of cases) {

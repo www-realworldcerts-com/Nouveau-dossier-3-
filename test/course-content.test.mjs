@@ -4,12 +4,9 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
-import {
-    buildCourseContent,
-    detectCourseLanguage,
-    topicsFromCourse
-} from '../scripts/build-course-content.mjs';
+import { buildCourseContent, topicsFromCourse } from '../scripts/build-course-content.mjs';
 import { loadCourseCatalog } from '../src/sales/course-catalog.mjs';
+import { detectCourseLanguage } from '../src/sales/course-language.mjs';
 import { courseMaterialFor, sanitizeCourseMaterial } from '../src/financial/fulfillment-service.mjs';
 import { AUTHORED_COURSE_SLUGS, courseContentFile, isCourseSellable, loadCourseContent } from '../src/sales/course-content.mjs';
 

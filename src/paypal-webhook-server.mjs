@@ -1999,7 +1999,6 @@ if (args.check === true || args["config-check"] === true) {
         json(res, 405, { ok: false, error: "Method not allowed" });
         return;
       }
-              const products = sellableProducts();
         json(res, 200, {
           ok: true,
           protocol: "ACP-1.0",
@@ -2008,7 +2007,7 @@ if (args.check === true || args["config-check"] === true) {
           name: process.env.ACP_MERCHANT_NAME ?? "Autonomous Swarm Commerce",
           payment_methods: ["paypal_order"]
         },
-        products: Array.isArray(products) ? products : [],
+        products: sellableProducts(),
         endpoints: {
           checkout: "/buy",
           price_quote: "/acp/v1/price-quote?product_id=:id",

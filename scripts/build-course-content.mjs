@@ -6,8 +6,6 @@ import { loadCourseCatalog } from '../src/sales/course-catalog.mjs';
 import { readAuthoredSlugs } from '../src/sales/course-content.mjs';
 import { detectCourseLanguage } from '../src/sales/course-language.mjs';
 
-export { detectCourseLanguage };
-
 /**
  * Build the paid course content files.
  *

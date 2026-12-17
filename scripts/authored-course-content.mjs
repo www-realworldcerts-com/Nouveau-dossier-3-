@@ -16,12 +16,11 @@ import { acceptAuthoredContent, reportSellableContent } from '../src/sales/autho
  *   --dir <dir>      content directory (default content/courses)
  *   --list <file>    sellable list (default content/authored-courses.json)
  *   --json           machine-readable output
- *   --strict         exit 1 when a sellable course lacks valid content
  */
 
 const USAGE = `Usage:
   node scripts/authored-course-content.mjs add <slug> <source-file> [--dir <dir>] [--list <file>] [--json]
-  node scripts/authored-course-content.mjs report [--dir <dir>] [--list <file>] [--json] [--strict]
+  node scripts/authored-course-content.mjs report [--dir <dir>] [--list <file>] [--json]
   node scripts/authored-course-content.mjs check [--dir <dir>] [--list <file>] [--json]
 
 add     check a source file (format and language) and install it for <slug>
@@ -30,12 +29,11 @@ check   same report, exit 1 when a sellable course lacks valid content
 `;
 
 const argv = process.argv.slice(2);
-const options = { json: false, strict: false, dir: DEFAULT_COURSE_CONTENT_DIR, listFile: DEFAULT_AUTHORED_LIST_FILE };
+const options = { json: false, dir: DEFAULT_COURSE_CONTENT_DIR, listFile: DEFAULT_AUTHORED_LIST_FILE };
 const positional = [];
 for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === '--json') options.json = true;
-    else if (arg === '--strict') options.strict = true;
     else if (arg === '--help' || arg === '-h') { process.stdout.write(USAGE); process.exit(0); }
     else if (arg === '--dir') options.dir = argv[++i];
     else if (arg === '--list') options.listFile = argv[++i];
@@ -86,13 +84,7 @@ if (command === 'add') {
 if (command === 'report' || command === 'check') {
     const report = reportSellableContent({ dir: options.dir, listFile: options.listFile });
     printReport(report);
-    const strict = options.strict || command === 'check';
-    process.exit(strict && !report.ok ? 1 : 0);
-}
-
-if (command === 'help') {
-    process.stdout.write(USAGE);
-    process.exit(0);
+    process.exit(command === 'check' && !report.ok ? 1 : 0);
 }
 
 console.error(`Unknown command: ${command}\n\n${USAGE}`);

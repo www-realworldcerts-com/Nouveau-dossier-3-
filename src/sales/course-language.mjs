@@ -6,14 +6,14 @@
  * must be in the same language.
  */
 
-export const LANGUAGE_DICTIONARIES = {
+const LANGUAGE_DICTIONARIES = {
     en: /\b(the|and|of|to|is|for|with|you|your|this|that|course|learn|exam|prepare)\b/gi,
     fr: /\b(le|la|les|des|du|un|une|et|pour|vous|votre|cours|avec|dans|sur|ce|cette|qui|que|sont|être|apprendre|préparer|examen|au|aux|par|plus)\b/gi,
     es: /\b(el|la|los|las|un|una|y|para|usted|su|curso|con|en|del|que|por|aprender|preparar|examen|este|esta|como|certificación|más)\b/gi,
     tr: /\b(ve|bir|ile|için|bu|kurs|sınav|olarak|daha)\b/gi
 };
 
-export function languageScores(text) {
+function languageScores(text) {
     const plain = String(text ?? '').replace(/<[^>]+>/g, ' ');
     const scores = {};
     for (const [lang, pattern] of Object.entries(LANGUAGE_DICTIONARIES)) {

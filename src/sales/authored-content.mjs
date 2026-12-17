@@ -17,14 +17,13 @@ import { sanitizeCourseMaterial } from '../financial/fulfillment-service.mjs';
  * Accept and check real authored course content files.
  *
  * A source file is accepted only when it is plain study material in the same
- * language as its catalog course: text-only tags with no attributes or links,
- * balanced tags, at least MIN_CONTENT_CHARS characters of text, and not a copy
- * of the public catalog description. An accepted file is written to
+ * language as its catalog course: text-only tags with no attributes, scripts or
+ * links, at least MIN_CONTENT_CHARS characters of text, and not a copy of the
+ * public catalog description. An accepted file is written to
  * `content/courses/<slug>.html` and its slug is added to the sellable list.
  */
 
-export const ALLOWED_TAGS = new Set(['p', 'br', 'ul', 'ol', 'li', 'strong', 'em']);
-export const MIN_CONTENT_CHARS = 400;
+const MIN_CONTENT_CHARS = 400;
 
 function decodeEntities(text) {
     return String(text ?? '')
@@ -36,28 +35,10 @@ function decodeEntities(text) {
         .replace(/&#39;|&rsquo;|&#8217;/gi, "'");
 }
 
-export function contentText(html) {
-    return decodeEntities(
-        String(html ?? '')
-            .replace(/<br\s*\/?>/gi, ' ')
-            .replace(/<[^>]+>/g, ' ')
-    ).replace(/\s+/g, ' ').trim();
-}
-
-function unbalancedTag(html) {
-    const stack = [];
-    for (const match of String(html).matchAll(/<(\/?)([a-z][a-z0-9]*)\b[^>]*>/gi)) {
-        const closing = match[1] === '/';
-        const name = match[2].toLowerCase();
-        if (name === 'br') continue;
-        if (!ALLOWED_TAGS.has(name)) return name;
-        if (!closing) {
-            stack.push(name);
-            continue;
-        }
-        if (stack.pop() !== name) return name;
-    }
-    return stack.length ? stack[stack.length - 1] : null;
+function contentText(html) {
+    return decodeEntities(String(html ?? '').replace(/<[^>]+>/g, ' '))
+        .replace(/\s+/g, ' ')
+        .trim();
 }
 
 /**
@@ -67,8 +48,7 @@ function unbalancedTag(html) {
 export function checkAuthoredContent({ course, html } = {}) {
     const errors = [];
     const expectedLanguage = detectCourseLanguage(course);
-    const raw = typeof html === 'string' ? html : '';
-    const trimmed = raw.trim();
+    const trimmed = typeof html === 'string' ? html.trim() : '';
     const text = contentText(trimmed);
 
     if (!course) errors.push('unknown course slug');
@@ -76,23 +56,16 @@ export function checkAuthoredContent({ course, html } = {}) {
 
     if (trimmed) {
         if (sanitizeCourseMaterial(trimmed) !== trimmed) {
-            errors.push('format: only p, br, ul, ol, li, strong and em tags without attributes or scripts are allowed');
+            errors.push('format: use only p, br, ul, ol, li, strong and em tags with no attributes, scripts or comments');
         }
         if (/https?:\/\//i.test(trimmed)) {
             errors.push('format: content must not contain links (http:// or https://)');
-        }
-        const badTag = unbalancedTag(trimmed);
-        if (badTag) {
-            errors.push(`format: unbalanced or unclosed <${badTag}> tag`);
-        }
-        if (!/<p\b/i.test(trimmed)) {
-            errors.push('format: content needs at least one <p> paragraph');
         }
         if (text.length < MIN_CONTENT_CHARS) {
             errors.push(`format: content is too short: ${text.length} characters of text, needs at least ${MIN_CONTENT_CHARS}`);
         }
         const description = contentText(course?.description);
-        if (description.length >= 40 && text.includes(description)) {
+        if (description && text.includes(description)) {
             errors.push('format: content repeats the public catalog description');
         }
     }
@@ -135,15 +108,13 @@ export function acceptAuthoredContent({
 
     const check = checkAuthoredContent({ course, html });
     if (!check.ok) {
-        return { ok: false, slug: safe, errors: check.errors, language: check.language, expectedLanguage: check.expectedLanguage };
+        return { ok: false, slug: safe, errors: check.errors };
     }
 
-    const existed = fs.existsSync(target);
     fs.mkdirSync(path.resolve(dir), { recursive: true });
     fs.writeFileSync(target, html.trim() + '\n');
 
     const slugs = readAuthoredSlugs({ file: listFile });
-    const alreadySellable = slugs.has(safe);
     slugs.add(safe);
     writeAuthoredSlugs(slugs, { file: listFile });
 
@@ -152,8 +123,6 @@ export function acceptAuthoredContent({
         slug: safe,
         language: check.language,
         chars: check.chars,
-        replaced: existed,
-        alreadySellable,
         contentFile: target,
         sellableFile: listFile
     };

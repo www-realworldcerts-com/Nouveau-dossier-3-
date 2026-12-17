@@ -46,10 +46,14 @@ Environment variables (Production, at minimum):
 - `PAYPAL_ENABLE_ORDER_CREATE=true` after the checkout is verified
 
 The deployment is pinned to Node 22 by `package.json` (`engines.node`).
-`.vercelignore` ships only `api`, `src`, `config`, the public price payload and
-the package/config files. `vercel.json` excludes `data/**` and
-`doomsday-vault/**` from the function bundle; without that exclusion the
-function exceeds Vercel's size limit and returns `FUNCTION_INVOCATION_FAILED`.
+`.vercelignore` ships only `api`, `src`, `config`, `content/authored-courses.json`,
+`content/courses/*.html`, the public price payload and the package/config
+files. `vercel.json` lists `content/**` in the function's `includeFiles`, so
+the sellable list and the paid guides (`content/courses/<slug>.html`) travel
+with the function that the checkout gate and `/access/<token>` read. The same
+config excludes `data/**` and `doomsday-vault/**` from the function bundle;
+without that exclusion the function exceeds Vercel's size limit and returns
+`FUNCTION_INVOCATION_FAILED`.
 - `PRICE_QUOTE_SECRET` and optional `PRICE_QUOTE_KEY_ID`, `RESEND_API_KEY`, `FULFILLMENT_FROM_EMAIL`
 - `SETTLEMENT_LEDGER_PATH`, `FULFILLMENT_QUEUE_FILE` (durable writable paths)
 - `CHECKOUT_ATTEMPT_STORE_DIR` (durable, writable directory shared by every

@@ -7,6 +7,12 @@
 !src/**
 !config
 !config/**
+# The sellable list and the paid guides are read at runtime by the checkout
+# gate and the /access/<token> page.
+!content
+!content/authored-courses.json
+!content/courses
+!content/courses/*.html
 !data
 data/*
 !data/store-prices.json

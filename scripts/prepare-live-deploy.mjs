@@ -109,6 +109,15 @@ const liveVercel = {
             includeFiles: '{content/**,config/**,live-server/**}'
         }
     },
+    // Redirects run before static files on Vercel, so /content/* and
+    // /live-server/* reach the API function and the guide files are never
+    // served as static assets.
+    redirects: (sourceVercel.redirects || []).map((rule) => {
+        if (rule.destination !== '/api/index') {
+            throw new Error(`Unexpected redirect destination: ${rule.destination}`);
+        }
+        return { ...rule, destination: '/api/live-server' };
+    }),
     rewrites: (sourceVercel.rewrites || []).map((rule) => {
         if (rule.destination !== '/api/index') {
             throw new Error(`Unexpected rewrite destination: ${rule.destination}`);

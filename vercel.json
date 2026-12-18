@@ -9,6 +9,10 @@
       "excludeFiles": "{data/**,doomsday-vault/**}"
     }
   },
+  "redirects": [
+    { "source": "/content/:path*", "destination": "/api/index", "permanent": false },
+    { "source": "/live-server/:path*", "destination": "/api/index", "permanent": false }
+  ],
   "rewrites": [
     { "source": "/health", "destination": "/api/index" },
     { "source": "/data/store-prices.json", "destination": "/api/index" },

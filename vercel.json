@@ -11,7 +11,9 @@
   },
   "redirects": [
     { "source": "/content/:path*", "destination": "/api/index", "permanent": false },
-    { "source": "/live-server/:path*", "destination": "/api/index", "permanent": false }
+    { "source": "/live-server/:path*", "destination": "/api/index", "permanent": false },
+    { "source": "/config/:path*", "destination": "/api/index", "permanent": false },
+    { "source": "/db/:path*", "destination": "/api/index", "permanent": false }
   ],
   "rewrites": [
     { "source": "/health", "destination": "/api/index" },

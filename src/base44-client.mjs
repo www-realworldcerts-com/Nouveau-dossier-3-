@@ -14,12 +14,6 @@ try {
 
 const globalCircuitBreaker = new CircuitBreaker(5, 60000);
 
-function getEnvOrThrow(name) {
-  const v = process.env[name];
-  if (!v) throw new Error(`Missing required env var: ${name}`);
-  return v;
-}
-
 function getEnvBool(name, fallback = false) {
   const v = process.env[name];
   if (v == null) return fallback;

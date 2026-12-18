@@ -1,6 +1,5 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { execSync } from 'node:child_process';
 
 const BACKUP_DIR = path.join(process.cwd(), 'doomsday-vault');
 const LEDGER_PATH = path.join(process.cwd(), 'src', 'real', 'ledger');

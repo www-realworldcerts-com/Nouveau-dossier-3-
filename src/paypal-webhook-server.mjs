@@ -1636,12 +1636,6 @@ function buildEventData(cfg, evt) {
   };
 }
 
-async function writeEventToBase44(base44, cfg, evt) {
-  const data = buildEventData(cfg, evt);
-  const entity = base44.asServiceRole.entities[cfg.eventEntity];
-  return entity.create(data);
-}
-
 async function writeEventToBase44Idempotent(base44, cfg, evt) {
   const eventId = evt?.id ?? null;
   const entity = base44.asServiceRole.entities[cfg.eventEntity];

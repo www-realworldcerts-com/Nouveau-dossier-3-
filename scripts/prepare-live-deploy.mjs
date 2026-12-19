@@ -37,15 +37,8 @@ for (let i = 0; i < rawArgs.length; i += 1) {
         process.exit(0);
     } else if (arg === '--check') {
         checkOnly = true;
-    } else if (arg === '--apply') {
-        applyDir = rawArgs[i + 1];
-        i += 1;
-        if (!applyDir) {
-            process.stderr.write(`--apply needs a directory\n${usage}`);
-            process.exit(2);
-        }
-    } else if (arg.startsWith('--apply=')) {
-        applyDir = arg.slice('--apply='.length);
+    } else if (arg === '--apply' || arg.startsWith('--apply=')) {
+        applyDir = arg === '--apply' ? rawArgs[++i] : arg.slice('--apply='.length);
         if (!applyDir) {
             process.stderr.write(`--apply needs a directory\n${usage}`);
             process.exit(2);
@@ -272,28 +265,13 @@ if (applyDir) {
 
     // Merge the package.json additions into the swarm package.json.
     const targetPkg = JSON.parse(fs.readFileSync(targetPkgPath, 'utf8'));
-    const deps = { ...(targetPkg.dependencies || {}) };
-    for (const [name, version] of Object.entries(additions.dependencies)) deps[name] = version;
+    const deps = { ...targetPkg.dependencies, ...additions.dependencies };
     const sortedDeps = Object.fromEntries(Object.keys(deps).sort().map((name) => [name, deps[name]]));
-    const merged = {};
-    const hadEngines = Boolean(targetPkg.engines);
-    let enginesPlaced = false;
-    for (const [key, value] of Object.entries(targetPkg)) {
-        if (key === 'dependencies') {
-            merged.dependencies = sortedDeps;
-        } else if (key === 'engines') {
-            merged.engines = { ...value, ...additions.engines };
-            enginesPlaced = true;
-        } else {
-            merged[key] = value;
-            if (key === 'private' && !hadEngines) {
-                merged.engines = { ...additions.engines };
-                enginesPlaced = true;
-            }
-        }
-    }
-    if (!targetPkg.dependencies) merged.dependencies = sortedDeps;
-    if (!enginesPlaced) merged.engines = { ...(targetPkg.engines || {}), ...additions.engines };
+    const merged = {
+        ...targetPkg,
+        dependencies: sortedDeps,
+        engines: { ...targetPkg.engines, ...additions.engines }
+    };
     fs.writeFileSync(targetPkgPath, `${JSON.stringify(merged, null, 2)}\n`);
 
     process.stdout.write(`Applied the overlay and package.json additions to ${targetRoot}\n`);

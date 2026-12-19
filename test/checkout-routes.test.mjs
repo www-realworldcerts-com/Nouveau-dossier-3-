@@ -7,10 +7,20 @@ import test from 'node:test';
 import vm from 'node:vm';
 
 const probe = String.raw`
-import handler from './api/index.mjs';
 import fs from 'node:fs/promises';
 import { checkoutAttemptKey } from './src/sales/checkout-attempts.mjs';
 import { encodePayPalCustomId, encodePayPalInvoiceId } from './src/sales/price-quote.mjs';
+import { setPostgresPoolFactory } from './src/data/postgres-store.mjs';
+
+setPostgresPoolFactory(async () => ({
+  async query(text) {
+    if (String(text).includes('information_schema.tables')) {
+      return { rows: ['orders', 'ledger_entries', 'fulfillment_queue', 'webhook_receipts'].map((table_name) => ({ table_name })) };
+    }
+    return { rows: [] };
+  }
+}));
+const handler = (await import('./api/index.mjs')).default;
 
 globalThis.__orderCreateCalls = 0;
 globalThis.__orderBodies = [];
@@ -221,7 +231,17 @@ process.stdout.write(JSON.stringify({ buy, discovery, prices, quote, badOriginQu
 `;
 
 const rateLimitProbe = String.raw`
-import handler from './api/index.mjs';
+import { setPostgresPoolFactory } from './src/data/postgres-store.mjs';
+
+setPostgresPoolFactory(async () => ({
+  async query(text) {
+    if (String(text).includes('information_schema.tables')) {
+      return { rows: ['orders', 'ledger_entries', 'fulfillment_queue', 'webhook_receipts'].map((table_name) => ({ table_name })) };
+    }
+    return { rows: [] };
+  }
+}));
+const handler = (await import('./api/index.mjs')).default;
 
 globalThis.__orderCreateCalls = 0;
 globalThis.fetch = async (url) => {
@@ -285,6 +305,7 @@ function runProbe(script = probe, envOverrides = {}) {
                 // host's own disk, which is a durable single-host volume. A
                 // serverless runtime would correctly refuse that same directory.
                 VERCEL: '',
+                DATABASE_URL: 'postgres://test/test',
                 PAYPAL_WEBHOOK_ID: 'WH-TEST',
                 PAYPAL_CLIENT_ID: 'test-client',
                 PAYPAL_CLIENT_SECRET: 'test-secret',

@@ -352,6 +352,7 @@ export async function fulfillPaidOrder({
     currency: details.currency,
     costCents: cost,
     productId: product?.id || details.productId,
+    captureId: details.captureId,
     now
   });
 

@@ -1,0 +1,167 @@
+import { getPostgresClient } from '../../data/postgres-store.mjs';
+
+function iso(value) {
+  if (!value) return null;
+  if (value instanceof Date) return value.toISOString();
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? null : date.toISOString();
+}
+
+function payloadOf(row) {
+  return row?.payload && typeof row.payload === 'object' ? row.payload : {};
+}
+
+function rowToEntry(row) {
+  const payload = payloadOf(row);
+  const entry = { ...payload };
+  entry.order_id = String(row.order_id);
+  entry.capture_id = row.capture_id ?? payload.capture_id ?? null;
+  entry.status = row.status ?? payload.status ?? null;
+  entry.timestamp = payload.timestamp || iso(row.created_at) || new Date().toISOString();
+  if (!entry.drain && (row.attempts || row.next_attempt_at || row.last_reason || row.last_skip_at)) {
+    entry.drain = {
+      attempts: Number(row.attempts || 0),
+      next_attempt_at: iso(row.next_attempt_at),
+      last_reason: row.last_reason || null,
+      last_attempt_at: iso(row.last_attempt_at),
+      last_skip_at: iso(row.last_skip_at),
+      last_skip_reason: row.last_skip_reason || null
+    };
+  }
+  return entry;
+}
+
+export function createPostgresFulfillmentQueue({ client }) {
+  if (!client || typeof client.query !== 'function') {
+    throw new Error('createPostgresFulfillmentQueue requires a client with query()');
+  }
+  const query = (text, params) => client.query(text, params);
+
+  return {
+    async present() {
+      await query('SELECT 1 FROM fulfillment_queue LIMIT 1');
+      return true;
+    },
+
+    async latest(orderId) {
+      const result = await query('SELECT * FROM fulfillment_queue WHERE order_id = $1', [String(orderId)]);
+      return result?.rows?.[0] ? rowToEntry(result.rows[0]) : null;
+    },
+
+    async undelivered() {
+      const result = await query(
+        `SELECT order_id, status, capture_id, payload, attempts, next_attempt_at, last_reason, created_at
+           FROM fulfillment_queue
+          WHERE status NOT IN ('DELIVERED', 'DELIVERY_EXHAUSTED')
+          ORDER BY created_at ASC`
+      );
+      return (result?.rows ?? []).map((row) => {
+        const payload = payloadOf(row);
+        return {
+          order_id: String(row.order_id),
+          status: row.status,
+          product: payload.product ?? null,
+          customer_email: payload.customer_email ?? null,
+          action_required: payload.action_required ?? null,
+          queued_at: iso(row.created_at),
+          attempts: Number(row.attempts || 0),
+          next_attempt_at: iso(row.next_attempt_at),
+          last_reason: row.last_reason || null
+        };
+      });
+    },
+
+    async exhausted() {
+      const result = await query(
+        `SELECT order_id, status, capture_id, payload, attempts, last_reason, created_at
+           FROM fulfillment_queue
+          WHERE status = 'DELIVERY_EXHAUSTED'
+          ORDER BY created_at ASC`
+      );
+      return (result?.rows ?? []).map((row) => {
+        const payload = payloadOf(row);
+        return {
+          order_id: String(row.order_id),
+          attempts: Number(row.attempts || 0),
+          last_reason: row.last_reason || null,
+          action_required: payload.action_required || null,
+          queued_at: iso(row.created_at)
+        };
+      });
+    },
+
+    async append(entry) {
+      const orderId = String(entry?.order_id || entry?.id || '').trim();
+      if (!orderId) throw new Error('fulfillment queue entry requires order_id');
+      const drain = entry?.drain && typeof entry.drain === 'object' ? entry.drain : null;
+      const attemptsValue = drain && Number.isFinite(Number(drain.attempts))
+        ? Math.max(0, Math.round(Number(drain.attempts)))
+        : null;
+      const nextAttempt = drain?.next_attempt_at ? new Date(drain.next_attempt_at).toISOString() : null;
+      const lastReason = drain?.last_reason ?? null;
+      const lastAttemptAt = drain?.last_attempt_at ? new Date(drain.last_attempt_at).toISOString() : null;
+      const lastSkipAt = drain?.last_skip_at ? new Date(drain.last_skip_at).toISOString() : null;
+      const lastSkipReason = drain?.last_skip_reason ?? null;
+      const timestamp = entry?.timestamp ? new Date(entry.timestamp).toISOString() : new Date().toISOString();
+      const payload = { ...entry, order_id: orderId, timestamp };
+      await query(
+        `INSERT INTO fulfillment_queue
+           (order_id, capture_id, status, payload, attempts, next_attempt_at, last_reason, last_attempt_at, last_skip_at, last_skip_reason, created_at, updated_at)
+         VALUES
+           ($1, $2, $3, $4::jsonb, COALESCE($5, 0), $6::timestamptz, $7, $8::timestamptz, $9::timestamptz, $10, $11::timestamptz, now())
+         ON CONFLICT (order_id) DO UPDATE SET
+           capture_id = COALESCE(EXCLUDED.capture_id, fulfillment_queue.capture_id),
+           status = EXCLUDED.status,
+           payload = EXCLUDED.payload,
+           attempts = CASE WHEN $5::integer IS NULL THEN fulfillment_queue.attempts ELSE EXCLUDED.attempts END,
+           next_attempt_at = CASE WHEN $5::integer IS NULL THEN fulfillment_queue.next_attempt_at ELSE EXCLUDED.next_attempt_at END,
+           last_reason = CASE WHEN $5::integer IS NULL THEN fulfillment_queue.last_reason ELSE EXCLUDED.last_reason END,
+           last_attempt_at = COALESCE(EXCLUDED.last_attempt_at, fulfillment_queue.last_attempt_at),
+           last_skip_at = COALESCE(EXCLUDED.last_skip_at, fulfillment_queue.last_skip_at),
+           last_skip_reason = COALESCE(EXCLUDED.last_skip_reason, fulfillment_queue.last_skip_reason),
+           updated_at = now()`,
+        [
+          orderId,
+          entry?.capture_id ?? null,
+          String(entry?.status || 'PENDING_DELIVERY'),
+          JSON.stringify(payload),
+          attemptsValue,
+          nextAttempt,
+          lastReason,
+          lastAttemptAt,
+          lastSkipAt,
+          lastSkipReason,
+          timestamp
+        ]
+      );
+      return { status: String(entry?.status || 'PENDING_DELIVERY'), timestamp };
+    },
+
+    async recordSkip(entry, reason, at, nowMs, skipHeartbeatMs = 3600000) {
+      const latest = await this.latest(entry.order_id);
+      const previousSkip = Date.parse(latest?.drain?.last_skip_at || '');
+      if (Number.isFinite(previousSkip) && nowMs - previousSkip < skipHeartbeatMs) {
+        return false;
+      }
+      const merged = {
+        ...(latest || {}),
+        timestamp: latest?.timestamp || entry?.queued_at || at,
+        order_id: entry.order_id,
+        status: latest?.status || entry?.status || null,
+        drain: {
+          ...(latest?.drain || {}),
+          last_skip_at: at,
+          last_skip_reason: reason
+        }
+      };
+      await this.append(merged);
+      return true;
+    }
+  };
+}
+
+export async function getPostgresFulfillmentQueue(env = process.env) {
+  const client = await getPostgresClient(env);
+  if (!client) return null;
+  return createPostgresFulfillmentQueue({ client });
+}

@@ -1,31 +1,40 @@
 import {
-  createPostgresPool,
   createPostgresStore,
-  postgresUrlFromEnv
+  getPostgresClient,
+  postgresUrlFromEnv,
+  REQUIRED_STORAGE_TABLES
 } from '../data/postgres-store.mjs';
 
-/**
- * The Postgres order store for checkout, or null when no database is set.
- *
- * A host without `DATABASE_URL` keeps the JSON path untouched. A host with it
- * connects once, applies the schema once, and reuses the store.
- */
-let storePromise = null;
-
 export function getCheckoutOrderStore(env = process.env) {
-  const url = postgresUrlFromEnv(env);
-  if (!url) return Promise.resolve(null);
-  if (storePromise) return storePromise;
-
-  storePromise = (async () => {
-    const store = createPostgresStore({ client: await createPostgresPool(url) });
-    await store.ensureSchema();
-    return store;
+  return (async () => {
+    const client = await getPostgresClient(env);
+    if (!client) return null;
+    return createPostgresStore({ client });
   })();
+}
 
-  // Do not cache a failed connection: a later request may succeed.
-  storePromise.catch(() => {
-    storePromise = null;
-  });
-  return storePromise;
+function notReady(reason) {
+  return {
+    ok: false,
+    ready: false,
+    reason,
+    required: [...REQUIRED_STORAGE_TABLES],
+    present: [],
+    missing: [...REQUIRED_STORAGE_TABLES]
+  };
+}
+
+export async function checkCheckoutStorageReadiness(env = process.env) {
+  const url = postgresUrlFromEnv(env);
+  if (!url) return notReady('DATABASE_URL_NOT_CONFIGURED');
+  try {
+    const store = await getCheckoutOrderStore(env);
+    const readiness = await store.checkStorageReadiness();
+    return readiness.ok
+      ? { ...readiness, reason: null }
+      : { ...readiness, reason: 'STORAGE_TABLES_MISSING' };
+  } catch (error) {
+    process.stderr.write(`storage readiness check failed: ${error?.message ?? error}\n`);
+    return notReady('STORAGE_CHECK_FAILED');
+  }
 }

@@ -4,6 +4,8 @@ import path from 'node:path';
 import { getPayPalOrderDetails } from '../../paypal-api.mjs';
 import { fulfillPaidOrder } from '../../financial/fulfillment-service.mjs';
 import { DEFAULT_QUEUE_FILE, isPaidOrder, readFulfillmentQueue } from './paypal-reconciliation.mjs';
+import { postgresUrlFromEnv, getPostgresClient } from '../../data/postgres-store.mjs';
+import { createPostgresFulfillmentQueue } from './PostgresFulfillmentQueue.mjs';
 
 /**
  * Drain paid orders that are already sitting in the fulfilment queue.
@@ -174,7 +176,7 @@ export function exhaustedQueueEntries(queueFile = DEFAULT_QUEUE_FILE) {
  * @param {Date} [options.now]
  */
 export async function drainFulfillmentQueue({
-    queueFile = DEFAULT_QUEUE_FILE,
+    queueFile = null,
     paypal = { getPayPalOrderDetails },
     fulfill = (args) => fulfillPaidOrder(args),
     apply = false,
@@ -187,14 +189,35 @@ export async function drainFulfillmentQueue({
     const nowMs = new Date(now).getTime();
     const at = new Date(nowMs).toISOString();
     const cap = Math.max(1, Math.round(Number(maxAttempts) || DEFAULT_MAX_ATTEMPTS));
-    const queuePresent = fs.existsSync(queueFile);
-    const owed = queuePresent ? undeliveredQueueEntries(queueFile) : [];
+    const explicitQueueFile = queueFile !== null && queueFile !== undefined;
+    const usePostgres = !explicitQueueFile && Boolean(postgresUrlFromEnv());
+    const resolvedQueueFile = explicitQueueFile ? queueFile : (process.env.FULFILLMENT_QUEUE_FILE || DEFAULT_QUEUE_FILE);
+    let queue;
+    let queueName;
+    if (usePostgres) {
+        const client = await getPostgresClient();
+        queue = createPostgresFulfillmentQueue({ client });
+        queueName = 'postgres:fulfillment_queue';
+    } else {
+        queue = {
+            present: async () => fs.existsSync(resolvedQueueFile),
+            latest: async (orderId) => latestQueueEntries(resolvedQueueFile).get(orderId) || null,
+            undelivered: async () => undeliveredQueueEntries(resolvedQueueFile),
+            exhausted: async () => exhaustedQueueEntries(resolvedQueueFile),
+            append: async (entry) => appendEntry(resolvedQueueFile, entry),
+            recordSkip: async (entry, reason, skipAt, skipNowMs) => recordSkip(resolvedQueueFile, entry, reason, skipAt, skipNowMs)
+        };
+        queueName = resolvedQueueFile;
+    }
+    let queuePresent = false;
+    try { queuePresent = await queue.present(); } catch { queuePresent = false; }
+    const owed = queuePresent ? await queue.undelivered() : [];
     const due = owed.filter(entry => !entry.next_attempt_at || !(Date.parse(entry.next_attempt_at) > nowMs));
     const max = Math.max(1, Math.round(Number(limit) || DEFAULT_LIMIT));
     const candidates = due.slice(0, max);
     const report = {
         at,
-        queue_file: queueFile,
+        queue_file: queueName,
         queue_present: queuePresent,
         ...(queuePresent ? {} : { skipped_run: 'queue_missing' }),
         applied: Boolean(apply),
@@ -210,15 +233,15 @@ export async function drainFulfillmentQueue({
         unattempted: Math.max(0, due.length - candidates.length)
     };
 
-    const recordFailure = (entry, reason) => {
+    const recordFailure = async (entry, reason) => {
         const attempts = entry.attempts + 1;
-        const latest = latestQueueEntries(queueFile).get(entry.order_id) || {};
+        const latest = (await queue.latest(entry.order_id)) || {};
         // Keep whatever delivery state the fulfilment path wrote (e.g.
         // PENDING_EMAIL); the drain record only adds attempt bookkeeping.
         const deliveryStatus = latest.status || entry.status || null;
 
         if (attempts >= cap) {
-            appendEntry(queueFile, {
+            await queue.append({
                 ...latest,
                 timestamp: at,
                 order_id: entry.order_id,
@@ -232,7 +255,7 @@ export async function drainFulfillmentQueue({
         }
 
         const nextAttemptAt = new Date(nowMs + backoffDelayMs(attempts, { baseBackoffMs, maxBackoffMs })).toISOString();
-        appendEntry(queueFile, {
+        await queue.append({
             ...latest,
             timestamp: at,
             order_id: entry.order_id,
@@ -247,7 +270,7 @@ export async function drainFulfillmentQueue({
         try {
             order = await paypal.getPayPalOrderDetails(entry.order_id);
         } catch (error) {
-            recordFailure(entry, `order_lookup_failed: ${error?.message ?? String(error)}`);
+                            await recordFailure(entry, `order_lookup_failed: ${error?.message ?? String(error)}`);
             continue;
         }
 
@@ -255,7 +278,7 @@ export async function drainFulfillmentQueue({
             const reason = `not_paid: ${order?.status || 'unknown'}`;
             // A dry run writes nothing; the tick runs with --apply, so the
             // audit has a skip record whenever the drain is actually running.
-            const recorded = apply ? recordSkip(queueFile, entry, reason, at, nowMs) : false;
+            const recorded = apply ? await queue.recordSkip(entry, reason, at, nowMs, SKIP_HEARTBEAT_MS) : false;
             report.skipped.push({ order_id: entry.order_id, reason, recorded });
             continue;
         }
@@ -276,12 +299,12 @@ export async function drainFulfillmentQueue({
         try {
             const result = await fulfill({ order });
             if (result?.delivery === 'emailed') {
-                const latest = latestQueueEntries(queueFile).get(entry.order_id);
+                const latest = await queue.latest(entry.order_id);
                 if (statusOf(latest) !== DELIVERED_STATUS) {
                     // The ledger deduplicated this delivery, so the fulfilment
                     // path returned without queueing it. Record delivery here
                     // or the same order would be retried on every tick.
-                    appendEntry(queueFile, {
+                    await queue.append({
                         ...(latest || entry),
                         timestamp: at,
                         order_id: entry.order_id,
@@ -296,11 +319,11 @@ export async function drainFulfillmentQueue({
         } catch (error) {
             reason = error?.message ?? String(error);
         }
-        recordFailure(entry, reason);
+        await recordFailure(entry, reason);
     }
 
-    report.remaining = queuePresent ? undeliveredQueueEntries(queueFile).length : 0;
-    report.exhausted = queuePresent ? exhaustedQueueEntries(queueFile).length : 0;
+    report.remaining = queuePresent ? (await queue.undelivered()).length : 0;
+    report.exhausted = queuePresent ? (await queue.exhausted()).length : 0;
     return report;
 }
 

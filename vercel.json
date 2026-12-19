@@ -5,7 +5,7 @@
     "api/index.mjs": {
       "maxDuration": 60,
       "memory": 1024,
-      "includeFiles": "content/**",
+      "includeFiles": "content/**,db/schema.sql",
       "excludeFiles": "{data/**,doomsday-vault/**}"
     }
   },

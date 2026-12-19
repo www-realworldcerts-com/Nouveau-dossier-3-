@@ -1,6 +1,8 @@
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { postgresUrlFromEnv, getPostgresClient } from '../../data/postgres-store.mjs';
+import { createPostgresFulfillmentQueue } from './PostgresFulfillmentQueue.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -42,6 +44,14 @@ export class FulfillmentManager {
             funding: order.funding || null,
             email: order.email || null
         };
+
+        if (postgresUrlFromEnv() && !process.env.FULFILLMENT_QUEUE_FILE) {
+            const client = await getPostgresClient();
+            const queue = createPostgresFulfillmentQueue({ client });
+            await queue.append(entry);
+            console.log('✅ FULFILLMENT QUEUED: Saved to postgres fulfillment_queue');
+            return { status: 'QUEUED', timestamp: entry.timestamp, storage: 'postgres' };
+        }
 
         const logFile = fulfillmentLogPath();
         fs.appendFileSync(logFile, JSON.stringify(entry) + '\n');

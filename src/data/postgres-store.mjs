@@ -1,6 +1,4 @@
-import fs from 'node:fs';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+
 
 /**
  * Postgres store for the checkout order record.
@@ -14,21 +12,92 @@ import { fileURLToPath } from 'node:url';
  * never needs `pg` installed.
  */
 
-const here = path.dirname(fileURLToPath(import.meta.url));
-const DEFAULT_SCHEMA_FILE = path.resolve(here, '..', '..', 'db', 'schema.sql');
+export const REQUIRED_STORAGE_TABLES = Object.freeze([
+  'orders',
+  'ledger_entries',
+  'fulfillment_queue',
+  'webhook_receipts',
+  'schema_migrations'
+]);
 
 export function postgresUrlFromEnv(env = process.env) {
   return String(env.DATABASE_URL || '').trim() || null;
-}
-
-export function readSchemaSql(file = DEFAULT_SCHEMA_FILE) {
-  return fs.readFileSync(file, 'utf8');
 }
 
 export async function createPostgresPool(url = postgresUrlFromEnv()) {
   const { default: pg } = await import('pg');
   // `pg` reads sslmode from the URL; only "disable" needs a word here.
   return new pg.Pool({ connectionString: url, ssl: /sslmode=disable/i.test(url) ? false : undefined });
+}
+
+let poolFactory = createPostgresPool;
+
+/** Replace the pool factory in tests. Production uses createPostgresPool. */
+export function setPostgresPoolFactory(factory) {
+  poolFactory = typeof factory === 'function' ? factory : createPostgresPool;
+}
+
+export async function openPostgresPool(url = postgresUrlFromEnv()) {
+  return poolFactory(url);
+}
+
+const sharedClients = new Map();
+
+/**
+ * One pooled client per database URL, with the schema applied once. Adapters for
+ * the ledger, queue, and webhook registry share this client so a deploy uses
+ * one connection pool and one migration path.
+ */
+export async function getPostgresClient(env = process.env) {
+  const url = postgresUrlFromEnv(env);
+  if (!url) return null;
+  if (sharedClients.has(url)) return sharedClients.get(url);
+
+  const pending = (async () => {
+    // Tables come from the numbered migrations. Do not create them here, so the
+    // storage readiness check reports a real missing-table state.
+    return openPostgresPool(url);
+  })();
+  sharedClients.set(url, pending);
+  pending.catch(() => {
+    if (sharedClients.get(url) === pending) sharedClients.delete(url);
+  });
+  return pending;
+}
+
+/** Run work in one transaction on a pooled or injected client. */
+export async function withPostgresTransaction(client, work) {
+  if (!client || typeof client.query !== 'function') {
+    throw new Error('withPostgresTransaction requires a client with query()');
+  }
+  if (typeof client.connect === 'function') {
+    const connection = await client.connect();
+    try {
+      await connection.query('BEGIN');
+      const result = await work(connection);
+      await connection.query('COMMIT');
+      return result;
+    } catch (error) {
+      try { await connection.query('ROLLBACK'); } catch {}
+      throw error;
+    } finally {
+      connection.release?.();
+    }
+  }
+  await client.query('BEGIN');
+  try {
+    const result = await work(client);
+    await client.query('COMMIT');
+    return result;
+  } catch (error) {
+    try { await client.query('ROLLBACK'); } catch {}
+    throw error;
+  }
+}
+
+/** Test helper: clear cached clients after replacing the pool factory. */
+export function resetPostgresRuntimeForTests() {
+  sharedClients.clear();
 }
 
 /**
@@ -42,9 +111,26 @@ export function createPostgresStore({ client } = {}) {
   const query = (text, params) => client.query(text, params);
 
   return {
-    /** Apply db/schema.sql. Safe on every boot: every statement is IF NOT EXISTS. */
-    async ensureSchema() {
-      await query(readSchemaSql());
+    /** Confirm the shared checkout tables exist in the connected database. */
+    async checkStorageReadiness() {
+      const required = [...REQUIRED_STORAGE_TABLES];
+      const present = [];
+      const missing = [];
+      for (const table of required) {
+        try {
+          await query(`SELECT 1 FROM ${table} LIMIT 0`);
+          present.push(table);
+        } catch {
+          missing.push(table);
+        }
+      }
+      return {
+        ok: missing.length === 0,
+        ready: missing.length === 0,
+        required,
+        present,
+        missing
+      };
     },
 
     /**

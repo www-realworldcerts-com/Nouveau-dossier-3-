@@ -3,6 +3,7 @@ import fs from 'fs';
 import path from 'path';
 import { MutexLock } from '../utils/MutexLock.mjs';
 import { readEncryptedJson, writeJsonAtomic } from '../security/data-at-rest.mjs';
+import { getPostgresClient, postgresUrlFromEnv } from '../data/postgres-store.mjs';
 
 const LEDGER_PATH = path.resolve(
   process.env.SETTLEMENT_LEDGER_PATH || path.join(process.cwd(), 'data', 'financial', 'settlement_ledger.json')
@@ -38,7 +39,21 @@ function addDailyUsage(data, channel, amount, at) {
 export class SettlementLedger {
   constructor() {
     this.lock = new MutexLock('settlement_ledger');
-    this.ensureLedgerExists();
+    if (process.env.SETTLEMENT_LEDGER_PATH || !postgresUrlFromEnv()) this.ensureLedgerExists();
+  }
+
+  async postgresLedger() {
+    if (process.env.SETTLEMENT_LEDGER_PATH) return null;
+    if (!postgresUrlFromEnv()) return null;
+    if (!this._postgresLedgerPromise) {
+      this._postgresLedgerPromise = (async () => {
+        const { createPostgresSettlementLedger } = await import('./PostgresSettlementLedger.mjs');
+        const client = await getPostgresClient();
+        return createPostgresSettlementLedger({ client });
+      })();
+      this._postgresLedgerPromise.catch(() => { this._postgresLedgerPromise = null; });
+    }
+    return this._postgresLedgerPromise;
   }
 
   ensureLedgerExists() {
@@ -67,6 +82,8 @@ export class SettlementLedger {
   }
 
   async getDailyUsage(channel) {
+    const postgres = await this.postgresLedger();
+    if (postgres) return postgres.getDailyUsage(channel);
     // Read-only, but should be consistent
     return await this.lock.runExclusive(() => {
         const data = this.getLedger();
@@ -80,6 +97,8 @@ export class SettlementLedger {
   }
 
   async recordTransaction(channel, amount, status, txId, details = {}) {
+    const postgres = await this.postgresLedger();
+    if (postgres) return postgres.recordTransaction(channel, amount, status, txId, details);
     return await this.lock.runExclusive(() => {
         const data = this.getLedger();
         const today = new Date().toISOString().split('T')[0];
@@ -118,8 +137,11 @@ export class SettlementLedger {
     currency = 'USD',
     costCents = 0,
     productId = null,
+    captureId = null,
     now = new Date()
   }) {
+    const postgres = await this.postgresLedger();
+    if (postgres) return postgres.prepayFulfillment({ orderId, revenueAmount, currency, costCents, productId, captureId, now });
     return await this.lock.runExclusive(() => {
       const data = this.getLedger();
       if (!Array.isArray(data.transactions)) data.transactions = [];
@@ -221,6 +243,8 @@ export class SettlementLedger {
 
   /** Persist the access-email outcome on the prepayment for retry idempotency. */
   async markFulfillmentEmail(orderId, { status, emailId = null, reason = null, at = new Date() } = {}) {
+    const postgres = await this.postgresLedger();
+    if (postgres) return postgres.markFulfillmentEmail(orderId, { status, emailId, reason, at });
     return await this.lock.runExclusive(() => {
       const data = this.getLedger();
       const orderKey = String(orderId || '').trim();
@@ -243,6 +267,8 @@ export class SettlementLedger {
   }
 
   async queueTransaction(channel, amount, reason) {
+    const postgres = await this.postgresLedger();
+    if (postgres) return postgres.queueTransaction(channel, amount, reason);
     return await this.lock.runExclusive(() => {
         const data = this.getLedger();
         const queueItem = {

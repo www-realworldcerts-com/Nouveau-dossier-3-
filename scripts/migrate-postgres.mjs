@@ -1,30 +1,50 @@
 #!/usr/bin/env node
-/**
- * Apply db/schema.sql to the database named by DATABASE_URL.
- *
- * Safe to run more than once: every statement is IF NOT EXISTS.
- *
- * Usage:
- *   DATABASE_URL=postgres://... node scripts/migrate-postgres.mjs
- */
-import { createPostgresPool, postgresUrlFromEnv, readSchemaSql } from '../src/data/postgres-store.mjs';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { openPostgresPool, postgresUrlFromEnv } from '../src/data/postgres-store.mjs';
 
-async function main() {
-    if (!postgresUrlFromEnv()) {
-        process.stderr.write('DATABASE_URL is not set. Save it as a project secret, then run this again.\n');
-        process.exitCode = 1;
-        return;
-    }
-    const pool = await createPostgresPool();
-    try {
-        await pool.query(readSchemaSql());
-        process.stdout.write(`${JSON.stringify({ ok: true, applied: 'db/schema.sql' })}\n`);
-    } finally {
-        await pool.end();
-    }
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const dir = path.resolve(root, 'db', 'migrations');
+
+function migrations() {
+  return fs.readdirSync(dir)
+    .filter((name) => /^\d+_.*\.up\.sql$/.test(name))
+    .map((name) => ({
+      version: name.replace(/\.up\.sql$/, ''),
+      number: Number(name.match(/^(\d+)/)[1]),
+      up: path.join(dir, name),
+      down: path.join(dir, name.replace(/\.up\.sql$/, '.down.sql'))
+    }))
+    .sort((a, b) => a.number - b.number);
 }
 
-main().catch((error) => {
-    process.stderr.write(`${error?.message ?? String(error)}\n`);
+async function main() {
+  if (!postgresUrlFromEnv()) {
+    console.error('DATABASE_URL is not set.');
     process.exitCode = 1;
-});
+    return;
+  }
+  const pool = await openPostgresPool();
+  try {
+    await pool.query(`CREATE TABLE IF NOT EXISTS schema_migrations (
+      version text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now()
+    )`);
+
+    const applied = (await pool.query('SELECT version FROM schema_migrations ORDER BY applied_at')).rows.map((r) => r.version);
+    const appliedSet = new Set(applied);
+    const ordered = migrations();
+
+    const pending = ordered.filter((m) => !appliedSet.has(m.version));
+    for (const migration of pending) {
+      await pool.query(fs.readFileSync(migration.up, 'utf8'));
+      await pool.query('INSERT INTO schema_migrations (version) VALUES ($1) ON CONFLICT DO NOTHING', [migration.version]);
+      console.log(`Applied ${migration.version}.`);
+    }
+    if (pending.length === 0) console.log('No pending migrations.');
+  } finally {
+    await pool.end();
+  }
+}
+
+main().catch((error) => { console.error(error?.message ?? error); process.exitCode = 1; });

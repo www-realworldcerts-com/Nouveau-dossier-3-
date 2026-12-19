@@ -12,7 +12,17 @@ const RETURN_URL = encodeURIComponent('https://www.realworldcerts.com/buy/succes
 const CANCEL_URL = encodeURIComponent('https://www.realworldcerts.com/buy/cancel');
 
 const PROBE = String.raw`
-import handler from './api/index.mjs';
+import { setPostgresPoolFactory } from './src/data/postgres-store.mjs';
+
+setPostgresPoolFactory(async () => ({
+  async query(text) {
+    if (String(text).includes('information_schema.tables')) {
+      return { rows: ['orders', 'ledger_entries', 'fulfillment_queue', 'webhook_receipts'].map((table_name) => ({ table_name })) };
+    }
+    return { rows: [] };
+  }
+}));
+const handler = (await import('./api/index.mjs')).default;
 
 globalThis.__orderCreateCalls = 0;
 globalThis.__orderHeaders = [];
@@ -99,6 +109,7 @@ function baseEnv() {
         PAYPAL_RETURN_URL: '',
         PAYPAL_CANCEL_URL: '',
         FULFILLMENT_ENABLED: 'false',
+        DATABASE_URL: 'postgres://test/test',
         VERCEL: '1'
     };
 }

@@ -36,7 +36,8 @@ import { courseMaterialFor, escapeHtml, fulfillPaidOrder, verifyAccessToken } fr
 import { isCourseSellable } from "./sales/course-content.mjs";
 import { fulfillVerifiedWebhookEvent } from "./financial/webhook-fulfillment.mjs";
 import { loadCourseCatalog, productsFromCatalog, storefrontPricePayload } from "./sales/course-catalog.mjs";
-import { getCheckoutOrderStore } from "./sales/checkout-order-store.mjs";
+import { checkCheckoutStorageReadiness, getCheckoutOrderStore } from "./sales/checkout-order-store.mjs";
+import { getPostgresClient } from "./data/postgres-store.mjs";
 import {
   createPriceQuote,
   encodePayPalCustomId,
@@ -506,6 +507,18 @@ function pickApprovalUrl(order) {
 
 function shouldCreatePayPalOrders() {
   return (process.env.PAYPAL_ENABLE_ORDER_CREATE ?? "false").toLowerCase() === "true";
+}
+
+async function checkoutStorageReady(res) {
+  const readiness = await checkCheckoutStorageReadiness();
+  if (readiness.ok) return true;
+  json(res, 503, {
+    ok: false,
+    code: "STORAGE_NOT_READY",
+    error: "Checkout storage is not ready. Order creation and capture stay disabled until Postgres and the required tables are available.",
+    storage_readiness: readiness
+  });
+  return false;
 }
 
 async function createPayPalCheckoutOrder({ amount, currency, description, customId, productId, quoteId, catalogVersion, catalogDigest, returnUrl, cancelUrl, requestId = null }) {
@@ -1740,6 +1753,9 @@ if (args.check === true || args["config-check"] === true) {
         live: getEnvBool("SWARM_LIVE", false),
         dedupe: dedupeStore.stats(),
         config: getConfigCheck(),
+        // A real connection and table check, separate from the presence-only
+        // money readiness report. Order routes stay closed while this fails.
+        storage_readiness: await checkCheckoutStorageReadiness(),
         // The deployment is the only place that knows whether a paid order can
         // actually be taken, so the audit reads the answer from here.
         money_readiness: getMoneyReadinessReport(),
@@ -1952,6 +1968,7 @@ if (args.check === true || args["config-check"] === true) {
         json(res, 403, { ok: false, error: "Order capture disabled (set PAYPAL_ENABLE_ORDER_CREATE=true)" });
         return;
       }
+      if (!(await checkoutStorageReady(res))) return;
       try {
         requireLiveMode("capture PayPal order");
       } catch (e) {
@@ -2138,6 +2155,7 @@ if (args.check === true || args["config-check"] === true) {
         json(res, 403, { ok: false, error: "Order creation disabled (set PAYPAL_ENABLE_ORDER_CREATE=true)" });
         return;
       }
+      if (!(await checkoutStorageReady(res))) return;
       try {
         requireLiveMode("create PayPal order");
       } catch (e) {

@@ -1,6 +1,7 @@
 import path from 'node:path';
 
 import { appendNdjson, readNdjson } from '../../sales/catalog.mjs';
+import { getPostgresClient, postgresUrlFromEnv } from '../../data/postgres-store.mjs';
 
 /**
  * Registry of webhooks we actually received and PayPal actually verified.
@@ -165,7 +166,75 @@ export function remoteWebhookRegistry({ url, token = '', fetchImpl = globalThis.
     };
 }
 
+export function postgresWebhookRegistry({ client = null, env = process.env } = {}) {
+    const getClient = async () => client || await getPostgresClient(env);
+    return {
+        kind: 'postgres',
+        durable: true,
+        reason: null,
+        target: 'postgres:webhook_receipts',
+        async record(entry) {
+            const conn = await getClient();
+            const pspId = normalizeWebhookId(entry?.psp_id);
+            if (!pspId) return { recorded: false, reason: 'no_provider_transaction_id', entry };
+            const eventId = normalizeWebhookId(entry?.event_id) || null;
+            const transmissionId = normalizeWebhookId(entry?.transmission_id) || null;
+            const amountCents = Number.isFinite(Number(entry?.amount)) ? Math.round(Number(entry.amount) * 100) : null;
+            const currency = entry?.currency ? String(entry.currency).trim().toUpperCase() : null;
+            const verifiedAt = entry?.verified_at ? new Date(entry.verified_at).toISOString() : new Date().toISOString();
+            const payload = { ...entry, psp_id: pspId, verified_at: verifiedAt };
+            const result = await conn.query(
+                `INSERT INTO webhook_receipts (psp_id, provider, event_id, transmission_id, amount_cents, currency, verified_at, payload)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7::timestamptz, $8::jsonb)
+                 ON CONFLICT DO NOTHING
+                 RETURNING psp_id`,
+                [pspId, normalizeWebhookId(entry?.provider) || 'paypal', eventId, transmissionId, amountCents, currency, verifiedAt, JSON.stringify(payload)]
+            );
+            if (!result?.rows?.length) {
+                return { recorded: false, reason: 'already_recorded', entry: payload };
+            }
+            return { recorded: true, entry: payload };
+        },
+        async entries() {
+            const conn = await getClient();
+            const result = await conn.query(
+                `SELECT psp_id, provider, event_id, transmission_id, amount_cents, currency, verified_at, payload
+                   FROM webhook_receipts
+                  ORDER BY verified_at ASC`
+            );
+            return (result?.rows ?? []).map((row) => {
+                const payload = row.payload && typeof row.payload === 'object' ? row.payload : {};
+                const entry = { ...payload };
+                entry.psp_id = row.psp_id;
+                entry.provider = row.provider || entry.provider || 'paypal';
+                entry.event_id = row.event_id ?? entry.event_id;
+                entry.transmission_id = row.transmission_id ?? entry.transmission_id;
+                if (row.amount_cents != null) entry.amount = Number(row.amount_cents) / 100;
+                if (row.currency) entry.currency = row.currency;
+                entry.verified_at = row.verified_at ? new Date(row.verified_at).toISOString() : entry.verified_at;
+                return entry;
+            });
+        },
+        async has(id) {
+            const target = normalizeWebhookId(id);
+            if (!target) return false;
+            const conn = await getClient();
+            const result = await conn.query(
+                `SELECT 1 FROM webhook_receipts WHERE psp_id = $1 OR event_id = $1 OR transmission_id = $1 LIMIT 1`,
+                [target]
+            );
+            return (result?.rows?.length || 0) > 0;
+        }
+    };
+}
+
 export function resolveWebhookRegistry({ env = process.env, fetchImpl } = {}) {
+    if (normalizeWebhookId(env.PSP_WEBHOOK_REGISTRY_FILE)) {
+        return fileWebhookRegistry({ env });
+    }
+    if (postgresUrlFromEnv(env)) {
+        return postgresWebhookRegistry({ env });
+    }
     const url = normalizeWebhookId(env.PSP_WEBHOOK_REGISTRY_URL);
     if (url) {
         return remoteWebhookRegistry({
@@ -181,7 +250,9 @@ export function registryStatus(store = resolveWebhookRegistry()) {
     return {
         kind: store?.kind ?? null,
         durable: store?.durable === true,
-        target: store?.kind === 'remote' ? store.url : (store?.file ?? null),
+        target: store?.kind === 'remote'
+          ? store.url
+          : (store?.kind === 'postgres' ? (store.target ?? 'postgres:webhook_receipts') : (store?.file ?? null)),
         reason: store?.reason ?? null
     };
 }

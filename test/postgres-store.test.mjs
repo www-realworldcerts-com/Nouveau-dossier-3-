@@ -3,8 +3,7 @@ import test from 'node:test';
 
 import {
     createPostgresStore,
-    postgresUrlFromEnv,
-    readSchemaSql
+    postgresUrlFromEnv
 } from '../src/data/postgres-store.mjs';
 import { getCheckoutOrderStore } from '../src/sales/checkout-order-store.mjs';
 
@@ -43,12 +42,6 @@ test('markOrderCreated stamps the provider order id on the quote row', async () 
 
     assert.match(client.calls[0].text, /^UPDATE orders/);
     assert.deepEqual(client.calls[0].params, ['q1', 'ORDER-1']);
-});
-
-test('the schema makes the quote and the provider order unique', () => {
-    const sql = readSchemaSql();
-    assert.match(sql, /quote_id\s+text NOT NULL UNIQUE/);
-    assert.match(sql, /provider_order_id text UNIQUE/);
 });
 
 test('no database URL means no store', async () => {

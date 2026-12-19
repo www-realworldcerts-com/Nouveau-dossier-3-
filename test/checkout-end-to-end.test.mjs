@@ -22,6 +22,7 @@ const BUYER_EMAIL = 'buyer@example.com';
 const probe = String.raw`
 import fs from 'node:fs';
 import { startStub } from '${STUB_HREF}';
+import { setPostgresPoolFactory } from './src/data/postgres-store.mjs';
 
 let orderBody = null;
 const hits = [];
@@ -82,6 +83,27 @@ globalThis.fetch = (input, init) => {
   return realFetch(input, init);
 };
 
+setPostgresPoolFactory(async () => ({
+  async query(text, params) {
+    const sql = String(text);
+    if (sql.includes('information_schema.tables')) {
+      return { rows: ['orders', 'ledger_entries', 'fulfillment_queue', 'webhook_receipts'].map((table_name) => ({ table_name })) };
+    }
+    if (sql.includes('pg_advisory_xact_lock') || sql.includes('BEGIN') || sql.includes('COMMIT') || sql.includes('ROLLBACK')) {
+      return { rows: [] };
+    }
+    if (sql.includes('COALESCE(SUM')) {
+      return { rows: [{ available_cents: '1900' }] };
+    }
+    if (sql.includes('UPDATE ledger_entries')) {
+      return { rows: [{ entry_key: 'ful_ORDER-E2E', channel: 'FULFILLMENT', amount_cents: 0, status: 'COMPLETED', created_at: new Date().toISOString(), details: { email_status: 'sent', email_id: 'email-e2e-1' } }] };
+    }
+    if (sql.includes('INSERT INTO ledger_entries') && sql.includes('RETURNING')) {
+      return { rows: [{ entry_key: (params && params[0]) || 'ful_ORDER-E2E', channel: 'FULFILLMENT', amount_cents: 0, status: 'COMPLETED', created_at: new Date().toISOString(), details: {} }] };
+    }
+    return { rows: [] };
+  }
+}));
 const handler = (await import('./api/index.mjs')).default;
 
 function call(url, method = 'GET', body = '{}') {
@@ -184,6 +206,7 @@ function runProbe() {
                 PAYPAL_RETURN_URL: '',
                 PAYPAL_CANCEL_URL: '',
                 PAYPAL_WEBHOOK_ID: 'WH-TEST',
+                DATABASE_URL: 'postgres://test/test',
                 VERCEL: ''
             }
         });

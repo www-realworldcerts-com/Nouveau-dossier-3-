@@ -60,7 +60,7 @@ async function main() {
         // Same queue the webhook writes, including its FULFILLMENT_QUEUE_FILE override.
         queueFile: typeof flags.queue === 'string'
             ? flags.queue
-            : (process.env.FULFILLMENT_QUEUE_FILE || DEFAULT_QUEUE_FILE),
+            : (process.env.FULFILLMENT_QUEUE_FILE || undefined),
         apply: Boolean(flags.apply),
         limit: numeric(flags.limit),
         maxAttempts: numeric(flags['max-attempts']),

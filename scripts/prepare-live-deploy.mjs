@@ -133,7 +133,12 @@ for (const rel of serverFiles) {
     const dest = rel === 'api/index.mjs' ? 'live-server/api/index.mjs' : `live-server/${rel}`;
     overlaySources.set(dest, rel);
 }
-for (const rel of [...rootFiles, ...courseGuides]) overlaySources.set(rel, rel);
+for (const rel of [...rootFiles, ...courseGuides]) {
+    // live-server/src/data/postgres-store.mjs resolves ../../db/schema.sql
+    // against live-server/, so ship the schema inside the live-server tree.
+    const dest = rel === 'db/schema.sql' ? 'live-server/db/schema.sql' : rel;
+    overlaySources.set(dest, rel);
+}
 const expectedNames = [...overlaySources.keys(), wrapperRel, 'vercel.json'].sort();
 
 function listFiles(dir, rel = '') {

@@ -4,8 +4,11 @@
  * overlay still matches HEAD. Uncommitted working-tree edits are not included.
  *
  * Usage:
- *   node scripts/prepare-live-deploy.mjs           rebuild the overlay, then check it
- *   node scripts/prepare-live-deploy.mjs --check   check the existing overlay only
+ *   node scripts/prepare-live-deploy.mjs                 rebuild the overlay, then check it
+ *   node scripts/prepare-live-deploy.mjs --check         check the existing overlay only
+ *   node scripts/prepare-live-deploy.mjs --apply <dir>   copy the overlay into a swarm clone
+ *                                                        and merge the package.json additions
+ *                                                        (pg dependency and engines.node 22.x)
  */
 import { execFileSync, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
@@ -23,18 +26,35 @@ const vercelPath = path.join(overlayRoot, 'vercel.json');
 const wrapperRel = 'api/live-server.mjs';
 const wrapperText = 'export { default } from "../live-server/api/index.mjs";\n';
 
-const args = new Set(process.argv.slice(2));
-if (args.has('--help') || args.has('-h')) {
-    process.stdout.write('Usage: node scripts/prepare-live-deploy.mjs [--check]\n');
-    process.exit(0);
-}
-for (const arg of args) {
-    if (arg !== '--check') {
-        process.stderr.write(`Unknown argument: ${arg}\nUsage: node scripts/prepare-live-deploy.mjs [--check]\n`);
+const usage = 'Usage: node scripts/prepare-live-deploy.mjs [--check] [--apply <dir>]\n';
+let checkOnly = false;
+let applyDir = null;
+const rawArgs = process.argv.slice(2);
+for (let i = 0; i < rawArgs.length; i += 1) {
+    const arg = rawArgs[i];
+    if (arg === '--help' || arg === '-h') {
+        process.stdout.write(usage);
+        process.exit(0);
+    } else if (arg === '--check') {
+        checkOnly = true;
+    } else if (arg === '--apply') {
+        applyDir = rawArgs[i + 1];
+        i += 1;
+        if (!applyDir) {
+            process.stderr.write(`--apply needs a directory\n${usage}`);
+            process.exit(2);
+        }
+    } else if (arg.startsWith('--apply=')) {
+        applyDir = arg.slice('--apply='.length);
+        if (!applyDir) {
+            process.stderr.write(`--apply needs a directory\n${usage}`);
+            process.exit(2);
+        }
+    } else {
+        process.stderr.write(`Unknown argument: ${arg}\n${usage}`);
         process.exit(2);
     }
 }
-const checkOnly = args.has('--check');
 
 function gitText(argv) {
     return execFileSync('git', argv, { cwd: repoRoot, encoding: 'utf8', maxBuffer: 128 * 1024 * 1024 });
@@ -234,3 +254,47 @@ process.stdout.write(
     + `${courseGuides.length} committed course guides, `
     + `wrapper and merged vercel.json valid, manifest matches.\n`
 );
+
+if (applyDir) {
+    const targetRoot = path.resolve(applyDir);
+    const targetPkgPath = path.join(targetRoot, 'package.json');
+    if (!fs.existsSync(targetPkgPath)) {
+        process.stderr.write(`Apply target has no package.json: ${targetRoot}\n`);
+        process.exit(2);
+    }
+
+    // Copy the overlay files into the swarm clone.
+    for (const rel of actualFiles) {
+        const full = path.join(targetRoot, rel);
+        fs.mkdirSync(path.dirname(full), { recursive: true });
+        fs.copyFileSync(path.join(overlayRoot, rel), full);
+    }
+
+    // Merge the package.json additions into the swarm package.json.
+    const targetPkg = JSON.parse(fs.readFileSync(targetPkgPath, 'utf8'));
+    const deps = { ...(targetPkg.dependencies || {}) };
+    for (const [name, version] of Object.entries(additions.dependencies)) deps[name] = version;
+    const sortedDeps = Object.fromEntries(Object.keys(deps).sort().map((name) => [name, deps[name]]));
+    const merged = {};
+    const hadEngines = Boolean(targetPkg.engines);
+    let enginesPlaced = false;
+    for (const [key, value] of Object.entries(targetPkg)) {
+        if (key === 'dependencies') {
+            merged.dependencies = sortedDeps;
+        } else if (key === 'engines') {
+            merged.engines = { ...value, ...additions.engines };
+            enginesPlaced = true;
+        } else {
+            merged[key] = value;
+            if (key === 'private' && !hadEngines) {
+                merged.engines = { ...additions.engines };
+                enginesPlaced = true;
+            }
+        }
+    }
+    if (!targetPkg.dependencies) merged.dependencies = sortedDeps;
+    if (!enginesPlaced) merged.engines = { ...(targetPkg.engines || {}), ...additions.engines };
+    fs.writeFileSync(targetPkgPath, `${JSON.stringify(merged, null, 2)}\n`);
+
+    process.stdout.write(`Applied the overlay and package.json additions to ${targetRoot}\n`);
+}

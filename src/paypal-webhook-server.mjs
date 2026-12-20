@@ -1878,7 +1878,7 @@ if (args.check === true || args["config-check"] === true) {
       return;
     }
 
-    if (pathname === "/refund-policy" || pathname === "/terms") {
+    if (pathname === "/refund-policy") {
       if (req.method !== "GET") {
         json(res, 405, { ok: false, error: "Method not allowed" });
         return;

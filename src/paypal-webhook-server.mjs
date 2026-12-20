@@ -741,58 +741,6 @@ a{color:#8ab4ff}h1{font-size:24px;margin:0 0 8px}p{line-height:1.55;color:#b8c1c
 </body></html>`;
 }
 
-function refundPolicyPage() {
-  return `<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Refund policy and terms · RealWorldCerts</title>
-<style>
-body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#0b0c10;color:#eaeef2}
-main{max-width:720px;margin:0 auto;padding:28px 20px}.card{border:1px solid #1e2532;border-radius:12px;padding:20px;background:#0e1118}
-a{color:#8ab4ff}h1{font-size:24px;margin:0 0 8px}h2{font-size:18px;margin:24px 0 8px}p,li{line-height:1.55;color:#b8c1cf}.muted{font-size:13px;color:#8b949e}
-</style>
-</head>
-<body><main><div class="card">
-<h1>Refund policy and terms</h1>
-<p class="muted">Last updated: 20 December 2026</p>
-<p>This page applies to the digital courses sold on RealWorldCerts. Read it before you buy.</p>
-<h2>What you buy</h2>
-<ul>
-<li>Each course is a digital study guide for exam preparation. It has lessons, examples and self-check questions.</li>
-<li>Each course costs one payment in USD. The price is shown before you pay.</li>
-<li>We accept payment through PayPal. PayPal confirms the payment and charges your account.</li>
-<li>After PayPal confirms the payment, we send an email with an access pass. The pass contains your course material. The access token in the pass is valid for 365 days from the purchase date.</li>
-<li>The course is not a physical product. It is not an official exam, an exam voucher or a certificate.</li>
-<li>RealWorldCerts is not affiliated with or endorsed by any certification body. Exam rules and questions can change, so also check the official exam guide for your exam.</li>
-<li>We do not guarantee that you will pass an exam.</li>
-</ul>
-<h2>Refund policy</h2>
-<ul>
-<li>If you are not satisfied, email <a href="mailto:billing@realworldcerts.com">billing@realworldcerts.com</a> within 7 days of your purchase. Give your order reference or the email address you used for payment. You do not need to give a reason.</li>
-<li>We start the refund within 5 business days. We refund the full price of the course to the original PayPal account. PayPal usually sends the money back within 5 to 10 business days, depending on your bank.</li>
-<li>If your access email does not arrive, email us and we will resend it. If we cannot deliver access, you get a full refund.</li>
-<li>If PayPal charges you twice for the same course, email us. We refund the duplicate charge.</li>
-<li>When we refund a course, your access to that course ends.</li>
-<li>This policy does not limit any rights you have under the law in your country.</li>
-</ul>
-<h2>Terms of sale</h2>
-<ul>
-<li>By paying for a course, you accept these terms.</li>
-<li>Your access is for your personal use. Do not share, copy, resell or republish the course material.</li>
-<li>You may use the course material for your own study. We keep all rights to the content, except the rights these terms give you.</li>
-<li>Do not use the course material or the checkout in a way that breaks the law or harms the site or other users.</li>
-<li>We may correct an error in the catalog or a price before a sale. We may update course content to improve it or to match exam changes.</li>
-<li>If a part of these terms is not valid, the other parts still apply.</li>
-<li>We may change this page. The version on this page at the time of your purchase applies to that purchase.</li>
-</ul>
-<h2>Contact</h2>
-<p>Email <a href="mailto:billing@realworldcerts.com">billing@realworldcerts.com</a> for refunds, access problems or questions about these terms.</p>
-<p class="muted"><a href="/buy">Back to checkout</a></p>
-</div></main></body></html>`;
-}
-
 function buySuccessPage() {
   return `<!doctype html>
 <html lang="en">
@@ -1875,15 +1823,6 @@ if (args.check === true || args["config-check"] === true) {
         }
       }
       html(res, 200, buyPage(), session.setCookie ? { "Set-Cookie": session.setCookie } : {});
-      return;
-    }
-
-    if (pathname === "/refund-policy") {
-      if (req.method !== "GET") {
-        json(res, 405, { ok: false, error: "Method not allowed" });
-        return;
-      }
-      html(res, 200, refundPolicyPage());
       return;
     }
 

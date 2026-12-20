@@ -94,8 +94,7 @@ for (const rel of serverFiles) {
 const rootFiles = [
     'config/course-catalog.json',
     'content/authored-courses.json',
-    'data/store-prices.json',
-    'db/schema.sql'
+    'data/store-prices.json'
 ];
 // Only the hand-authored (sellable) guides ship to the live repo. The 295
 // generated guides are never served to buyers (checkout is gated), so shipping
@@ -147,10 +146,7 @@ for (const rel of serverFiles) {
     overlaySources.set(dest, rel);
 }
 for (const rel of [...rootFiles, ...courseGuides]) {
-    // live-server/src/data/postgres-store.mjs resolves ../../db/schema.sql
-    // against live-server/, so ship the schema inside the live-server tree.
-    const dest = rel === 'db/schema.sql' ? 'live-server/db/schema.sql' : rel;
-    overlaySources.set(dest, rel);
+    overlaySources.set(rel, rel);
 }
 const expectedNames = [...overlaySources.keys(), wrapperRel, 'vercel.json'].sort();
 

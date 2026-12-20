@@ -86,9 +86,6 @@ globalThis.fetch = (input, init) => {
 setPostgresPoolFactory(async () => ({
   async query(text, params) {
     const sql = String(text);
-    if (sql.includes('information_schema.tables')) {
-      return { rows: ['orders', 'ledger_entries', 'fulfillment_queue', 'webhook_receipts'].map((table_name) => ({ table_name })) };
-    }
     if (sql.includes('pg_advisory_xact_lock') || sql.includes('BEGIN') || sql.includes('COMMIT') || sql.includes('ROLLBACK')) {
       return { rows: [] };
     }

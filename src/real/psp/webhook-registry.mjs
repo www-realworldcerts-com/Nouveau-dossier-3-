@@ -186,7 +186,7 @@ export function postgresWebhookRegistry({ client = null, env = process.env } = {
             const result = await conn.query(
                 `INSERT INTO webhook_receipts (psp_id, provider, event_id, transmission_id, amount_cents, currency, verified_at, payload)
                  VALUES ($1, $2, $3, $4, $5, $6, $7::timestamptz, $8::jsonb)
-                 ON CONFLICT DO NOTHING
+                 ON CONFLICT (psp_id) DO NOTHING
                  RETURNING psp_id`,
                 [pspId, normalizeWebhookId(entry?.provider) || 'paypal', eventId, transmissionId, amountCents, currency, verifiedAt, JSON.stringify(payload)]
             );

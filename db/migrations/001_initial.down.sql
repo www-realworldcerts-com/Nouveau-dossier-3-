@@ -1,1 +1,0 @@
-DROP TABLE IF EXISTS orders, ledger_entries, fulfillment_queue, webhook_receipts, schema_migrations CASCADE;

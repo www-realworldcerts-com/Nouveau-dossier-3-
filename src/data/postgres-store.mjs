@@ -53,11 +53,7 @@ export async function getPostgresClient(env = process.env) {
   if (!url) return null;
   if (sharedClients.has(url)) return sharedClients.get(url);
 
-  const pending = (async () => {
-    // Tables come from the numbered migrations. Do not create them here, so the
-    // storage readiness check reports a real missing-table state.
-    return openPostgresPool(url);
-  })();
+  const pending = (async () => openPostgresPool(url))();
   sharedClients.set(url, pending);
   pending.catch(() => {
     if (sharedClients.get(url) === pending) sharedClients.delete(url);
@@ -70,28 +66,18 @@ export async function withPostgresTransaction(client, work) {
   if (!client || typeof client.query !== 'function') {
     throw new Error('withPostgresTransaction requires a client with query()');
   }
-  if (typeof client.connect === 'function') {
-    const connection = await client.connect();
-    try {
-      await connection.query('BEGIN');
-      const result = await work(connection);
-      await connection.query('COMMIT');
-      return result;
-    } catch (error) {
-      try { await connection.query('ROLLBACK'); } catch {}
-      throw error;
-    } finally {
-      connection.release?.();
-    }
-  }
-  await client.query('BEGIN');
+  const ownsConnection = typeof client.connect === 'function';
+  const connection = ownsConnection ? await client.connect() : client;
   try {
-    const result = await work(client);
-    await client.query('COMMIT');
+    await connection.query('BEGIN');
+    const result = await work(connection);
+    await connection.query('COMMIT');
     return result;
   } catch (error) {
-    try { await client.query('ROLLBACK'); } catch {}
+    try { await connection.query('ROLLBACK'); } catch {}
     throw error;
+  } finally {
+    if (ownsConnection) connection.release?.();
   }
 }
 

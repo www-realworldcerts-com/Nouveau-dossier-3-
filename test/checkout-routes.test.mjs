@@ -13,10 +13,7 @@ import { encodePayPalCustomId, encodePayPalInvoiceId } from './src/sales/price-q
 import { setPostgresPoolFactory } from './src/data/postgres-store.mjs';
 
 setPostgresPoolFactory(async () => ({
-  async query(text) {
-    if (String(text).includes('information_schema.tables')) {
-      return { rows: ['orders', 'ledger_entries', 'fulfillment_queue', 'webhook_receipts'].map((table_name) => ({ table_name })) };
-    }
+  async query() {
     return { rows: [] };
   }
 }));
@@ -234,10 +231,7 @@ const rateLimitProbe = String.raw`
 import { setPostgresPoolFactory } from './src/data/postgres-store.mjs';
 
 setPostgresPoolFactory(async () => ({
-  async query(text) {
-    if (String(text).includes('information_schema.tables')) {
-      return { rows: ['orders', 'ledger_entries', 'fulfillment_queue', 'webhook_receipts'].map((table_name) => ({ table_name })) };
-    }
+  async query() {
     return { rows: [] };
   }
 }));

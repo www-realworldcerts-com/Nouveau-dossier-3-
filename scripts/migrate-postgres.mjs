@@ -13,8 +13,7 @@ function migrations() {
     .map((name) => ({
       version: name.replace(/\.up\.sql$/, ''),
       number: Number(name.match(/^(\d+)/)[1]),
-      up: path.join(dir, name),
-      down: path.join(dir, name.replace(/\.up\.sql$/, '.down.sql'))
+      up: path.join(dir, name)
     }))
     .sort((a, b) => a.number - b.number);
 }

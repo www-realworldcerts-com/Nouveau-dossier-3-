@@ -885,11 +885,12 @@ function validateConfig() {
  * configured, not that PayPal accepts them — only a live order proves that, and
  * no probe may place one.
  */
-function getMoneyReadinessReport() {
+function getMoneyReadinessReport(storageReadiness = null) {
   const have = (name) => {
     const value = process.env[name];
     return value != null && String(value).trim() !== "" && !isPlaceholderValue(value);
   };
+  const storage = storageReadiness?.ok === true;
   const fulfillmentEnabled = String(process.env.FULFILLMENT_ENABLED ?? "true").toLowerCase() !== "false";
   const paypalCredentials = have("PAYPAL_CLIENT_ID") && have("PAYPAL_CLIENT_SECRET");
   const orderCreateEnabled = getEnvBool("PAYPAL_ENABLE_ORDER_CREATE", false);
@@ -903,6 +904,9 @@ function getMoneyReadinessReport() {
   const capture = orderCreate;
 
   const missing = [];
+  if (!storage) {
+    missing.push(storageReadiness?.reason === "DATABASE_URL_NOT_CONFIGURED" ? "DATABASE_URL" : "DATABASE_STORAGE_READINESS");
+  }
   if (!quoteKey) missing.push("PRICE_QUOTE_SECRET");
   if (!paypalCredentials) missing.push("PAYPAL_CLIENT_ID/PAYPAL_CLIENT_SECRET");
   if (!orderCreateEnabled) missing.push("PAYPAL_ENABLE_ORDER_CREATE");
@@ -910,10 +914,12 @@ function getMoneyReadinessReport() {
   if (fulfillmentEnabled && !have("FULFILLMENT_ACCESS_SECRET")) missing.push("FULFILLMENT_ACCESS_SECRET");
   if (!resend) missing.push("RESEND_API_KEY");
 
-  const canTakePaidOrder = quoteKey && orderCreate && capture && fulfillment && resend;
+  const canTakePaidOrder = storage && quoteKey && orderCreate && capture && fulfillment && resend;
   return {
     ok: canTakePaidOrder,
     can_take_paid_order: canTakePaidOrder,
+    storage,
+    storage_reason: storageReadiness?.reason ?? null,
     quote_key: quoteKey,
     order_create: orderCreate,
     capture,
@@ -1748,17 +1754,18 @@ if (args.check === true || args["config-check"] === true) {
     const pathname = getPathname(req);
 
     if (pathname === "/health") {
+      // A real connection and table check. Order creation and capture answer
+      // 503 while this fails, so money readiness must include the same verdict.
+      const storageReadiness = await checkCheckoutStorageReadiness();
       json(res, 200, {
         ok: true,
         live: getEnvBool("SWARM_LIVE", false),
         dedupe: dedupeStore.stats(),
         config: getConfigCheck(),
-        // A real connection and table check, separate from the presence-only
-        // money readiness report. Order routes stay closed while this fails.
-        storage_readiness: await checkCheckoutStorageReadiness(),
+        storage_readiness: storageReadiness,
         // The deployment is the only place that knows whether a paid order can
         // actually be taken, so the audit reads the answer from here.
-        money_readiness: getMoneyReadinessReport(),
+        money_readiness: getMoneyReadinessReport(storageReadiness),
         // A serverless instance cannot share a file log; this says so instead of
         // letting the funnel quietly reset on every cold start.
         checkout_intents: intentStoreStatus(),

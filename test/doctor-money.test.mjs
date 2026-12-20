@@ -9,6 +9,7 @@ import test from 'node:test';
 // Every variable the preflight names. They are stripped from the inherited
 // environment so a developer's shell cannot make these tests pass by accident.
 const STRIPPED = [
+    'DATABASE_URL',
     'PRICE_QUOTE_SECRET', 'PRICE_QUOTE_PREVIOUS_SECRET', 'PRICE_QUOTE_KEY_ID',
     'PAYPAL_ENABLE_ORDER_CREATE', 'PAYPAL_CLIENT_ID', 'PAYPAL_CLIENT_SECRET',
     'PAYPAL_MODE', 'PAYPAL_API_BASE_URL', 'PAYPAL_WEBHOOK_ID',
@@ -66,6 +67,8 @@ test('an unconfigured deploy fails the steps that need credentials and names the
 
     const byId = Object.fromEntries(steps(run).map(step => [step.id, step]));
     assert.equal(byId.catalog.status, 'ok', JSON.stringify(byId.catalog));
+    assert.equal(byId.storage.status, 'fail');
+    assert.deepEqual(byId.storage.env, ['DATABASE_URL']);
     assert.equal(byId.quote.status, 'fail');
     assert.deepEqual(byId.quote.env, ['PRICE_QUOTE_SECRET']);
 
@@ -86,6 +89,7 @@ test('an unconfigured deploy fails the steps that need credentials and names the
 });
 
 const COMPLETE = {
+    DATABASE_URL: 'postgres://user:pass@localhost:5432/db',
     PRICE_QUOTE_SECRET: 'quote-secret',
     PAYPAL_ENABLE_ORDER_CREATE: 'true',
     PAYPAL_CLIENT_ID: 'client-id',
@@ -108,6 +112,7 @@ test('a fully configured deploy passes the preflight', async () => {
     assert.equal(parsed.ok, true);
     assert.equal(parsed.summary.fail, 0);
     const byId = Object.fromEntries(parsed.steps.map(step => [step.id, step]));
+    assert.equal(byId.storage.status, 'ok');
     assert.equal(byId.orders.status, 'ok');
     assert.equal(byId.fulfillment.status, 'ok');
     assert.equal(byId.attempt_store.status, 'ok');

@@ -8,6 +8,7 @@ import test from 'node:test';
 // Every variable the preflight or the gate can name. They are stripped from the
 // inherited environment so a developer's shell cannot decide the verdict.
 const STRIPPED = [
+    'DATABASE_URL',
     'PRICE_QUOTE_SECRET', 'PRICE_QUOTE_PREVIOUS_SECRET', 'PRICE_QUOTE_KEY_ID',
     'PAYPAL_ENABLE_ORDER_CREATE', 'PAYPAL_CLIENT_ID', 'PAYPAL_CLIENT_SECRET',
     'PAYPAL_MODE', 'PAYPAL_API_BASE_URL', 'PAYPAL_WEBHOOK_ID',
@@ -56,6 +57,7 @@ function report(run) {
 }
 
 const COMPLETE = {
+    DATABASE_URL: 'postgres://user:pass@localhost:5432/db',
     PRICE_QUOTE_SECRET: 'quote-secret',
     PAYPAL_ENABLE_ORDER_CREATE: 'true',
     PAYPAL_CLIENT_ID: 'client-id',
@@ -80,8 +82,9 @@ test('an unconfigured deployment fails the build and names the variables to set'
     assert.deepEqual(parsed.structural_failures, [], 'missing credentials are not structural failures');
     assert.deepEqual(
         parsed.credential_gated.map(step => step.id).sort(),
-        ['capture', 'fulfillment', 'orders', 'quote']
+        ['capture', 'fulfillment', 'orders', 'quote', 'storage']
     );
+    assert.ok(parsed.needs.includes('DATABASE_URL'));
     assert.ok(parsed.needs.includes('PRICE_QUOTE_SECRET'));
     assert.ok(parsed.needs.includes('PAYPAL_CLIENT_ID'));
     assert.ok(parsed.needs.includes('PAYPAL_CLIENT_SECRET'));
@@ -97,7 +100,7 @@ test('a fork runner without secrets warns instead of failing, and still reports 
     assert.equal(parsed.ok, false, 'unverified is not the same as verified');
     assert.equal(parsed.passed, true);
     assert.equal(parsed.allow_unverified, true);
-    assert.equal(parsed.credential_gated.length, 4);
+    assert.equal(parsed.credential_gated.length, 5);
 });
 
 test('a structural failure still fails the build when unverified credentials are allowed', async () => {
@@ -118,7 +121,7 @@ test('one present credential does not buy the others a pass', async () => {
 
     const parsed = report(run);
     assert.ok(parsed.credential_gated.every(step => step.id !== 'quote'), 'the configured step is not gated');
-    assert.deepEqual(parsed.credential_gated.map(step => step.id).sort(), ['capture', 'fulfillment', 'orders']);
+    assert.deepEqual(parsed.credential_gated.map(step => step.id).sort(), ['capture', 'fulfillment', 'orders', 'storage']);
 });
 
 test('a completely configured deployment passes the gate', async () => {
@@ -150,8 +153,8 @@ test('annotations are emitted on their own when the runner is github actions', a
     const run = await runGate({ args: [], overrides: { GITHUB_ACTIONS: 'true' } });
     assert.equal(run.status, 1, run.stdout + run.stderr);
     assert.match(run.stderr, /::error::money readiness: PayPal order creation/);
-    assert.equal(run.stderr.trim().split('\n').length, 4, 'one annotation per failure, no wrapping');
-    assert.match(run.stdout, /Set PRICE_QUOTE_SECRET/);
+    assert.equal(run.stderr.trim().split('\n').length, 5, 'one annotation per failure, no wrapping');
+    assert.match(run.stdout, /Set DATABASE_URL, PRICE_QUOTE_SECRET/);
 });
 
 test('annotations downgrade to warnings only when unverified is allowed', async () => {
@@ -166,7 +169,7 @@ test('annotations downgrade to warnings only when unverified is allowed', async 
 
 test('no annotations leak into --json output', async () => {
     const run = await runGate({ overrides: { GITHUB_ACTIONS: 'true' } });
-    assert.equal(run.stderr.trim().split('\n').length, 4);
+    assert.equal(run.stderr.trim().split('\n').length, 5);
     assert.doesNotThrow(() => report(run), 'stdout stays parseable JSON');
 });
 

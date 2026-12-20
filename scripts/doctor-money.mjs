@@ -102,6 +102,18 @@ try {
         { env: ['COURSE_CATALOG_FILE'], fix: 'Point COURSE_CATALOG_FILE at a readable catalog' });
 }
 
+// 1b ─ Checkout storage: order creation and capture stay 503 until Postgres
+// is configured and the required tables exist. The deployment /health makes
+// the real connection and table check; this preflight names the missing var.
+if (!has('DATABASE_URL')) {
+    record('storage', 'Checkout storage', 'fail',
+        'no DATABASE_URL: checkout order creation and capture answer 503 STORAGE_NOT_READY until Postgres and the required tables are available',
+        { env: ['DATABASE_URL'], fix: 'Set DATABASE_URL to the Postgres database and run npm run db:migrate' });
+} else {
+    record('storage', 'Checkout storage', 'ok',
+        'DATABASE_URL is set; the deployment /health verifies the connection and required tables before taking an order');
+}
+
 // 2 ─ Signed price quote: without a quote there is no checkout at all.
 try {
     const keys = resolvePriceQuoteKeys(env);
@@ -399,6 +411,7 @@ if (claimBackupState.status === 'malformed' || claimBackupState.status === 'unre
 // order the step named them. Deduped so a shared variable is set once.
 const CREDENTIAL_META = {
     COURSE_CATALOG_FILE: { entrypoint: 'src/sales/course-catalog.mjs (loadCourseCatalog)', template: 'env.production.template (add if missing)' },
+    DATABASE_URL: { entrypoint: 'src/data/postgres-store.mjs (postgresUrlFromEnv)', template: 'env.production.template' },
     PRICE_QUOTE_SECRET: { entrypoint: 'src/sales/price-quote.mjs (resolvePriceQuoteKeys)', template: 'env.production.template (add if missing)' },
     PRICE_QUOTE_KEY_ID: { entrypoint: 'src/sales/price-quote.mjs (resolvePriceQuoteKeys)', template: 'env.production.template (add if missing)' },
     PAYPAL_ENABLE_ORDER_CREATE: { entrypoint: 'src/paypal-webhook-server.mjs (shouldCreatePayPalOrders)', template: 'env.production.template (add if missing)' },

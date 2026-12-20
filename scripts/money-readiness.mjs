@@ -33,7 +33,7 @@ import { spawnSync } from 'node:child_process';
 // The steps that need the deployment's credentials, by the doctor's own ids.
 // `capture` is included because the doctor derives it from `orders`: if orders
 // is unconfigured, capture fails too, and it must be excused with it.
-const CREDENTIAL_STEPS = new Set(['quote', 'orders', 'capture', 'fulfillment']);
+const CREDENTIAL_STEPS = new Set(['storage', 'quote', 'orders', 'capture', 'fulfillment']);
 
 const args = new Set(process.argv.slice(2));
 const asJson = args.has('--json');

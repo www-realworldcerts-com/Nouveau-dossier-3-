@@ -80,6 +80,7 @@ jobs:
         env:
           # GitHub leaves this empty on push and on same-repo pull requests.
           ALLOW_UNVERIFIED: ${{ github.event.pull_request.head.repo.fork }}
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
           PRICE_QUOTE_SECRET: ${{ secrets.PRICE_QUOTE_SECRET }}
           PRICE_QUOTE_KEY_ID: ${{ secrets.PRICE_QUOTE_KEY_ID }}
           PAYPAL_ENABLE_ORDER_CREATE: ${{ secrets.PAYPAL_ENABLE_ORDER_CREATE }}

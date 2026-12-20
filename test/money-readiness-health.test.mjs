@@ -9,7 +9,13 @@ import test from 'node:test';
  * the two states that matter: able to take a paid order, and not.
  */
 const HEALTH_PROBE = String.raw`
-import handler from './api/index.mjs';
+import { setPostgresPoolFactory } from './src/data/postgres-store.mjs';
+const failStorage = process.env.FAKE_STORAGE_FAIL === '1';
+setPostgresPoolFactory(async () => {
+  if (failStorage) throw new Error('connect ECONNREFUSED');
+  return { query: async () => ({ rows: [] }) };
+});
+const { default: handler } = await import('./api/index.mjs');
 
 function call(url) {
   return new Promise(resolve => {
@@ -36,6 +42,8 @@ process.stdout.write('RESULT ' + JSON.stringify(health) + '\n');
 `;
 
 const CONTROLLED = [
+    'DATABASE_URL',
+    'FAKE_STORAGE_FAIL',
     'PRICE_QUOTE_SECRET',
     'PAYPAL_CLIENT_ID',
     'PAYPAL_CLIENT_SECRET',
@@ -46,6 +54,7 @@ const CONTROLLED = [
 ];
 
 const READY = {
+    DATABASE_URL: 'postgres://fake/db',
     PRICE_QUOTE_SECRET: 'fake-price-quote-secret',
     PAYPAL_CLIENT_ID: 'fake-client-id',
     PAYPAL_CLIENT_SECRET: 'fake-client-secret',
@@ -77,6 +86,8 @@ test('a configured deployment reports it can take a paid order', () => {
 
     assert.equal(body.money_readiness.ok, true);
     assert.equal(body.money_readiness.can_take_paid_order, true);
+    assert.equal(body.money_readiness.storage, true);
+    assert.equal(body.money_readiness.storage_reason, null);
     assert.equal(body.money_readiness.quote_key, true);
     assert.equal(body.money_readiness.order_create, true);
     assert.equal(body.money_readiness.capture, true);
@@ -90,12 +101,14 @@ test('an unconfigured deployment reports it cannot, and names what is missing', 
 
     assert.equal(body.money_readiness.ok, false);
     assert.equal(body.money_readiness.can_take_paid_order, false);
+    assert.equal(body.money_readiness.storage, false);
     assert.equal(body.money_readiness.quote_key, false);
     assert.equal(body.money_readiness.order_create, false);
     assert.equal(body.money_readiness.capture, false);
     assert.equal(body.money_readiness.fulfillment, false);
     assert.equal(body.money_readiness.resend, false);
     assert.deepEqual(body.money_readiness.missing, [
+        'DATABASE_URL',
         'PRICE_QUOTE_SECRET',
         'PAYPAL_CLIENT_ID/PAYPAL_CLIENT_SECRET',
         'PAYPAL_ENABLE_ORDER_CREATE',
@@ -119,4 +132,21 @@ test('fulfillment switched off is not ready even with every credential set', () 
     assert.equal(body.money_readiness.can_take_paid_order, false);
     assert.equal(body.money_readiness.fulfillment, false);
     assert.ok(body.money_readiness.missing.includes('FULFILLMENT_ENABLED'));
+});
+
+test('storage that is not ready blocks a paid order', () => {
+    const body = health({ ...READY, FAKE_STORAGE_FAIL: '1' });
+
+    assert.equal(body.money_readiness.can_take_paid_order, false);
+    assert.equal(body.money_readiness.storage, false);
+    assert.equal(body.money_readiness.storage_reason, 'STORAGE_CHECK_FAILED');
+    assert.ok(body.money_readiness.missing.includes('DATABASE_STORAGE_READINESS'));
+});
+
+test('a deployment without DATABASE_URL names it as missing', () => {
+    const body = health({ ...READY, DATABASE_URL: '' });
+
+    assert.equal(body.money_readiness.can_take_paid_order, false);
+    assert.equal(body.money_readiness.storage, false);
+    assert.ok(body.money_readiness.missing.includes('DATABASE_URL'));
 });

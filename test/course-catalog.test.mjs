@@ -111,3 +111,22 @@ test('the catalog rejects duplicate slugs and invalid prices before publishing',
     }));
     assert.throws(() => loadCourseCatalog(file), /invalid price_cents/);
 });
+
+test('the offer product list matches the sellable catalog and the checkout route', async () => {
+    const { loadCourseCatalog } = await import('../src/sales/course-catalog.mjs');
+    const { isCourseSellable } = await import('../src/sales/course-content.mjs');
+    const { loadSellableProducts, REAL_WORLD_CERTS_CATALOG, checkoutUrlFor } = await import('../src/real/products/ProductCatalog.mjs');
+    const catalog = loadCourseCatalog();
+    const sellable = catalog.courses.filter(course => isCourseSellable(course.slug));
+    const products = loadSellableProducts({ catalog });
+
+    assert.ok(products.length > 0);
+    assert.deepEqual(products.map(product => product.id), sellable.map(course => course.slug));
+    for (const product of products) {
+        const course = catalog.bySlug[product.id];
+        assert.equal(product.price, course.price_cents / 100);
+        assert.equal(product.url, checkoutUrlFor(product.id));
+        assert.equal(new URL(product.url).searchParams.get('product_id'), product.id);
+    }
+    assert.deepEqual(REAL_WORLD_CERTS_CATALOG.map(product => product.id), products.map(product => product.id));
+});

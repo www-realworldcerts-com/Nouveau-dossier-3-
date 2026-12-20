@@ -21,3 +21,9 @@ data/*
 !package.json
 !package-lock.json
 !vercel.json
+# Course images for the three sellable courses, served from their catalogue paths.
+!assets
+!assets/courses
+!assets/courses/anab-accredited-food-handler-certification-preptest.svg
+!assets/courses/sitecore-content-management-training-certification-preptest.svg
+!assets/courses/solidworks-certification-preptest.svg

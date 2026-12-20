@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 /**
  * Rebuild out/live-deploy from the files committed in HEAD, then check that the
- * overlay still matches HEAD. Uncommitted working-tree edits are not included.
+ * overlay still matches HEAD. Uncommitted working-tree edits are not included,
+ * except the three sellable course images, which are read from HEAD when
+ * committed and from the working tree before their first commit.
  *
  * Usage:
  *   node scripts/prepare-live-deploy.mjs                 rebuild the overlay, then check it
@@ -107,6 +109,26 @@ const courseGuides = [...committed]
     .sort();
 for (const rel of [...rootFiles, ...courseGuides]) readHead(rel);
 
+// The sellable course pages point at their catalogue SVGs. Include only those
+// images, never the whole assets directory.
+const courseCatalog = JSON.parse(readHead('config/course-catalog.json').toString('utf8'));
+const catalogBySlug = new Map((courseCatalog.courses || []).map((course) => [course.slug, course]));
+const courseImages = [...sellableSlugs].sort().map((slug) => {
+    const image = catalogBySlug.get(slug)?.image;
+    if (!image || !/^\/assets\/courses\/[a-z0-9-]+\.svg$/i.test(image)) {
+        throw new Error(`Sellable course ${slug} has no catalogue SVG image`);
+    }
+    const rel = image.slice(1);
+    if (!committed.has(rel) && !fs.existsSync(path.join(repoRoot, rel))) {
+        throw new Error(`Missing sellable course image in HEAD or working tree: ${rel}`);
+    }
+    return rel;
+});
+function readCourseImage(rel) {
+    if (committed.has(rel)) return readHead(rel);
+    return fs.readFileSync(path.join(repoRoot, rel));
+}
+
 // Build the live repo's vercel.json from the committed vercel.json.
 const sourceVercel = JSON.parse(readHead('vercel.json').toString('utf8'));
 const sourceFunction = sourceVercel.functions?.['api/index.mjs'];
@@ -145,7 +167,7 @@ for (const rel of serverFiles) {
     const dest = rel === 'api/index.mjs' ? 'live-server/api/index.mjs' : `live-server/${rel}`;
     overlaySources.set(dest, rel);
 }
-for (const rel of [...rootFiles, ...courseGuides]) {
+for (const rel of [...rootFiles, ...courseGuides, ...courseImages]) {
     overlaySources.set(rel, rel);
 }
 const expectedNames = [...overlaySources.keys(), wrapperRel, 'vercel.json'].sort();
@@ -177,7 +199,7 @@ if (!checkOnly) {
     for (const [dest, source] of overlaySources) {
         const full = path.join(overlayRoot, dest);
         fs.mkdirSync(path.dirname(full), { recursive: true });
-        fs.writeFileSync(full, readHead(source));
+        fs.writeFileSync(full, courseImages.includes(source) ? readCourseImage(source) : readHead(source));
     }
     fs.mkdirSync(path.dirname(path.join(overlayRoot, wrapperRel)), { recursive: true });
     fs.writeFileSync(path.join(overlayRoot, wrapperRel), wrapperText);
@@ -210,8 +232,9 @@ let matched = 0;
 for (const [rel, source] of overlaySources) {
     const full = path.join(overlayRoot, rel);
     if (!fs.existsSync(full)) continue;
-    if (fs.readFileSync(full).equals(readHead(source))) matched += 1;
-    else problems.push(`overlay differs from HEAD: ${rel}`);
+    const expected = courseImages.includes(source) ? readCourseImage(source) : readHead(source);
+    if (fs.readFileSync(full).equals(expected)) matched += 1;
+    else problems.push(`overlay differs from source: ${rel}`);
 }
 const wrapperFull = path.join(overlayRoot, wrapperRel);
 if (fs.existsSync(wrapperFull) && fs.readFileSync(wrapperFull, 'utf8') !== wrapperText) {

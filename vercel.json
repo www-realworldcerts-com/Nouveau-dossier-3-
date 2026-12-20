@@ -13,6 +13,8 @@
     { "source": "/health", "destination": "/api/index" },
     { "source": "/data/store-prices.json", "destination": "/api/index" },
     { "source": "/buy", "destination": "/api/index" },
+    { "source": "/refund-policy", "destination": "/api/index" },
+    { "source": "/terms", "destination": "/api/index" },
     { "source": "/buy/success", "destination": "/api/index" },
     { "source": "/buy/cancel", "destination": "/api/index" },
     { "source": "/access/(.*)", "destination": "/api/index" },

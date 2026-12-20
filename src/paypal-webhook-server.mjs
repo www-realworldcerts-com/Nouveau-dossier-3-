@@ -602,7 +602,7 @@ a{color:#8ab4ff}h1{font-size:24px;margin:0 0 8px}p{line-height:1.55;color:#b8c1c
 <button id="pay" type="submit" disabled>Continue to PayPal</button>
 </form>
 <div id="error" class="err" role="alert"></div>
-<p class="muted">By paying, you accept the <a href="/refund-policy">refund policy and terms</a>.</p>
+<p class="muted">By paying, you accept the <a href="/refund-policy">refund policy</a>.</p>
 <p class="muted">Need help? Email <a href="mailto:billing@realworldcerts.com">billing@realworldcerts.com</a>.</p>
 </div></main>
 <script>

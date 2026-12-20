@@ -170,6 +170,7 @@ export function exhaustedQueueEntries(queueFile = DEFAULT_QUEUE_FILE) {
  * @param {Function} [options.fulfill] fulfilment entry point (`fulfillPaidOrder`)
  * @param {boolean} [options.apply] false reads and reports only
  * @param {number} [options.limit] most orders to attempt in one run
+ * @param {string[]} [options.orderIds] only process these order ids (omit for all)
  * @param {number} [options.maxAttempts] failures before an order is exhausted
  * @param {number} [options.baseBackoffMs] first retry delay
  * @param {number} [options.maxBackoffMs] backoff ceiling
@@ -181,6 +182,7 @@ export async function drainFulfillmentQueue({
     fulfill = (args) => fulfillPaidOrder(args),
     apply = false,
     limit = DEFAULT_LIMIT,
+    orderIds = null,
     maxAttempts = DEFAULT_MAX_ATTEMPTS,
     baseBackoffMs = DEFAULT_BASE_BACKOFF_MS,
     maxBackoffMs = DEFAULT_MAX_BACKOFF_MS,
@@ -211,7 +213,10 @@ export async function drainFulfillmentQueue({
     }
     let queuePresent = false;
     try { queuePresent = await queue.present(); } catch { queuePresent = false; }
-    const owed = queuePresent ? await queue.undelivered() : [];
+    const scope = Array.isArray(orderIds) ? new Set(orderIds.map((id) => String(id))) : null;
+    const inScope = (entry) => !scope || scope.has(String(entry?.order_id));
+    const owedAll = queuePresent ? await queue.undelivered() : [];
+    const owed = scope ? owedAll.filter(inScope) : owedAll;
     const due = owed.filter(entry => !entry.next_attempt_at || !(Date.parse(entry.next_attempt_at) > nowMs));
     const max = Math.max(1, Math.round(Number(limit) || DEFAULT_LIMIT));
     const candidates = due.slice(0, max);
@@ -322,8 +327,8 @@ export async function drainFulfillmentQueue({
         await recordFailure(entry, reason);
     }
 
-    report.remaining = queuePresent ? (await queue.undelivered()).length : 0;
-    report.exhausted = queuePresent ? (await queue.exhausted()).length : 0;
+    report.remaining = queuePresent ? (await queue.undelivered()).filter(inScope).length : 0;
+    report.exhausted = queuePresent ? (await queue.exhausted()).filter(inScope).length : 0;
     return report;
 }
 

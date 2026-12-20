@@ -7,8 +7,6 @@
 !src/**
 !config
 !config/**
-!db
-!db/schema.sql
 # The sellable list and the paid guides are read at runtime by the checkout
 # gate and the /access/<token> page.
 !content

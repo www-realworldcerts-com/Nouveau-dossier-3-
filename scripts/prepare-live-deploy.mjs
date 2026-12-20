@@ -1,9 +1,7 @@
 #!/usr/bin/env node
 /**
  * Rebuild out/live-deploy from the files committed in HEAD, then check that the
- * overlay still matches HEAD. Uncommitted working-tree edits are not included,
- * except the three sellable course images, which are read from HEAD when
- * committed and from the working tree before their first commit.
+ * overlay still matches HEAD. Uncommitted working-tree edits are not included.
  *
  * Usage:
  *   node scripts/prepare-live-deploy.mjs                 rebuild the overlay, then check it
@@ -119,15 +117,9 @@ const courseImages = [...sellableSlugs].sort().map((slug) => {
         throw new Error(`Sellable course ${slug} has no catalogue SVG image`);
     }
     const rel = image.slice(1);
-    if (!committed.has(rel) && !fs.existsSync(path.join(repoRoot, rel))) {
-        throw new Error(`Missing sellable course image in HEAD or working tree: ${rel}`);
-    }
+    readHead(rel);
     return rel;
 });
-function readCourseImage(rel) {
-    if (committed.has(rel)) return readHead(rel);
-    return fs.readFileSync(path.join(repoRoot, rel));
-}
 
 // Build the live repo's vercel.json from the committed vercel.json.
 const sourceVercel = JSON.parse(readHead('vercel.json').toString('utf8'));
@@ -199,7 +191,7 @@ if (!checkOnly) {
     for (const [dest, source] of overlaySources) {
         const full = path.join(overlayRoot, dest);
         fs.mkdirSync(path.dirname(full), { recursive: true });
-        fs.writeFileSync(full, courseImages.includes(source) ? readCourseImage(source) : readHead(source));
+        fs.writeFileSync(full, readHead(source));
     }
     fs.mkdirSync(path.dirname(path.join(overlayRoot, wrapperRel)), { recursive: true });
     fs.writeFileSync(path.join(overlayRoot, wrapperRel), wrapperText);
@@ -232,9 +224,8 @@ let matched = 0;
 for (const [rel, source] of overlaySources) {
     const full = path.join(overlayRoot, rel);
     if (!fs.existsSync(full)) continue;
-    const expected = courseImages.includes(source) ? readCourseImage(source) : readHead(source);
-    if (fs.readFileSync(full).equals(expected)) matched += 1;
-    else problems.push(`overlay differs from source: ${rel}`);
+    if (fs.readFileSync(full).equals(readHead(source))) matched += 1;
+    else problems.push(`overlay differs from HEAD: ${rel}`);
 }
 const wrapperFull = path.join(overlayRoot, wrapperRel);
 if (fs.existsSync(wrapperFull) && fs.readFileSync(wrapperFull, 'utf8') !== wrapperText) {

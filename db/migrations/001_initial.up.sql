@@ -72,9 +72,3 @@ CREATE INDEX IF NOT EXISTS webhook_receipts_event_id_idx
   ON webhook_receipts (event_id);
 CREATE INDEX IF NOT EXISTS webhook_receipts_transmission_id_idx
   ON webhook_receipts (transmission_id);
-
--- Tracks which schema version is applied. One row per applied migration.
-CREATE TABLE IF NOT EXISTS schema_migrations (
-  version    text PRIMARY KEY,
-  applied_at timestamptz NOT NULL DEFAULT now()
-);

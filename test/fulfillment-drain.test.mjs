@@ -212,6 +212,34 @@ test('a ledger-deduplicated delivery marks the queue delivered instead of retryi
     assert.equal(sent, 1);
 });
 
+test('draining can be scoped to named orders without touching others', async () => {
+    const queueFile = tempQueue([
+        { order_id: 'ORD-1', status: 'PENDING_EMAIL' },
+        { order_id: 'ORD-2', status: 'PENDING_EMAIL' }
+    ]);
+    const paypal = fakePaypal({ 'ORD-1': paidOrder('ORD-1'), 'ORD-2': paidOrder('ORD-2') });
+    const fulfilled = [];
+    const report = await drainFulfillmentQueue({
+        queueFile,
+        paypal: paypal.api,
+        orderIds: ['ORD-2'],
+        fulfill: async ({ order }) => {
+            fulfilled.push(order.id);
+            appendEntry(queueFile, { order_id: order.id, status: 'DELIVERED' });
+            return { ok: true, delivery: 'emailed' };
+        },
+        apply: true,
+        now: NOW
+    });
+
+    assert.deepEqual(paypal.calls, ['ORD-2']);
+    assert.deepEqual(fulfilled, ['ORD-2']);
+    assert.equal(report.pending, 1);
+    assert.equal(report.remaining, 0);
+    assert.equal(latestQueueEntries(queueFile).get('ORD-1').status, 'PENDING_EMAIL');
+    assert.equal(latestQueueEntries(queueFile).get('ORD-2').status, 'DELIVERED');
+});
+
 test('the limit caps one run and leaves the rest for the next tick', async () => {
     const queueFile = tempQueue([
         { order_id: 'ORD-1', status: 'PENDING_EMAIL' },

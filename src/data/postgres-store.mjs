@@ -1,5 +1,3 @@
-
-
 /**
  * Postgres store for the checkout order record.
  *
@@ -44,9 +42,9 @@ export async function openPostgresPool(url = postgresUrlFromEnv()) {
 const sharedClients = new Map();
 
 /**
- * One pooled client per database URL, with the schema applied once. Adapters for
- * the ledger, queue, and webhook registry share this client so a deploy uses
- * one connection pool and one migration path.
+ * One pooled client per database URL. Adapters for the ledger, queue, and
+ * webhook registry share this client so a deploy uses one connection pool.
+ * Apply the schema separately with `npm run db:migrate`.
  */
 export async function getPostgresClient(env = process.env) {
   const url = postgresUrlFromEnv(env);
@@ -106,7 +104,11 @@ export function createPostgresStore({ client } = {}) {
         try {
           await query(`SELECT 1 FROM ${table} LIMIT 0`);
           present.push(table);
-        } catch {
+        } catch (error) {
+          // Only PostgreSQL's undefined_table means the table is absent. A
+          // refused connection or timeout must surface as STORAGE_CHECK_FAILED,
+          // not as a schema that needs migrating.
+          if (error?.code !== '42P01') throw error;
           missing.push(table);
         }
       }

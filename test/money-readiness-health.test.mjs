@@ -11,9 +11,19 @@ import test from 'node:test';
 const HEALTH_PROBE = String.raw`
 import { setPostgresPoolFactory } from './src/data/postgres-store.mjs';
 const failStorage = process.env.FAKE_STORAGE_FAIL === '1';
+const missingStorage = process.env.FAKE_STORAGE_MISSING === '1';
 setPostgresPoolFactory(async () => {
   if (failStorage) throw new Error('connect ECONNREFUSED');
-  return { query: async () => ({ rows: [] }) };
+  return {
+    query: async (text) => {
+      if (missingStorage && String(text).includes('orders')) {
+        const error = new Error('relation "orders" does not exist');
+        error.code = '42P01';
+        throw error;
+      }
+      return { rows: [] };
+    }
+  };
 });
 const { default: handler } = await import('./api/index.mjs');
 
@@ -44,6 +54,7 @@ process.stdout.write('RESULT ' + JSON.stringify(health) + '\n');
 const CONTROLLED = [
     'DATABASE_URL',
     'FAKE_STORAGE_FAIL',
+    'FAKE_STORAGE_MISSING',
     'PRICE_QUOTE_SECRET',
     'PAYPAL_CLIENT_ID',
     'PAYPAL_CLIENT_SECRET',
@@ -140,6 +151,15 @@ test('storage that is not ready blocks a paid order', () => {
     assert.equal(body.money_readiness.can_take_paid_order, false);
     assert.equal(body.money_readiness.storage, false);
     assert.equal(body.money_readiness.storage_reason, 'STORAGE_CHECK_FAILED');
+    assert.ok(body.money_readiness.missing.includes('DATABASE_STORAGE_READINESS'));
+});
+
+test('missing storage tables block a paid order and name schema readiness', () => {
+    const body = health({ ...READY, FAKE_STORAGE_MISSING: '1' });
+
+    assert.equal(body.money_readiness.can_take_paid_order, false);
+    assert.equal(body.money_readiness.storage, false);
+    assert.equal(body.money_readiness.storage_reason, 'STORAGE_TABLES_MISSING');
     assert.ok(body.money_readiness.missing.includes('DATABASE_STORAGE_READINESS'));
 });
 

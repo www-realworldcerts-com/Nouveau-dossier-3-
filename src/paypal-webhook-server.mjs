@@ -39,6 +39,7 @@ import { fulfillVerifiedWebhookEvent } from "./financial/webhook-fulfillment.mjs
 import { loadCourseCatalog, productsFromCatalog, storefrontPricePayload } from "./sales/course-catalog.mjs";
 import { checkCheckoutStorageReadiness, getCheckoutOrderStore } from "./sales/checkout-order-store.mjs";
 import { getPostgresClient } from "./data/postgres-store.mjs";
+import { SERVERLESS_RUNTIME_LABELS } from "./security/storage-classification.mjs";
 import { fulfillmentStorageReport } from "./real/fulfillment/PostgresFulfillmentQueue.mjs";
 import {
   createPriceQuote,
@@ -137,12 +138,6 @@ function checkoutAttemptStoreCheckCached() {
   checkoutAttemptStoreCheck = { at: nowMs, result };
   return result;
 }
-
-const SERVERLESS_RUNTIME_LABELS = {
-  vercel: "Vercel functions",
-  lambda: "Lambda functions",
-  netlify: "Netlify functions"
-};
 
 function instanceLocalStorageReason(storage) {
   const parts = [];

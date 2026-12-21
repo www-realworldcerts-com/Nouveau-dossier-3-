@@ -61,6 +61,12 @@ const SERVERLESS_RUNTIMES = [
     ['NETLIFY', 'netlify']
 ];
 
+export const SERVERLESS_RUNTIME_LABELS = Object.freeze({
+  vercel: 'Vercel functions',
+  lambda: 'Lambda functions',
+  netlify: 'Netlify functions'
+});
+
 export function detectServerlessRuntime(env = process.env) {
     const has = name => Boolean(String(env?.[name] ?? '').trim());
     for (const [name, runtime] of SERVERLESS_RUNTIMES) {

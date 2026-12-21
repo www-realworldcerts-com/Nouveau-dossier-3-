@@ -150,8 +150,7 @@ export async function revokeAccessForPayPalEvent(evt, {
   };
 
   const revoked = [];
-  const notRevoked = [];
-  let writeFailed = false;
+  const failed = [];
   for (const orderId of orderIds) {
     let done = false;
     for (let attempt = 1; attempt <= 2 && !done; attempt += 1) {
@@ -175,10 +174,7 @@ export async function revokeAccessForPayPalEvent(evt, {
       }
     }
     if (done) revoked.push(orderId);
-    else {
-      notRevoked.push(orderId);
-      writeFailed = true;
-    }
+    else failed.push(orderId);
   }
 
   if (!revoked.length) {
@@ -186,7 +182,7 @@ export async function revokeAccessForPayPalEvent(evt, {
       applied: false,
       reason: 'QUEUE_WRITE_FAILED',
       orderIds: [],
-      unrevoked_order_ids: notRevoked,
+      unrevoked_order_ids: failed,
       capture_ids: captureIds,
       revoked_at: revokedAt,
       event_type: type
@@ -194,9 +190,9 @@ export async function revokeAccessForPayPalEvent(evt, {
   }
   return {
     applied: true,
-    reason: writeFailed ? 'PARTIAL' : 'REVOKED',
+    reason: failed.length ? 'PARTIAL' : 'REVOKED',
     orderIds: revoked,
-    unrevoked_order_ids: notRevoked,
+    unrevoked_order_ids: failed,
     capture_ids: captureIds,
     revoked_at: revokedAt,
     event_type: type
@@ -216,9 +212,9 @@ export async function alertRevocationFailure(evt, revocation, {
   supportEmail = null
 } = {}) {
   const eventType = revocation?.event_type || String(evt?.event_type ?? '').trim().toUpperCase() || null;
-  const failedOrderIds = Array.isArray(revocation?.unrevoked_order_ids) && revocation.unrevoked_order_ids.length
+  const failedOrderIds = Array.isArray(revocation?.unrevoked_order_ids)
     ? revocation.unrevoked_order_ids
-    : (revocation?.orderIds ?? []);
+    : [];
   const message = revocationFailureAlert({
     orderIds: failedOrderIds,
     captureIds: revocation?.capture_ids ?? [],

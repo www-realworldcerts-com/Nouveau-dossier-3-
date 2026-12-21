@@ -2,7 +2,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { getPostgresClient, postgresUrlFromEnv } from '../../data/postgres-store.mjs';
-import { detectServerlessRuntime } from '../../security/storage-classification.mjs';
+import { detectServerlessRuntime, SERVERLESS_RUNTIME_LABELS as RUNTIME_LABELS } from '../../security/storage-classification.mjs';
 
 const DEFAULT_QUEUE_FILE = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -26,12 +26,6 @@ export function usesPostgresFulfillmentQueue(env = process.env) {
   if (detectServerlessRuntime(env)) return true;
   return Boolean(postgresUrlFromEnv(env)) && !String(env?.FULFILLMENT_QUEUE_FILE || '').trim();
 }
-
-const RUNTIME_LABELS = {
-  vercel: 'Vercel functions',
-  lambda: 'Lambda functions',
-  netlify: 'Netlify functions'
-};
 
 /**
  * What `/health` reports about the store that holds the fulfillment queue and

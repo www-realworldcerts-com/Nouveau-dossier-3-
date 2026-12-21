@@ -5,7 +5,7 @@ import path from 'node:path';
 import { Readable } from 'node:stream';
 import test from 'node:test';
 
-import { isOrderRevoked } from '../src/financial/access-revocation.mjs';
+import { alertRevocationFailure, isOrderRevoked, revokeAccessForPayPalEvent } from '../src/financial/access-revocation.mjs';
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'webhook-revoke-'));
 const queueFile = path.join(dir, 'fulfillment_queue.log');
@@ -35,14 +35,18 @@ function jsonResponse(body, status = 200) {
   };
 }
 
-function fakePayPal() {
+function fakePayPal({ sentEmails = [] } = {}) {
   const originalFetch = globalThis.fetch;
-  globalThis.fetch = async (url) => {
+  globalThis.fetch = async (url, init) => {
     if (String(url).includes('/v1/oauth2/token')) {
       return jsonResponse({ access_token: 'token', expires_in: 3600 });
     }
     if (String(url).includes('/verify-webhook-signature')) {
       return jsonResponse({ verification_status: 'SUCCESS' });
+    }
+    if (String(url).includes('api.resend.com')) {
+      sentEmails.push(JSON.parse(init.body));
+      return jsonResponse({ id: `email-${sentEmails.length}` });
     }
     throw new Error(`unexpected fetch: ${url}`);
   };
@@ -171,4 +175,122 @@ test('a verified PayPal dispute webhook revokes the disputed order access link',
   } finally {
     restoreFetch();
   }
+});
+
+test('a verified PayPal refund webhook that cannot find the order emails support with manual revocation steps', async () => {
+  const sentEmails = [];
+  const originalKey = process.env.RESEND_API_KEY;
+  const originalSupport = process.env.FULFILLMENT_SUPPORT_EMAIL;
+  process.env.RESEND_API_KEY = 're_test_webhook';
+  process.env.FULFILLMENT_SUPPORT_EMAIL = 'support@realworldcerts.com';
+  const restoreFetch = fakePayPal({ sentEmails });
+  try {
+    const res = await postWebhook({
+      id: 'WH-REFUND-UNKNOWN-1',
+      event_type: 'PAYMENT.CAPTURE.REFUNDED',
+      create_time: '2026-12-21T12:00:00.000Z',
+      resource: {
+        id: 'REFUND-UNKNOWN-1',
+        status: 'COMPLETED',
+        amount: { value: '19.00', currency_code: 'USD' },
+        links: [
+          { rel: 'self', href: 'https://api.paypal.com/v2/payments/refunds/REFUND-UNKNOWN-1' },
+          { rel: 'up', href: 'https://api.paypal.com/v2/payments/captures/CAP-UNKNOWN-1' }
+        ]
+      }
+    });
+
+    assert.equal(res.statusCode, 200, res.body);
+    const payload = JSON.parse(res.body);
+    assert.equal(payload.accessRevocation.applied, false);
+    assert.equal(payload.accessRevocation.reason, 'ORDER_NOT_FOUND');
+    assert.equal(payload.accessRevocation.alert.ok, true);
+    assert.equal(payload.accessRevocation.alert.to, 'support@realworldcerts.com');
+
+    assert.equal(sentEmails.length, 1);
+    assert.deepEqual(sentEmails[0].to, ['support@realworldcerts.com']);
+    assert.match(sentEmails[0].subject, /ACTION REQUIRED/);
+    assert.match(sentEmails[0].text, /PAYMENT\.CAPTURE\.REFUNDED/);
+    assert.match(sentEmails[0].text, /WH-REFUND-UNKNOWN-1/);
+    assert.match(sentEmails[0].text, /CAP-UNKNOWN-1/);
+    assert.match(sentEmails[0].text, /revoke it by hand/);
+    assert.match(sentEmails[0].text, /status REFUNDED/);
+    assert.match(sentEmails[0].text, /access_revoked true/);
+    assert.match(sentEmails[0].text, /then confirm \/access returns 410/);
+    assert.match(sentEmails[0].text, /ORDER_NOT_FOUND/);
+  } finally {
+    restoreFetch();
+    if (originalKey === undefined) delete process.env.RESEND_API_KEY;
+    else process.env.RESEND_API_KEY = originalKey;
+    if (originalSupport === undefined) delete process.env.FULFILLMENT_SUPPORT_EMAIL;
+    else process.env.FULFILLMENT_SUPPORT_EMAIL = originalSupport;
+  }
+});
+
+test('a revocation record write failure alerts support with the order id and event details', async () => {
+  const sentEmails = [];
+  const client = {
+    async query(text) {
+      const sql = String(text).replace(/\s+/g, ' ').trim();
+      if (sql.startsWith('SELECT order_id FROM fulfillment_queue WHERE capture_id')) {
+        return { rows: [{ order_id: 'ORDER-WH-WRITEFAIL-1' }] };
+      }
+      if (sql.startsWith('SELECT * FROM fulfillment_queue WHERE order_id')) {
+        return { rows: [{ order_id: 'ORDER-WH-WRITEFAIL-1', capture_id: 'CAP-WH-WRITEFAIL-1', status: 'DELIVERED', payload: {} }] };
+      }
+      if (sql.startsWith('INSERT INTO fulfillment_queue')) {
+        throw new Error('connection lost');
+      }
+      return { rows: [] };
+    }
+  };
+  const env = {
+    VERCEL: '1',
+    DATABASE_URL: 'postgres://vercel/test',
+    RESEND_API_KEY: 're_test_webhook',
+    FULFILLMENT_FROM_EMAIL: 'billing@realworldcerts.com',
+    FULFILLMENT_SUPPORT_EMAIL: 'support@realworldcerts.com'
+  };
+  const evt = {
+    id: 'WH-REFUND-WRITEFAIL-1',
+    event_type: 'PAYMENT.CAPTURE.REFUNDED',
+    resource: {
+      id: 'REFUND-WRITEFAIL-1',
+      links: [{ rel: 'up', href: 'https://api.paypal.com/v2/payments/captures/CAP-WH-WRITEFAIL-1' }]
+    }
+  };
+
+  const revocation = await revokeAccessForPayPalEvent(evt, { env, client });
+  assert.equal(revocation.applied, false);
+  assert.equal(revocation.reason, 'QUEUE_WRITE_FAILED');
+  assert.deepEqual(revocation.unrevoked_order_ids, ['ORDER-WH-WRITEFAIL-1']);
+
+  const alert = await alertRevocationFailure(evt, revocation, {
+    env,
+    fetchImpl: async (url, init) => {
+      assert.equal(url, 'https://api.resend.com/emails');
+      sentEmails.push(JSON.parse(init.body));
+      return new Response(JSON.stringify({ id: 'email-writefail-1' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      });
+    }
+  });
+
+  assert.equal(alert.ok, true);
+  assert.equal(alert.id, 'email-writefail-1');
+  assert.equal(alert.to, 'support@realworldcerts.com');
+  assert.equal(sentEmails.length, 1);
+  assert.deepEqual(sentEmails[0].to, ['support@realworldcerts.com']);
+  assert.equal(sentEmails[0].from, 'billing@realworldcerts.com');
+  assert.match(sentEmails[0].subject, /ACTION REQUIRED/);
+  assert.match(sentEmails[0].subject, /ORDER-WH-WRITEFAIL-1/);
+  assert.match(sentEmails[0].text, /Revoke order ORDER-WH-WRITEFAIL-1 by hand/);
+  assert.match(sentEmails[0].text, /status REFUNDED/);
+  assert.match(sentEmails[0].text, /access_revoked true/);
+  assert.match(sentEmails[0].text, /then confirm \/access returns 410/);
+  assert.match(sentEmails[0].text, /CAP-WH-WRITEFAIL-1/);
+  assert.match(sentEmails[0].text, /PAYMENT\.CAPTURE\.REFUNDED/);
+  assert.match(sentEmails[0].text, /WH-REFUND-WRITEFAIL-1/);
+  assert.match(sentEmails[0].text, /QUEUE_WRITE_FAILED/);
 });

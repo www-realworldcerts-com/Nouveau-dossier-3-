@@ -2,6 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import { getPostgresClient } from '../data/postgres-store.mjs';
+import { DEFAULT_SUPPORT_EMAIL, sendResendEmail } from './fulfillment-service.mjs';
+import { revocationFailureAlert } from './refund-service.mjs';
 import {
   createPostgresFulfillmentQueue,
   fulfillmentQueueFile,
@@ -148,6 +150,7 @@ export async function revokeAccessForPayPalEvent(evt, {
   };
 
   const revoked = [];
+  const notRevoked = [];
   let writeFailed = false;
   for (const orderId of orderIds) {
     let done = false;
@@ -172,20 +175,68 @@ export async function revokeAccessForPayPalEvent(evt, {
       }
     }
     if (done) revoked.push(orderId);
-    else writeFailed = true;
+    else {
+      notRevoked.push(orderId);
+      writeFailed = true;
+    }
   }
 
   if (!revoked.length) {
-    return { applied: false, reason: 'QUEUE_WRITE_FAILED', orderIds: [], revoked_at: revokedAt, event_type: type };
+    return {
+      applied: false,
+      reason: 'QUEUE_WRITE_FAILED',
+      orderIds: [],
+      unrevoked_order_ids: notRevoked,
+      capture_ids: captureIds,
+      revoked_at: revokedAt,
+      event_type: type
+    };
   }
   return {
     applied: true,
     reason: writeFailed ? 'PARTIAL' : 'REVOKED',
     orderIds: revoked,
+    unrevoked_order_ids: notRevoked,
     capture_ids: captureIds,
     revoked_at: revokedAt,
     event_type: type
   };
+}
+
+/**
+ * Email support with manual revocation steps when a verified PayPal webhook
+ * could not write the revocation record. The buyer's `/access/<token>` link
+ * stays live until an operator revokes the order by hand.
+ */
+export async function alertRevocationFailure(evt, revocation, {
+  env = process.env,
+  fetchImpl = globalThis.fetch,
+  emailApiKey = null,
+  emailFrom = null,
+  supportEmail = null
+} = {}) {
+  const eventType = revocation?.event_type || String(evt?.event_type ?? '').trim().toUpperCase() || null;
+  const failedOrderIds = Array.isArray(revocation?.unrevoked_order_ids) && revocation.unrevoked_order_ids.length
+    ? revocation.unrevoked_order_ids
+    : (revocation?.orderIds ?? []);
+  const message = revocationFailureAlert({
+    orderIds: failedOrderIds,
+    captureIds: revocation?.capture_ids ?? [],
+    reason: revocation?.reason ?? null,
+    error: revocation?.error ?? null,
+    eventType,
+    eventId: evt?.id ? String(evt.id) : null
+  });
+  const to = supportEmail || env.FULFILLMENT_SUPPORT_EMAIL || DEFAULT_SUPPORT_EMAIL;
+  const result = await sendResendEmail(
+    { to, ...message },
+    {
+      fetchImpl,
+      apiKey: emailApiKey ?? (env.RESEND_API_KEY || ''),
+      from: emailFrom || env.FULFILLMENT_FROM_EMAIL || 'billing@realworldcerts.com'
+    }
+  );
+  return { to, ...result };
 }
 
 export async function isOrderRevoked(orderId, { env = process.env, client = null, queueFile = null } = {}) {

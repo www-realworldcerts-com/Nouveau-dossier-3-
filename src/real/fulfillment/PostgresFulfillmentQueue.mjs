@@ -27,6 +27,53 @@ export function usesPostgresFulfillmentQueue(env = process.env) {
   return Boolean(postgresUrlFromEnv(env)) && !String(env?.FULFILLMENT_QUEUE_FILE || '').trim();
 }
 
+const RUNTIME_LABELS = {
+  vercel: 'Vercel functions',
+  lambda: 'Lambda functions',
+  netlify: 'Netlify functions'
+};
+
+/**
+ * What `/health` reports about the store that holds the fulfillment queue and
+ * the access revocation rows. Both live in the same place, so one report shows
+ * both. A serverless deployment without `DATABASE_URL` cannot store either, and
+ * this makes that misconfiguration visible instead of failing only on the first
+ * paid order or refund.
+ */
+export function fulfillmentStorageReport(env = process.env) {
+  const runtime = detectServerlessRuntime(env);
+  const runtimeLabel = runtime ? (RUNTIME_LABELS[runtime] || runtime) : null;
+  const databaseUrlConfigured = Boolean(postgresUrlFromEnv(env));
+  const queueFileConfigured = Boolean(String(env?.FULFILLMENT_QUEUE_FILE || '').trim());
+  const usePostgres = usesPostgresFulfillmentQueue(env);
+  const backend = usePostgres ? 'postgres' : 'file';
+  const warnings = [];
+  if (usePostgres && !databaseUrlConfigured) {
+    warnings.push({
+      code: 'fulfillment_storage_unconfigured',
+      error: `DATABASE_URL is not set: the fulfillment queue and access revocation cannot be stored on ${runtimeLabel || 'this host'} without Postgres, so paid orders cannot be fulfilled and refunds cannot be revoked.`
+    });
+  }
+  if (usePostgres && queueFileConfigured) {
+    warnings.push({
+      code: 'fulfillment_queue_file_ignored',
+      error: `FULFILLMENT_QUEUE_FILE is set but ignored on ${runtimeLabel || 'this host'}: the fulfillment queue and access revocation use Postgres so a revocation cannot vanish with the function instance.`
+    });
+  }
+  return {
+    fulfillment_queue_backend: backend,
+    access_revocation_backend: backend,
+    durable: usePostgres && databaseUrlConfigured,
+    store: usePostgres ? 'postgres:fulfillment_queue' : `file:${fulfillmentQueueFile(env)}`,
+    runtime,
+    database_url_configured: databaseUrlConfigured,
+    queue_file_configured: queueFileConfigured,
+    queue_file_ignored: usePostgres && queueFileConfigured,
+    queue_file: usePostgres ? null : fulfillmentQueueFile(env),
+    warnings
+  };
+}
+
 function iso(value) {
   if (!value) return null;
   if (value instanceof Date) return value.toISOString();

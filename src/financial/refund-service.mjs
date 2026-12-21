@@ -103,18 +103,49 @@ async function enqueue(queue, entry) {
   return { ok: false, result: null, error: lastError };
 }
 
-function revocationFailureAlert({ orderId, captureId, refundId, productName, amount, currency, reason, error }) {
+export function revocationFailureAlert({
+  orderId = null,
+  orderIds = [],
+  captureId = null,
+  captureIds = [],
+  refundId = null,
+  productName = null,
+  amount = null,
+  currency = null,
+  reason = '',
+  error = null,
+  eventType = null,
+  eventId = null
+}) {
+  const orderList = [...new Set([orderId, ...orderIds]
+    .map((id) => (id == null ? '' : String(id).trim()))
+    .filter(Boolean))];
+  const captureList = [...new Set([captureId, ...captureIds]
+    .map((id) => (id == null ? '' : String(id).trim()))
+    .filter(Boolean))];
+  const orderText = orderList.join(', ');
+  const captureText = captureList.join(', ');
   const amountText = amount != null && Number.isFinite(Number(amount))
     ? `${String(currency || 'USD').toUpperCase()} ${Number(amount).toFixed(2)}`
     : null;
-  const subject = `ACTION REQUIRED: refunded order ${orderId} was not revoked`;
+  const fromWebhook = !!eventType;
+  const queueStep = 'set status REFUNDED and access_revoked true for this order in the fulfillment queue (Postgres fulfillment_queue on Vercel or the local queue file in development), then confirm /access returns 410.';
+  const subject = orderText
+    ? `ACTION REQUIRED: refunded order ${orderText} was not revoked`
+    : `ACTION REQUIRED: ${fromWebhook ? `${eventType} webhook` : 'refund'} could not revoke the buyer access link`;
+  const manualStep = orderText
+    ? `Revoke order ${orderText} by hand: ${queueStep}`
+    : `Find the order${captureText ? ` for capture ${captureText}` : ''} in PayPal, then revoke it by hand: ${queueStep}`;
   const text = [
-    `Refund ${refundId || '(no refund id)'} succeeded for order ${orderId}, but the revocation record could not be written. The buyer can still open /access/<token>.`,
-    `Revoke order ${orderId} by hand: set status REFUNDED and access_revoked true for this order in the fulfillment queue (Postgres fulfillment_queue on Vercel or the local queue file in development), then confirm /access returns 410.`,
-    `Capture: ${captureId}`,
+    fromWebhook
+      ? `A verified PayPal ${eventType} webhook${eventId ? ` (event ${eventId})` : ''} could not write the revocation record${orderList.length ? ` for order ${orderText}` : ''} (${reason || 'unknown reason'}). The buyer can still open /access/<token> unless access is revoked by hand.`
+      : `Refund ${refundId || '(no refund id)'} succeeded for order ${orderText}, but the revocation record could not be written. The buyer can still open /access/<token>.`,
+    manualStep,
+    captureText ? `Capture: ${captureText}` : null,
+    fromWebhook ? `Event: ${eventType}${eventId ? ` (${eventId})` : ''}` : null,
     productName ? `Product: ${productName}` : null,
     amountText ? `Amount: ${amountText}` : null,
-    `Refund reason: ${reason}`,
+    fromWebhook ? `Revocation failure: ${reason}` : `Refund reason: ${reason}`,
     error ? `Queue error: ${error}` : null
   ].filter(Boolean).join('\n\n');
   return { subject, text };

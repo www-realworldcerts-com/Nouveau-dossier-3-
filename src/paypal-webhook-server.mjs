@@ -33,12 +33,13 @@ import {
 import { enforceAuthorityProtocol } from "./authority.mjs";
 import { addSecurityHeaders, validateRequest } from "./security-middleware.mjs";
 import { courseMaterialFor, escapeHtml, fulfillPaidOrder, verifyAccessToken } from "./financial/fulfillment-service.mjs";
-import { isOrderRevoked, revokeAccessForPayPalEvent } from "./financial/access-revocation.mjs";
+import { alertRevocationFailure, isOrderRevoked, revokeAccessForPayPalEvent } from "./financial/access-revocation.mjs";
 import { isCourseSellable } from "./sales/course-content.mjs";
 import { fulfillVerifiedWebhookEvent } from "./financial/webhook-fulfillment.mjs";
 import { loadCourseCatalog, productsFromCatalog, storefrontPricePayload } from "./sales/course-catalog.mjs";
 import { checkCheckoutStorageReadiness, getCheckoutOrderStore } from "./sales/checkout-order-store.mjs";
 import { getPostgresClient } from "./data/postgres-store.mjs";
+import { fulfillmentStorageReport } from "./real/fulfillment/PostgresFulfillmentQueue.mjs";
 import {
   createPriceQuote,
   encodePayPalCustomId,
@@ -1774,6 +1775,10 @@ if (args.check === true || args["config-check"] === true) {
         // Nothing confirms money unless a webhook we recorded named it, so a
         // store that does not survive the instance must be visible here.
         psp_webhook_registry: registryStatus(),
+        // Where the fulfillment queue and the REFUNDED revocation rows live.
+        // A serverless deployment without Postgres fails on the first paid
+        // order or refund, so show the backend and any misconfiguration here.
+        fulfillment_storage: fulfillmentStorageReport(),
         startupConfigError
       });
       return;
@@ -2634,6 +2639,21 @@ if (args.check === true || args["config-check"] === true) {
         `${accessRevocation.capture_ids?.length ? ` for capture ${accessRevocation.capture_ids.join(", ")}` : ""}. ` +
         "Revoke the order by hand and check the fulfillment queue.\n"
       );
+      try {
+        accessRevocation.alert = await alertRevocationFailure(evt, accessRevocation);
+      } catch (err) {
+        accessRevocation.alert = {
+          ok: false,
+          reason: "ALERT_FAILED",
+          error: truncate(err?.message ?? String(err), 300)
+        };
+      }
+      if (accessRevocation.alert.ok !== true) {
+        process.stderr.write(
+          `FINDING ACCESS_REVOCATION_ALERT_NOT_SENT [critical] Support was not emailed about the failed revocation ` +
+          `(${accessRevocation.reason}): ${accessRevocation.alert.reason ?? "unknown"}.\n`
+        );
+      }
     }
 
     const revenueCfg = getRevenueConfigFromEnv();

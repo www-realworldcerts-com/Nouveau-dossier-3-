@@ -290,6 +290,22 @@ export async function createPayPalPayoutBatch({ senderBatchId, items, emailSubje
   return paypalRequest("/v1/payments/payouts", { method: "POST", token, body });
 }
 
+export async function refundPayPalCapture(captureId, { amount = null, currency = 'USD', noteToPayer = null } = {}) {
+  const id = String(captureId ?? '').trim();
+  if (!id) throw new Error('Missing PayPal capture id');
+  const token = await getPayPalAccessToken();
+  const body = {};
+  if (amount != null && currency) {
+    body.amount = { value: Number(amount).toFixed(2), currency_code: String(currency).toUpperCase() };
+  }
+  if (noteToPayer) body.note_to_payer = String(noteToPayer).slice(0, 255);
+  return paypalRequest(`/v2/payments/captures/${encodeURIComponent(id)}/refund`, {
+    method: 'POST',
+    token,
+    body: Object.keys(body).length ? body : undefined
+  });
+}
+
 export async function getPayPalOrderDetails(orderId) {
   const id = String(orderId ?? "").trim();
   if (!id) throw new Error("Missing PayPal order id");

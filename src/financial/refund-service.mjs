@@ -1,4 +1,6 @@
-import { capturedOrderDetails } from './fulfillment-service.mjs';
+import { capturedOrderDetails, DEFAULT_SUPPORT_EMAIL, escapeHtml } from './fulfillment-service.mjs';
+
+const RESEND_ENDPOINT = `${String(process.env.RESEND_API_BASE_URL || 'https://api.resend.com').replace(/\/+$/, '')}/emails`;
 
 function asDate(value) {
   if (value instanceof Date) return value;
@@ -47,8 +49,66 @@ async function callLedgerRefund(ledger, details, refundResult) {
   }
 }
 
-async function enqueue(queue, entry) {
-  try { return await queue(entry); } catch { return null; }
+async function enqueue(queue, entry, attempts = 2) {
+  if (typeof queue !== 'function') return null;
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    try {
+      return await queue(entry);
+    } catch {
+      // A retry keeps a refunded order from keeping a working access link.
+    }
+  }
+  return null;
+}
+
+function refundConfirmationEmail({ productName, orderId, amount, currency, refundId, supportEmail }) {
+  const amountText = amount != null && Number.isFinite(Number(amount))
+    ? `${String(currency || 'USD').toUpperCase()} ${Number(amount).toFixed(2)}`
+    : null;
+  const support = supportEmail || DEFAULT_SUPPORT_EMAIL;
+  const subject = `Your RealWorldCerts refund is processing: ${productName || 'your order'}`;
+  const text = [
+    `We are processing a refund for ${productName || 'your order'}.`,
+    amountText ? `Refund amount: ${amountText}` : null,
+    `Order: ${orderId}`,
+    refundId ? `Refund reference: ${refundId}` : null,
+    'PayPal is processing the refund. It can take several business days to appear on your statement.',
+    `If you have questions, reply to this email or write to ${support} quoting order ${orderId}.`
+  ].filter(Boolean).join('\n\n');
+  const html = `<!doctype html><html><body style="margin:0;background:#0b0c10;color:#eaeef2;font-family:system-ui,sans-serif;padding:24px">
+<div style="max-width:560px;margin:0 auto;border:1px solid #1e2532;border-radius:12px;background:#0e1118;padding:24px">
+<h1 style="font-size:22px;margin:0 0 12px">Your refund is processing</h1>
+<p style="line-height:1.6;color:#b8c1cf">We are processing a refund for <strong>${escapeHtml(productName || 'your order')}</strong>${amountText ? ` (${escapeHtml(amountText)})` : ''}.</p>
+<p style="line-height:1.6;color:#b8c1cf">PayPal is processing the refund. It can take several business days to appear on your statement.</p>
+<p style="margin:24px 0"><a href="mailto:${escapeHtml(support)}?subject=${encodeURIComponent(`Refund question ${orderId}`)}" style="display:inline-block;background:#2f81f7;color:#fff;text-decoration:none;padding:12px 18px;border-radius:8px;font-weight:700">Email support</a></p>
+<p style="font-size:13px;color:#8b949e">Order ${escapeHtml(orderId)}${refundId ? ` &middot; Refund ${escapeHtml(refundId)}` : ''}</p>
+</div></body></html>`;
+  return { subject, text, html };
+}
+
+async function sendRefundEmail({ to, subject, text, html }, { fetchImpl = globalThis.fetch, apiKey, from } = {}) {
+  if (!apiKey) return { ok: false, reason: 'MISSING_RESEND_API_KEY' };
+  if (!from) return { ok: false, reason: 'MISSING_FULFILLMENT_FROM_EMAIL' };
+  let response;
+  try {
+    response = await fetchImpl(RESEND_ENDPOINT, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${apiKey}`,
+        'content-type': 'application/json'
+      },
+      body: JSON.stringify({ from, to: [to], subject, text, html }),
+      signal: AbortSignal.timeout(15000)
+    });
+  } catch (error) {
+    return { ok: false, reason: 'EMAIL_REQUEST_FAILED', error: error?.message ?? String(error) };
+  }
+  if (!response.ok) {
+    const body = await response.text().catch(() => '');
+    return { ok: false, reason: `EMAIL_HTTP_${response.status}`, error: body.slice(0, 300) };
+  }
+  const payload = await response.json().catch(() => ({}));
+  return { ok: true, id: payload?.id ?? null };
 }
 
 export async function refundPaidOrder({
@@ -57,6 +117,10 @@ export async function refundPaidOrder({
   ledger = null,
   queue = null,
   refundImpl,
+  fetchImpl = globalThis.fetch,
+  emailApiKey = process.env.RESEND_API_KEY || '',
+  emailFrom = process.env.FULFILLMENT_FROM_EMAIL || 'billing@realworldcerts.com',
+  supportEmail = process.env.FULFILLMENT_SUPPORT_EMAIL || DEFAULT_SUPPORT_EMAIL,
   now = new Date(),
   purchasedAt = null,
   createdAt = null,
@@ -91,7 +155,26 @@ export async function refundPaidOrder({
   await callLedgerRefund(ledger, details, refundResult);
 
   const productName = product?.name || details.productName || 'Paid order';
-  const queued = queue ? await enqueue(queue, {
+  let email;
+  if (details.payerEmail) {
+    const message = refundConfirmationEmail({
+      productName,
+      orderId: details.orderId,
+      amount: details.amount,
+      currency: details.currency,
+      refundId: refundResult.id ?? null,
+      supportEmail
+    });
+    email = await sendRefundEmail(
+      { to: details.payerEmail, ...message },
+      { fetchImpl, apiKey: emailApiKey, from: emailFrom }
+    );
+  } else {
+    email = { ok: false, reason: 'MISSING_PAYER_EMAIL' };
+  }
+
+  const revokedAt = new Date(referenceNow).toISOString();
+  const queued = await enqueue(queue, {
     id: details.orderId,
     capture_id: details.captureId,
     product: productName,
@@ -99,12 +182,29 @@ export async function refundPaidOrder({
     revenue: details.amount,
     currency: details.currency,
     status: 'REFUNDED',
-    action_required: null,
+    access_revoked: true,
+    revoked_at: revokedAt,
+    action_required: email.ok ? null : 'Refund done; send refund confirmation manually',
     reason,
-    refund_id: refundResult.id ?? null
-  }) : null;
+    refund_id: refundResult.id ?? null,
+    email
+  });
+  const accessRevoked = queued !== null;
 
-  return { ok: true, refunded: true, reason: 'REFUNDED', details, captureId: details.captureId, orderId: details.orderId, refund: refundResult, refundId: refundResult.id ?? null, queue: queued };
+  return {
+    ok: true,
+    refunded: true,
+    reason: 'REFUNDED',
+    details,
+    captureId: details.captureId,
+    orderId: details.orderId,
+    refund: refundResult,
+    refundId: refundResult.id ?? null,
+    access_revoked: accessRevoked,
+    access_revoked_at: accessRevoked ? revokedAt : null,
+    email,
+    queue: queued
+  };
 }
 
 export default refundPaidOrder;

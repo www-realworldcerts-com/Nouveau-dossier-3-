@@ -338,3 +338,42 @@ test('a streamed webhook body reaches signature verification intact', async () =
         globalThis.fetch = originalFetch;
     }
 });
+
+test('/access refuses a signed token for a refunded order', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'access-revoked-'));
+    const queueFile = path.join(dir, 'fulfillment_queue.log');
+    const previousSecret = process.env.FULFILLMENT_ACCESS_SECRET;
+    const previousQueueFile = process.env.FULFILLMENT_QUEUE_FILE;
+    try {
+        fs.writeFileSync(queueFile, JSON.stringify({ order_id: 'ORDER-REVOKED-1', status: 'REFUNDED' }) + '\n');
+        process.env.FULFILLMENT_ACCESS_SECRET = 'revoked-test-secret';
+        process.env.FULFILLMENT_QUEUE_FILE = queueFile;
+
+        const { createAccessToken } = await import('../src/financial/fulfillment-service.mjs');
+        const { default: handler } = await import('../api/index.mjs');
+        const token = createAccessToken(
+            { orderId: 'ORDER-REVOKED-1', productId: 'solidworks-certification-preptest' },
+            process.env.FULFILLMENT_ACCESS_SECRET
+        );
+        const req = {
+            method: 'GET',
+            url: '/access/' + encodeURIComponent(token),
+            headers: { host: 'localhost', 'user-agent': 'test', accept: '*/*' },
+            socket: { remoteAddress: '127.0.0.1' },
+            readableEnded: true,
+            rawBody: ''
+        };
+        const res = mockResponse();
+        await handler(req, res);
+
+        assert.equal(res.statusCode, 410);
+        assert.match(res.body, /refunded/i);
+        assert.doesNotMatch(res.body, /Self-check/);
+    } finally {
+        if (previousSecret === undefined) delete process.env.FULFILLMENT_ACCESS_SECRET;
+        else process.env.FULFILLMENT_ACCESS_SECRET = previousSecret;
+        if (previousQueueFile === undefined) delete process.env.FULFILLMENT_QUEUE_FILE;
+        else process.env.FULFILLMENT_QUEUE_FILE = previousQueueFile;
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});

@@ -33,6 +33,7 @@ import {
 import { enforceAuthorityProtocol } from "./authority.mjs";
 import { addSecurityHeaders, validateRequest } from "./security-middleware.mjs";
 import { courseMaterialFor, escapeHtml, fulfillPaidOrder, verifyAccessToken } from "./financial/fulfillment-service.mjs";
+import { isOrderRevoked, revokeAccessForPayPalEvent } from "./financial/access-revocation.mjs";
 import { isCourseSellable } from "./sales/course-content.mjs";
 import { fulfillVerifiedWebhookEvent } from "./financial/webhook-fulfillment.mjs";
 import { loadCourseCatalog, productsFromCatalog, storefrontPricePayload } from "./sales/course-catalog.mjs";
@@ -1856,6 +1857,10 @@ if (args.check === true || args["config-check"] === true) {
           html(res, verified.reason === 'EXPIRED_TOKEN' ? 410 : 401, "<!doctype html><html><body style='font-family:system-ui;background:#0b0c10;color:#eaeef2;padding:40px'><h1>Access link unavailable</h1><p>This link is invalid or has expired. Email billing@realworldcerts.com for help.</p></body></html>");
           return;
         }
+        if (await isOrderRevoked(verified.orderId)) {
+          html(res, 410, "<!doctype html><html><body style='font-family:system-ui;background:#0b0c10;color:#eaeef2;padding:40px'><h1>Access link revoked</h1><p>This order was refunded, so this access link is no longer valid. Email billing@realworldcerts.com for help.</p></body></html>");
+          return;
+        }
         html(res, 200, accessPage({ orderId: verified.orderId, material: courseMaterialFor(verified.productId) }));
       } catch {
         html(res, 401, "<!doctype html><html><body style='font-family:system-ui;background:#0b0c10;color:#eaeef2;padding:40px'><h1>Access link unavailable</h1><p>Email billing@realworldcerts.com for help.</p></body></html>");
@@ -2609,6 +2614,31 @@ if (args.check === true || args["config-check"] === true) {
       }
     }
 
+    // A refund or chargeback made in PayPal never runs the admin script. Stop
+    // that buyer's access link here, from the same verified event.
+    let accessRevocation;
+    try {
+      accessRevocation = await revokeAccessForPayPalEvent(evt);
+    } catch (err) {
+      accessRevocation = {
+        applied: false,
+        reason: "REVOCATION_FAILED",
+        error: truncate(err?.message ?? String(err), 300),
+        orderIds: []
+      };
+    }
+    if (
+      accessRevocation.reason !== "NOT_A_REFUND_EVENT"
+      && (accessRevocation.applied !== true || accessRevocation.reason === "PARTIAL")
+    ) {
+      process.stderr.write(
+        `FINDING ACCESS_NOT_REVOKED [critical] A verified ${evt?.event_type ?? "refund"} ` +
+        `could not revoke access (${accessRevocation.reason})` +
+        `${accessRevocation.capture_ids?.length ? ` for capture ${accessRevocation.capture_ids.join(", ")}` : ""}. ` +
+        "Revoke the order by hand and check the fulfillment queue.\n"
+      );
+    }
+
     const revenueCfg = getRevenueConfigFromEnv();
     const revenueEvent = mapPayPalWebhookToRevenueEvent(evt, {
       defaultCurrency: revenueCfg.defaultCurrency
@@ -2884,6 +2914,7 @@ if (args.check === true || args["config-check"] === true) {
       payoutBatchStatusUpdated: payoutBatchStatusResult?.updated === true,
       payoutBatchStatusResult,
       fulfillment: webhookFulfillment,
+      accessRevocation,
       eventDeduped: created?.deduped === true,
       dedupe: dedupeStore.stats(),
       webhook_receipt: webhookReceipt,

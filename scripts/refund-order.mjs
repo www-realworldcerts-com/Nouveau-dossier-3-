@@ -53,4 +53,7 @@ const result = await refundPaidOrder({
 });
 
 console.log(JSON.stringify(result, null, 2));
-process.exit(result.ok ? 0 : 1);
+if (result.ok && result.access_revoked !== true) {
+  console.error('Refund succeeded, but the order was not recorded as revoked. The buyer can still open /access/<token>. Retry the queue write before closing the ticket.');
+}
+process.exit(result.ok && result.access_revoked === true ? 0 : 1);

@@ -243,6 +243,30 @@ trail on a local development host; on Vercel the same rows live in Postgres.
 `PENDING_EMAIL`, `PENDING_ACCESS_SECRET`, and `DELIVERED` are the delivery
 states.
 
+### Manual support step for a refunded buyer's downloaded pass
+
+The attached HTML pass is a self-contained file. It cannot be revoked or
+disabled remotely after it is downloaded or saved. A refund closes the online
+`/access/<token>` link, but it does not delete a file already on the buyer's
+device.
+
+When a refund succeeds:
+
+1. Confirm the order row is `REFUNDED` with `access_revoked: true` in the
+   fulfillment queue (Postgres `fulfillment_queue` on Vercel, or the local queue
+   file in development).
+2. Confirm `/access/<token>` returns `410` with "Access link revoked ... This
+   order was refunded".
+3. Email the buyer at the address on the order, quoting the order id and refund
+   reference. Ask the buyer to delete the downloaded course file and to stop
+   using it. State that online access is closed.
+4. If the buyer refuses or the file was shared, record the case for the owner.
+   There is no remote disable for the offline file.
+5. If the support alert email failed, the finding is logged as
+   `FINDING ACCESS_NOT_REVOKED [critical]` or
+   `FINDING ACCESS_REVOCATION_ALERT_NOT_SENT [critical]`; revoke and notify the
+   buyer by hand.
+
 Required for live checkout: `PAYPAL_ENABLE_ORDER_CREATE=true`, `SWARM_LIVE=true`,
 `NO_PLATFORM_WALLET=true`, `PAYPAL_MODE=live`, and real PayPal credentials. The
 return URL is derived from the request origin, so `https://www.realworldcerts.com`

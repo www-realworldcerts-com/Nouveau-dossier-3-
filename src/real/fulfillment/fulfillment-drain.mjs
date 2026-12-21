@@ -4,8 +4,12 @@ import path from 'node:path';
 import { getPayPalOrderDetails } from '../../paypal-api.mjs';
 import { fulfillPaidOrder } from '../../financial/fulfillment-service.mjs';
 import { DEFAULT_QUEUE_FILE, isPaidOrder, readFulfillmentQueue } from './paypal-reconciliation.mjs';
-import { postgresUrlFromEnv, getPostgresClient } from '../../data/postgres-store.mjs';
-import { createPostgresFulfillmentQueue } from './PostgresFulfillmentQueue.mjs';
+import { getPostgresClient } from '../../data/postgres-store.mjs';
+import {
+    createPostgresFulfillmentQueue,
+    fulfillmentQueueFile,
+    usesPostgresFulfillmentQueue
+} from './PostgresFulfillmentQueue.mjs';
 
 /**
  * Drain paid orders that are already sitting in the fulfilment queue.
@@ -192,12 +196,15 @@ export async function drainFulfillmentQueue({
     const at = new Date(nowMs).toISOString();
     const cap = Math.max(1, Math.round(Number(maxAttempts) || DEFAULT_MAX_ATTEMPTS));
     const explicitQueueFile = queueFile !== null && queueFile !== undefined;
-    const usePostgres = !explicitQueueFile && Boolean(postgresUrlFromEnv());
-    const resolvedQueueFile = explicitQueueFile ? queueFile : (process.env.FULFILLMENT_QUEUE_FILE || DEFAULT_QUEUE_FILE);
+    const usePostgres = !explicitQueueFile && usesPostgresFulfillmentQueue();
+    const resolvedQueueFile = explicitQueueFile ? queueFile : fulfillmentQueueFile();
     let queue;
     let queueName;
     if (usePostgres) {
         const client = await getPostgresClient();
+        if (!client) {
+            throw new Error('Fulfillment queue requires Postgres on a serverless host: set DATABASE_URL.');
+        }
         queue = createPostgresFulfillmentQueue({ client });
         queueName = 'postgres:fulfillment_queue';
     } else {

@@ -5,7 +5,7 @@ import path from 'node:path';
 import test from 'node:test';
 
 import { refundPaidOrder, isWithinRefundWindow } from '../src/financial/refund-service.mjs';
-import { isOrderRevoked } from '../src/financial/access-revocation.mjs';
+import { isOrderRevoked, revokeAccessForPayPalEvent } from '../src/financial/access-revocation.mjs';
 
 function paidOrder(overrides = {}) {
   return {
@@ -122,7 +122,8 @@ test('a queue failure retries revocation and reports when it could not be record
       attempts += 1;
       throw new Error('database unavailable');
     },
-    refundImpl: async () => ({ ok: true, id: 'REF-1', status: 'COMPLETED' })
+    refundImpl: async () => ({ ok: true, id: 'REF-1', status: 'COMPLETED' }),
+    emailApiKey: ''
   });
 
   assert.equal(result.ok, true);
@@ -130,6 +131,51 @@ test('a queue failure retries revocation and reports when it could not be record
   assert.equal(result.access_revoked, false);
   assert.equal(result.access_revoked_at, null);
   assert.equal(attempts, 2);
+  assert.match(result.action_required, /ORDER-1/);
+  assert.match(result.action_required, /REFUNDED/);
+  assert.equal(result.revocation_alert.ok, false);
+  assert.equal(result.revocation_alert.reason, 'MISSING_RESEND_API_KEY');
+});
+
+test('a failed revocation queue write alerts support with manual revocation instructions', async () => {
+  const requests = [];
+  let attempts = 0;
+  const result = await refundPaidOrder({
+    order: paidOrder(),
+    product: { id: 'course-1', name: 'Risk Management' },
+    queue: async () => {
+      attempts += 1;
+      throw new Error('database unavailable');
+    },
+    refundImpl: async () => ({ ok: true, id: 'REF-ALERT-1', status: 'COMPLETED' }),
+    emailApiKey: 're_test',
+    emailFrom: 'billing@realworldcerts.com',
+    supportEmail: 'support@realworldcerts.com',
+    fetchImpl: async (url, init) => {
+      requests.push({ url, body: JSON.parse(init.body) });
+      return new Response(JSON.stringify({ id: `email-${requests.length}` }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      });
+    }
+  });
+
+  assert.equal(result.ok, true);
+  assert.equal(result.refunded, true);
+  assert.equal(result.access_revoked, false);
+  assert.equal(attempts, 2);
+  assert.match(result.action_required, /ORDER-1/);
+  assert.equal(result.revocation_alert.ok, true);
+
+  const alert = requests.find((request) => request.body.to.includes('support@realworldcerts.com'));
+  assert.ok(alert, 'support must receive a revocation alert');
+  assert.match(alert.body.subject, /ACTION REQUIRED/);
+  assert.match(alert.body.subject, /ORDER-1/);
+  assert.match(alert.body.text, /Revoke order ORDER-1 by hand/);
+  assert.match(alert.body.text, /status REFUNDED/);
+  assert.match(alert.body.text, /CAP-1/);
+  assert.match(alert.body.text, /REF-ALERT-1/);
+  assert.match(alert.body.text, /database unavailable/);
 });
 
 test('a failed refund reports failure and does not queue a REFUNDED entry', async () => {
@@ -172,6 +218,46 @@ test('isOrderRevoked reads the REFUNDED row from Postgres by order id', async ()
   assert.equal(await isOrderRevoked('ORDER-1', options), true);
   assert.deepEqual(queries[0].params, ['ORDER-1']);
   assert.match(queries[0].text, /fulfillment_queue/);
+});
+
+test('access revocation uses Postgres on Vercel even when a queue file is set', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'revoke-vercel-'));
+  const queueFile = path.join(dir, 'fulfillment_queue.log');
+  try {
+    fs.writeFileSync(queueFile, JSON.stringify({ order_id: 'ORDER-VERCEL-1', status: 'DELIVERED' }) + '\n');
+    const queries = [];
+    const client = {
+      async query(text, params) {
+        const sql = String(text).replace(/\s+/g, ' ').trim();
+        queries.push({ sql, params });
+        if (sql.startsWith('SELECT order_id FROM fulfillment_queue WHERE capture_id')) {
+          return { rows: [{ order_id: 'ORDER-VERCEL-1' }] };
+        }
+        return { rows: [] };
+      }
+    };
+    const env = { VERCEL: '1', DATABASE_URL: 'postgres://vercel/test', FULFILLMENT_QUEUE_FILE: queueFile };
+
+    const result = await revokeAccessForPayPalEvent({
+      id: 'EVT-VERCEL-1',
+      event_type: 'PAYMENT.CAPTURE.REFUNDED',
+      resource: {
+        id: 'REF-VERCEL-1',
+        links: [{ rel: 'up', href: 'https://api.paypal.com/v2/payments/captures/CAP-VERCEL-1' }]
+      }
+    }, { env, client });
+
+    assert.equal(result.applied, true);
+    assert.equal(queries.some((query) => query.sql.startsWith('INSERT INTO fulfillment_queue')), true);
+    assert.doesNotMatch(fs.readFileSync(queueFile, 'utf8'), /REFUNDED/, 'Vercel must not append to the local queue file');
+
+    fs.appendFileSync(queueFile, JSON.stringify({ order_id: 'ORDER-VERCEL-1', status: 'REFUNDED' }) + '\n');
+    const revoked = await isOrderRevoked('ORDER-VERCEL-1', { env, client });
+    assert.equal(revoked, false, 'the Postgres row is the source of truth on Vercel, not the local file');
+    assert.equal(queries.at(-1).sql, 'SELECT * FROM fulfillment_queue WHERE order_id = $1');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('isWithinRefundWindow reflects the 7-day boundary', () => {

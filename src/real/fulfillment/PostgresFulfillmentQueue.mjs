@@ -1,4 +1,31 @@
-import { getPostgresClient } from '../../data/postgres-store.mjs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import { getPostgresClient, postgresUrlFromEnv } from '../../data/postgres-store.mjs';
+import { detectServerlessRuntime } from '../../security/storage-classification.mjs';
+
+const DEFAULT_QUEUE_FILE = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  '../../../logs',
+  'fulfillment_queue.log'
+);
+
+/** The local queue file used by development hosts; ignored on Vercel. */
+export function fulfillmentQueueFile(env = process.env) {
+  const configured = String(env?.FULFILLMENT_QUEUE_FILE || '').trim();
+  return configured ? path.resolve(configured) : DEFAULT_QUEUE_FILE;
+}
+
+/**
+ * Vercel functions keep no durable disk between requests, so the queue and its
+ * revocation rows always go to Postgres there, even when a local queue file is
+ * configured. A development host keeps the local file unless DATABASE_URL is
+ * set without an explicit FULFILLMENT_QUEUE_FILE.
+ */
+export function usesPostgresFulfillmentQueue(env = process.env) {
+  if (detectServerlessRuntime(env)) return true;
+  return Boolean(postgresUrlFromEnv(env)) && !String(env?.FULFILLMENT_QUEUE_FILE || '').trim();
+}
 
 function iso(value) {
   if (!value) return null;

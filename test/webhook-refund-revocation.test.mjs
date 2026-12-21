@@ -23,6 +23,8 @@ process.env.PSP_WEBHOOK_REGISTRY_FILE = path.join(dir, 'verified-webhooks.ndjson
 process.env.UNMATCHED_REVERSAL_LOG = path.join(dir, 'unmatched-reversals.ndjson');
 delete process.env.DATABASE_URL;
 
+test.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
 function jsonResponse(body, status = 200) {
   return {
     ok: status >= 200 && status < 300,
@@ -62,7 +64,13 @@ async function postWebhook(event) {
     },
     socket: { remoteAddress: '127.0.0.1' }
   });
-  const res = {
+  const res = mockResponse();
+  await handler(req, res);
+  return res;
+}
+
+function mockResponse() {
+  return {
     statusCode: 200,
     headers: {},
     body: null,
@@ -71,8 +79,6 @@ async function postWebhook(event) {
     writeHead(status, headers) { this.statusCode = status; Object.assign(this.headers, headers || {}); return this; },
     end(body) { this.body = String(body ?? ''); }
   };
-  await handler(req, res);
-  return res;
 }
 
 async function getAccess(orderId) {
@@ -90,15 +96,7 @@ async function getAccess(orderId) {
     readableEnded: true,
     rawBody: ''
   };
-  const res = {
-    statusCode: 200,
-    headers: {},
-    body: null,
-    setHeader(key, value) { this.headers[key] = value; },
-    getHeader(key) { return this.headers[key]; },
-    writeHead(status, headers) { this.statusCode = status; Object.assign(this.headers, headers || {}); return this; },
-    end(body) { this.body = String(body ?? ''); }
-  };
+  const res = mockResponse();
   await handler(req, res);
   return res;
 }
@@ -158,7 +156,6 @@ test('a verified PayPal dispute webhook revokes the disputed order access link',
       create_time: '2026-12-21T11:00:00.000Z',
       resource: {
         dispute_id: 'PP-D-1',
-        seller_transaction_id: 'CAP-WH-DISPUTE-1',
         disputed_transactions: [{ seller_transaction_id: 'CAP-WH-DISPUTE-1' }]
       }
     });
@@ -173,6 +170,5 @@ test('a verified PayPal dispute webhook revokes the disputed order access link',
     assert.equal(access.statusCode, 410);
   } finally {
     restoreFetch();
-    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

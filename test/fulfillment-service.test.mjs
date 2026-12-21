@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
 
 import {
@@ -254,4 +257,82 @@ test('a missing payer email leaves a queued obligation instead of claiming deliv
   assert.equal(result.delivery, 'queued');
   assert.equal(result.reason, 'MISSING_PAYER_EMAIL');
   assert.equal(queued[0].status, 'PENDING_EMAIL');
+});
+
+test('the fulfillment queue uses Postgres on Vercel even when a queue file is set', async () => {
+  const { setPostgresPoolFactory, resetPostgresRuntimeForTests } = await import('../src/data/postgres-store.mjs');
+  const { FulfillmentManager } = await import('../src/real/fulfillment/FulfillmentManager.mjs');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'queue-vercel-'));
+  const queueFile = path.join(dir, 'fulfillment_queue.log');
+  const saved = {
+    VERCEL: process.env.VERCEL,
+    DATABASE_URL: process.env.DATABASE_URL,
+    FULFILLMENT_QUEUE_FILE: process.env.FULFILLMENT_QUEUE_FILE
+  };
+  const calls = [];
+  setPostgresPoolFactory(async () => ({
+    async query(text, params) {
+      calls.push({ text: String(text), params });
+      return { rows: [] };
+    }
+  }));
+  resetPostgresRuntimeForTests();
+  process.env.VERCEL = '1';
+  process.env.DATABASE_URL = 'postgres://vercel/queue-test';
+  process.env.FULFILLMENT_QUEUE_FILE = queueFile;
+  try {
+    const result = await FulfillmentManager.fulfillOrder({
+      id: 'ORDER-QUEUE-VERCEL-1',
+      capture_id: 'CAP-QUEUE-VERCEL-1',
+      product: 'Course',
+      customer_email: 'buyer@example.com',
+      revenue: 19,
+      currency: 'USD'
+    });
+    assert.equal(result.storage, 'postgres');
+    assert.equal(calls.some((call) => /INSERT INTO fulfillment_queue/.test(call.text)), true);
+    assert.equal(fs.existsSync(queueFile), false, 'Vercel must not write the ephemeral queue file');
+  } finally {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    setPostgresPoolFactory(null);
+    resetPostgresRuntimeForTests();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('the fulfillment queue keeps the local file on a development host', async () => {
+  const { FulfillmentManager } = await import('../src/real/fulfillment/FulfillmentManager.mjs');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'queue-dev-'));
+  const queueFile = path.join(dir, 'fulfillment_queue.log');
+  const saved = {
+    VERCEL: process.env.VERCEL,
+    DATABASE_URL: process.env.DATABASE_URL,
+    FULFILLMENT_QUEUE_FILE: process.env.FULFILLMENT_QUEUE_FILE
+  };
+  delete process.env.VERCEL;
+  delete process.env.DATABASE_URL;
+  process.env.FULFILLMENT_QUEUE_FILE = queueFile;
+  try {
+    const result = await FulfillmentManager.fulfillOrder({
+      id: 'ORDER-QUEUE-DEV-1',
+      capture_id: 'CAP-QUEUE-DEV-1',
+      product: 'Course',
+      customer_email: 'buyer@example.com',
+      revenue: 19,
+      currency: 'USD'
+    });
+    assert.equal(result.file, queueFile);
+    const entries = fs.readFileSync(queueFile, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+    assert.equal(entries.length, 1);
+    assert.equal(entries[0].order_id, 'ORDER-QUEUE-DEV-1');
+  } finally {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

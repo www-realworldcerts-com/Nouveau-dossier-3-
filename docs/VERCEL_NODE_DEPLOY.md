@@ -55,7 +55,7 @@ config excludes `data/**` and `doomsday-vault/**` from the function bundle;
 without that exclusion the function exceeds Vercel's size limit and returns
 `FUNCTION_INVOCATION_FAILED`.
 - `PRICE_QUOTE_SECRET` and optional `PRICE_QUOTE_KEY_ID`, `RESEND_API_KEY`, `FULFILLMENT_FROM_EMAIL`
-- `SETTLEMENT_LEDGER_PATH`, `FULFILLMENT_QUEUE_FILE` (durable writable paths)
+- `SETTLEMENT_LEDGER_PATH` (a durable writable path). On Vercel, the fulfillment queue and access revocation rows always use Postgres through `DATABASE_URL`; `FULFILLMENT_QUEUE_FILE` is ignored there, and local development keeps the queue file.
 - `CHECKOUT_ATTEMPT_STORE_DIR` (durable, writable directory shared by every
   instance, so quote replay protection survives restarts; the config check and
   `/health` write and remove a probe file to confirm it). Vercel functions mount
@@ -225,8 +225,9 @@ Required fulfillment variables:
   online copy to the email, so only set it once that route answers
 - `FULFILLMENT_SUPPORT_EMAIL` — optional; the address named in the pass
   (default `billing@realworldcerts.com`)
-- `SETTLEMENT_LEDGER_PATH` and `FULFILLMENT_QUEUE_FILE` pointing at durable,
-  writable storage
+- `SETTLEMENT_LEDGER_PATH` pointing at durable, writable storage. On Vercel,
+  the fulfillment queue and access revocation rows use Postgres (`DATABASE_URL`,
+  table `fulfillment_queue`); local development keeps the queue file.
 
 **Persistence warning:** Vercel’s local filesystem is ephemeral. A ledger or
 queue written under the deployment directory disappears between invocations.
@@ -237,8 +238,10 @@ writable ledger, delivery is queued/blocked rather than silently given away.
 `/access/<token>` verifies the HMAC and expiry, then links to the configured
 product URL or catalog slug; it is an online copy of the pass, not the delivery
 itself. `FULFILLMENT_QUEUE_FILE` is an append-only audit
-trail; `BLOCKED_PREPAYMENT`, `PENDING_EMAIL`, `PENDING_ACCESS_SECRET`, and
-`DELIVERED` are the delivery states.
+trail on a local development host; on Vercel the same rows live in Postgres.
+`REFUNDED` is the access-revocation state, and `BLOCKED_PREPAYMENT`,
+`PENDING_EMAIL`, `PENDING_ACCESS_SECRET`, and `DELIVERED` are the delivery
+states.
 
 Required for live checkout: `PAYPAL_ENABLE_ORDER_CREATE=true`, `SWARM_LIVE=true`,
 `NO_PLATFORM_WALLET=true`, `PAYPAL_MODE=live`, and real PayPal credentials. The

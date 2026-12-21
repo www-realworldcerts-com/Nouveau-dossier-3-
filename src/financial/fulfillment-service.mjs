@@ -287,7 +287,7 @@ async function enqueue(queue, entry) {
   }
 }
 
-async function sendAccessEmail({ to, subject, text, html, attachments = [] }, { fetchImpl = globalThis.fetch, apiKey, from } = {}) {
+export async function sendResendEmail({ to, subject, text, html, attachments = [] }, { fetchImpl = globalThis.fetch, apiKey, from } = {}) {
   if (!apiKey) return { ok: false, reason: 'MISSING_RESEND_API_KEY' };
   if (!from) return { ok: false, reason: 'MISSING_FULFILLMENT_FROM_EMAIL' };
   let response;
@@ -463,7 +463,7 @@ export async function fulfillPaidOrder({
     onlineUrl: includeAccessUrl ? accessUrl : null,
     supportEmail
   });
-  const email = await sendAccessEmail(
+  const email = await sendResendEmail(
     {
       to: details.payerEmail,
       ...message,

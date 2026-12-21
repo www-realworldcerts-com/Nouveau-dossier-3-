@@ -1,31 +1,44 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-import { getPostgresClient, postgresUrlFromEnv } from '../data/postgres-store.mjs';
-import { createPostgresFulfillmentQueue } from '../real/fulfillment/PostgresFulfillmentQueue.mjs';
+import { getPostgresClient } from '../data/postgres-store.mjs';
+import {
+  createPostgresFulfillmentQueue,
+  fulfillmentQueueFile,
+  usesPostgresFulfillmentQueue
+} from '../real/fulfillment/PostgresFulfillmentQueue.mjs';
+import { mapPayPalWebhookToRevenueReversals } from '../paypal-event-mapper.mjs';
 
 /**
  * A refunded order loses its online access. The fulfillment queue already keeps
  * one durable row per order, and `refundPaidOrder` writes it with status
  * REFUNDED, so that row is the revocation record. The read follows the same
  * store the fulfillment path writes: Postgres when DATABASE_URL is set, or the
- * queue file when FULFILLMENT_QUEUE_FILE selects it.
+ * queue file when FULFILLMENT_QUEUE_FILE selects it. Vercel always uses
+ * Postgres so a revocation cannot vanish with the function instance.
  */
 
-const REVOKED_STATUSES = new Set(['REFUNDED']);
-
-function revokedStatus(status) {
-  return REVOKED_STATUSES.has(String(status || '').trim().toUpperCase());
-}
+const REVOCATION_EVENT_TYPES = new Set([
+  'PAYMENT.CAPTURE.REFUNDED',
+  'PAYMENT.CAPTURE.REVERSED',
+  'CUSTOMER.DISPUTE.CREATED'
+]);
 
 function isRevokedRecord(entry) {
-  return entry?.access_revoked === true || revokedStatus(entry?.status);
+  return String(entry?.status || '').trim().toUpperCase() === 'REFUNDED';
 }
 
-function queueFileFrom(env, explicitFile) {
-  const configured = explicitFile ?? env?.FULFILLMENT_QUEUE_FILE;
-  const value = String(configured || '').trim();
-  return value ? path.resolve(value) : path.resolve(process.cwd(), 'logs', 'fulfillment_queue.log');
+function selectedStore(env, explicitFile) {
+  if (explicitFile) return { useFile: true, file: path.resolve(explicitFile) };
+  return { useFile: !usesPostgresFulfillmentQueue(env), file: fulfillmentQueueFile(env) };
+}
+
+function latestFileEntry(orderId, file) {
+  let latest = null;
+  for (const entry of fileEntries(file)) {
+    if (entryOrderId(entry) === orderId) latest = entry;
+  }
+  return latest;
 }
 
 function entryOrderId(entry) {
@@ -52,14 +65,6 @@ function fileEntries(file) {
   return entries;
 }
 
-function queueFileStatus(orderId, file) {
-  let revoked = false;
-  for (const entry of fileEntries(file)) {
-    if (entryOrderId(entry) === orderId) revoked = isRevokedRecord(entry);
-  }
-  return revoked;
-}
-
 function orderIdForCaptureInFile(captureId, file) {
   let found = null;
   for (const entry of fileEntries(file)) {
@@ -76,38 +81,6 @@ async function orderIdForCaptureInPostgres(pg, captureId) {
   return result?.rows?.[0]?.order_id ? String(result.rows[0].order_id) : null;
 }
 
-function captureFromLinks(links) {
-  const up = Array.isArray(links) ? links.find((link) => link?.rel === 'up') : null;
-  return String(up?.href ?? '').split('/').filter(Boolean).pop() || null;
-}
-
-/** What a verified PayPal event takes access away from, or null for other events. */
-function revocationSubject(evt) {
-  const type = String(evt?.event_type ?? '').trim().toUpperCase();
-  const resource = evt?.resource ?? {};
-  const captureIds = [];
-  if (type === 'PAYMENT.CAPTURE.REFUNDED') {
-    const captureId = captureFromLinks(resource?.links);
-    if (captureId) captureIds.push(captureId);
-  } else if (type === 'PAYMENT.CAPTURE.REVERSED') {
-    if (resource?.id) captureIds.push(String(resource.id));
-  } else if (type === 'CUSTOMER.DISPUTE.CREATED') {
-    const transactions = Array.isArray(resource?.disputed_transactions) ? resource.disputed_transactions : [];
-    for (const transaction of transactions) {
-      if (transaction?.seller_transaction_id) captureIds.push(String(transaction.seller_transaction_id));
-    }
-    if (!captureIds.length && resource?.seller_transaction_id) {
-      captureIds.push(String(resource.seller_transaction_id));
-    }
-  } else {
-    return null;
-  }
-  const directOrderId = resource?.supplementary_data?.related_ids?.order_id
-    ? String(resource.supplementary_data.related_ids.order_id)
-    : null;
-  return { type, captureIds, directOrderId };
-}
-
 /**
  * Revoke access for a verified PayPal refund, capture reversal or dispute.
  *
@@ -122,16 +95,19 @@ export async function revokeAccessForPayPalEvent(evt, {
   queueFile = null,
   now = new Date()
 } = {}) {
-  const subject = revocationSubject(evt);
-  if (!subject) return { applied: false, reason: 'NOT_A_REFUND_EVENT', orderIds: [] };
-  const { type, captureIds, directOrderId } = subject;
+  const type = String(evt?.event_type ?? '').trim().toUpperCase();
+  if (!REVOCATION_EVENT_TYPES.has(type)) {
+    return { applied: false, reason: 'NOT_A_REFUND_EVENT', orderIds: [] };
+  }
+  const captureIds = [...new Set(mapPayPalWebhookToRevenueReversals(evt).map((reversal) => reversal.original_capture_id))];
+  const directOrderId = evt?.resource?.supplementary_data?.related_ids?.order_id
+    ? String(evt.resource.supplementary_data.related_ids.order_id)
+    : null;
   if (!captureIds.length && !directOrderId) {
     return { applied: false, reason: 'NO_CAPTURE', orderIds: [], event_type: type };
   }
 
-  const configuredFile = String(queueFile ?? env?.FULFILLMENT_QUEUE_FILE ?? '').trim();
-  const useFile = Boolean(configuredFile) || !postgresUrlFromEnv(env);
-  const file = queueFileFrom(env, queueFile);
+  const { useFile, file } = selectedStore(env, queueFile);
   let pgClient = null;
   let pgQueue = null;
   if (!useFile) {
@@ -177,28 +153,18 @@ export async function revokeAccessForPayPalEvent(evt, {
     let done = false;
     for (let attempt = 1; attempt <= 2 && !done; attempt += 1) {
       try {
+        const existing = useFile ? latestFileEntry(orderId, file) : await pgQueue.latest(orderId);
+        const record = {
+          ...(existing ?? {}),
+          order_id: orderId,
+          capture_id: existing?.capture_id ?? captureIds[0] ?? null,
+          ...revocation
+        };
         if (useFile) {
-          let existing = null;
-          for (const entry of fileEntries(file)) {
-            if (entryOrderId(entry) === orderId) existing = entry;
-          }
-          const merged = {
-            ...(existing ?? {}),
-            order_id: orderId,
-            capture_id: existing?.capture_id ?? captureIds[0] ?? null,
-            ...revocation,
-            timestamp: revokedAt
-          };
           fs.mkdirSync(path.dirname(file), { recursive: true });
-          fs.appendFileSync(file, `${JSON.stringify(merged)}\n`);
+          fs.appendFileSync(file, `${JSON.stringify({ ...record, timestamp: revokedAt })}\n`);
         } else {
-          const existing = await pgQueue.latest(orderId);
-          await pgQueue.append({
-            ...(existing ?? {}),
-            order_id: orderId,
-            capture_id: existing?.capture_id ?? captureIds[0] ?? null,
-            ...revocation
-          });
+          await pgQueue.append(record);
         }
         done = true;
       } catch {
@@ -226,23 +192,12 @@ export async function isOrderRevoked(orderId, { env = process.env, client = null
   const id = String(orderId ?? '').trim();
   if (!id) return false;
 
-  const configuredFile = String(queueFile ?? env?.FULFILLMENT_QUEUE_FILE ?? '').trim();
-  if (!configuredFile && postgresUrlFromEnv(env)) {
-    try {
-      const pg = client || await getPostgresClient(env);
-      if (pg) {
-        const result = await pg.query(
-          'SELECT status, payload FROM fulfillment_queue WHERE order_id = $1 LIMIT 1',
-          [id]
-        );
-        const row = result?.rows?.[0];
-        if (!row) return false;
-        const payload = row.payload && typeof row.payload === 'object' ? row.payload : {};
-        return isRevokedRecord({ ...payload, status: row.status });
-      }
-    } catch {
-      // Fall through to the file queue so a read error does not hide a local record.
-    }
+  const { useFile, file } = selectedStore(env, queueFile);
+  if (!useFile) {
+    const pg = client || await getPostgresClient(env);
+    if (!pg) return false;
+    const queue = createPostgresFulfillmentQueue({ client: pg });
+    return isRevokedRecord(await queue.latest(id));
   }
-  return queueFileStatus(id, queueFileFrom(env, queueFile));
+  return isRevokedRecord(latestFileEntry(id, file));
 }

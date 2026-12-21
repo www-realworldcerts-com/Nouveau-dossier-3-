@@ -1,19 +1,11 @@
 import fs from 'fs';
 import path from 'path';
-import { fileURLToPath } from 'url';
-import { postgresUrlFromEnv, getPostgresClient } from '../../data/postgres-store.mjs';
-import { createPostgresFulfillmentQueue } from './PostgresFulfillmentQueue.mjs';
-
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-const DEFAULT_LOG_DIR = path.resolve(__dirname, '../../../logs');
-
-function fulfillmentLogPath() {
-    const configured = String(process.env.FULFILLMENT_QUEUE_FILE || '').trim();
-    const file = configured ? path.resolve(configured) : path.join(DEFAULT_LOG_DIR, 'fulfillment_queue.log');
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    return file;
-}
+import { getPostgresClient } from '../../data/postgres-store.mjs';
+import {
+    createPostgresFulfillmentQueue,
+    fulfillmentQueueFile,
+    usesPostgresFulfillmentQueue
+} from './PostgresFulfillmentQueue.mjs';
 
 export class FulfillmentManager {
     static async fulfillOrder(order) {
@@ -45,15 +37,19 @@ export class FulfillmentManager {
             email: order.email || null
         };
 
-        if (postgresUrlFromEnv() && !process.env.FULFILLMENT_QUEUE_FILE) {
+        if (usesPostgresFulfillmentQueue()) {
             const client = await getPostgresClient();
+            if (!client) {
+                throw new Error('Fulfillment queue requires Postgres on a serverless host: set DATABASE_URL.');
+            }
             const queue = createPostgresFulfillmentQueue({ client });
             await queue.append(entry);
             console.log('✅ FULFILLMENT QUEUED: Saved to postgres fulfillment_queue');
             return { status: 'QUEUED', timestamp: entry.timestamp, storage: 'postgres' };
         }
 
-        const logFile = fulfillmentLogPath();
+        const logFile = fulfillmentQueueFile();
+        fs.mkdirSync(path.dirname(logFile), { recursive: true });
         fs.appendFileSync(logFile, JSON.stringify(entry) + '\n');
 
         console.log(`✅ FULFILLMENT QUEUED: Saved to ${logFile}`);

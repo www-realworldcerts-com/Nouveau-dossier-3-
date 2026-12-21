@@ -2627,10 +2627,7 @@ if (args.check === true || args["config-check"] === true) {
         orderIds: []
       };
     }
-    if (
-      accessRevocation.reason !== "NOT_A_REFUND_EVENT"
-      && (accessRevocation.applied !== true || accessRevocation.reason === "PARTIAL")
-    ) {
+    if (!["NOT_A_REFUND_EVENT", "REVOKED"].includes(accessRevocation.reason)) {
       process.stderr.write(
         `FINDING ACCESS_NOT_REVOKED [critical] A verified ${evt?.event_type ?? "refund"} ` +
         `could not revoke access (${accessRevocation.reason})` +

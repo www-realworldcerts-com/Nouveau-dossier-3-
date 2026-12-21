@@ -47,6 +47,46 @@ async function callLedgerRefund(ledger, details, refundResult) {
   }
 }
 
+function isRevokedEntry(entry) {
+  return String(entry?.status ?? '').trim().toUpperCase() === 'REFUNDED';
+}
+
+/**
+ * A refund already visible on the PayPal order. Running the admin script
+ * twice must not send a second refund for the same capture.
+ */
+function existingPaypalRefund(order) {
+  const units = Array.isArray(order?.purchase_units) ? order.purchase_units : [];
+  const refunds = units.flatMap((unit) => (Array.isArray(unit?.payments?.refunds) ? unit.payments.refunds : []));
+  const refund = refunds.find((item) => !['CANCELLED', 'FAILED'].includes(String(item?.status ?? '').toUpperCase()));
+  if (refund) return { id: refund.id ? String(refund.id) : null };
+  const captures = units.flatMap((unit) => (Array.isArray(unit?.payments?.captures) ? unit.payments.captures : []));
+  const refunded = captures.some((capture) => ['REFUNDED', 'PARTIALLY_REFUNDED'].includes(String(capture?.status ?? '').toUpperCase()));
+  return refunded ? { id: null } : null;
+}
+
+function duplicateRefundResult({ orderId, details = { orderId }, existingEntry }) {
+  const revokedAt = existingEntry?.revoked_at ?? existingEntry?.refunded_at ?? null;
+  return {
+    ok: true,
+    refunded: true,
+    duplicate: true,
+    reason: 'ALREADY_REFUNDED',
+    details,
+    captureId: details.captureId ?? existingEntry?.capture_id ?? null,
+    orderId,
+    refundId: existingEntry?.refund_id ?? null,
+    refunded_by: existingEntry?.refunded_by ?? existingEntry?.revoked_by ?? null,
+    refunded_at: revokedAt,
+    access_revoked: true,
+    access_revoked_at: revokedAt,
+    action_required: null,
+    revocation_alert: null,
+    email: null,
+    queue: existingEntry
+  };
+}
+
 async function enqueue(queue, entry) {
   if (typeof queue !== 'function') {
     return { ok: false, result: null, error: new Error('revocation queue is not configured') };
@@ -120,15 +160,48 @@ export async function refundPaidOrder({
   now = new Date(),
   purchasedAt = null,
   createdAt = null,
-  reason = 'customer_request'
+  reason = 'customer_request',
+  actor = null,
+  existingEntry = null
 } = {}) {
   const details = capturedOrderDetails(order);
   if (!details.orderId || !details.captureId) {
     return { ok: false, refunded: false, reason: 'NO_CAPTURE', details };
   }
 
-  const purchased = purchaseTime(order, { purchasedAt, createdAt });
+  // A second run must stop before it touches PayPal again. The queue row is
+  // the revocation record and carries who ran the first refund, when and why.
+  if (isRevokedEntry(existingEntry)) {
+    return duplicateRefundResult({ orderId: details.orderId, details, existingEntry });
+  }
+
   const referenceNow = asDate(now) || new Date();
+  const base = {
+    details,
+    product,
+    queue,
+    reason,
+    actor,
+    referenceNow,
+    fetchImpl,
+    emailApiKey,
+    emailFrom,
+    supportEmail
+  };
+
+  // PayPal may already hold the refund even when the queue row is missing or
+  // not updated yet. Do not refund the same capture a second time; still write
+  // the revocation record so the buyer's access link stops working.
+  const paypalRefund = existingPaypalRefund(order);
+  if (paypalRefund) {
+    return recordRefund({
+      ...base,
+      refundResult: { ok: true, id: paypalRefund.id, existing: true },
+      duplicate: true
+    });
+  }
+
+  const purchased = purchaseTime(order, { purchasedAt, createdAt });
   if (!isWithinRefundWindow(purchased || referenceNow, referenceNow)) {
     return { ok: false, refunded: false, reason: 'OUTSIDE_REFUND_WINDOW', details };
   }
@@ -149,9 +222,26 @@ export async function refundPaidOrder({
 
   await callLedgerRefund(ledger, details, refundResult);
 
+  return recordRefund({ ...base, refundResult });
+}
+
+async function recordRefund({
+  details,
+  product,
+  queue,
+  reason,
+  actor,
+  referenceNow,
+  refundResult,
+  duplicate = false,
+  fetchImpl,
+  emailApiKey,
+  emailFrom,
+  supportEmail
+}) {
   const productName = product?.name || details.productName || 'Paid order';
-  let email;
-  if (details.payerEmail) {
+  let email = null;
+  if (!duplicate && details.payerEmail) {
     const message = refundConfirmationEmail({
       productName,
       orderId: details.orderId,
@@ -164,11 +254,12 @@ export async function refundPaidOrder({
       { to: details.payerEmail, ...message },
       { fetchImpl, apiKey: emailApiKey, from: emailFrom }
     );
-  } else {
+  } else if (!duplicate) {
     email = { ok: false, reason: 'MISSING_PAYER_EMAIL' };
   }
 
   const revokedAt = referenceNow.toISOString();
+  const refundedBy = actor ? String(actor) : null;
   const queueWrite = await enqueue(queue, {
     id: details.orderId,
     capture_id: details.captureId,
@@ -179,7 +270,9 @@ export async function refundPaidOrder({
     status: 'REFUNDED',
     access_revoked: true,
     revoked_at: revokedAt,
-    action_required: email.ok ? null : 'Refund done; send refund confirmation manually',
+    refunded_by: refundedBy,
+    refunded_at: revokedAt,
+    action_required: email?.ok === false ? 'Refund done; send refund confirmation manually' : null,
     reason,
     refund_id: refundResult.id ?? null,
     email
@@ -216,12 +309,15 @@ export async function refundPaidOrder({
   return {
     ok: true,
     refunded: true,
-    reason: 'REFUNDED',
+    duplicate,
+    reason: duplicate ? 'ALREADY_REFUNDED' : 'REFUNDED',
     details,
     captureId: details.captureId,
     orderId: details.orderId,
     refund: refundResult,
     refundId: refundResult.id ?? null,
+    refunded_by: refundedBy,
+    refunded_at: revokedAt,
     access_revoked: accessRevoked,
     access_revoked_at: accessRevoked ? revokedAt : null,
     action_required: actionRequired,
@@ -229,6 +325,43 @@ export async function refundPaidOrder({
     email,
     queue: queueWrite.result
   };
+}
+
+/**
+ * Admin refund entry point. It checks the queue row and the PayPal order for an
+ * existing refund before it calls PayPal to move money again, and records who
+ * ran the refund, when, and why on the REFUNDED queue row.
+ */
+export async function refundAdminOrder({ orderId, queue, getOrder, refundImpl, ...options } = {}) {
+  const id = String(orderId ?? '').trim();
+  if (!queue || typeof queue.append !== 'function') {
+    return { ok: false, refunded: false, reason: 'QUEUE_UNAVAILABLE', orderId: id };
+  }
+
+  let existingEntry;
+  try {
+    existingEntry = await queue.latest(id);
+  } catch (error) {
+    return { ok: false, refunded: false, reason: 'QUEUE_READ_FAILED', orderId: id, error: error?.message ?? String(error) };
+  }
+  if (isRevokedEntry(existingEntry)) {
+    return duplicateRefundResult({ orderId: id, existingEntry });
+  }
+
+  let order;
+  try {
+    order = await getOrder(id);
+  } catch (error) {
+    return { ok: false, refunded: false, reason: 'PAYPAL_ORDER_READ_FAILED', orderId: id, error: error?.message ?? String(error) };
+  }
+
+  return refundPaidOrder({
+    ...options,
+    order,
+    refundImpl,
+    queue: (entry) => queue.append(entry),
+    existingEntry
+  });
 }
 
 export default refundPaidOrder;

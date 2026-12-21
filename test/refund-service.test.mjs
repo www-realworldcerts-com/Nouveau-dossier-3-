@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
-import { refundPaidOrder, isWithinRefundWindow } from '../src/financial/refund-service.mjs';
+import { refundAdminOrder, refundPaidOrder, isWithinRefundWindow } from '../src/financial/refund-service.mjs';
 import { isOrderRevoked, revokeAccessForPayPalEvent } from '../src/financial/access-revocation.mjs';
 
 function paidOrder(overrides = {}) {
@@ -258,6 +258,89 @@ test('access revocation uses Postgres on Vercel even when a queue file is set', 
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+function memoryQueue(initial = null) {
+  let row = initial;
+  return {
+    async latest() { return row; },
+    async append(entry) {
+      row = { order_id: entry.order_id ?? entry.id, ...entry };
+      return { status: row.status, timestamp: row.timestamp };
+    },
+    peek() { return row; }
+  };
+}
+
+test('running the admin refund twice refunds once and keeps the first audit record', async () => {
+  const queue = memoryQueue();
+  let refundCalls = 0;
+  let orderReads = 0;
+  const run = () => refundAdminOrder({
+    orderId: 'ORDER-1',
+    queue,
+    getOrder: async () => { orderReads += 1; return paidOrder({ create_time: '2026-12-20T12:00:00.000Z' }); },
+    refundImpl: async () => {
+      refundCalls += 1;
+      return { ok: true, id: 'REF-ADMIN-1', status: 'COMPLETED' };
+    },
+    actor: 'alice',
+    reason: 'duplicate charge',
+    now: new Date('2026-12-21T12:00:00.000Z'),
+    emailApiKey: ''
+  });
+
+  const first = await run();
+  assert.equal(first.ok, true);
+  assert.equal(first.duplicate, false);
+  assert.equal(first.access_revoked, true);
+  assert.equal(refundCalls, 1);
+  assert.equal(orderReads, 1);
+  assert.equal(queue.peek().status, 'REFUNDED');
+  assert.equal(queue.peek().refunded_by, 'alice');
+  assert.equal(queue.peek().refunded_at, '2026-12-21T12:00:00.000Z');
+  assert.equal(queue.peek().reason, 'duplicate charge');
+
+  const second = await run();
+  assert.equal(second.ok, true);
+  assert.equal(second.refunded, true);
+  assert.equal(second.duplicate, true);
+  assert.equal(second.reason, 'ALREADY_REFUNDED');
+  assert.equal(second.refundId, 'REF-ADMIN-1');
+  assert.equal(second.refunded_by, 'alice');
+  assert.equal(second.refunded_at, '2026-12-21T12:00:00.000Z');
+  assert.equal(second.access_revoked, true);
+  assert.equal(refundCalls, 1, 'the second run must not call PayPal refund again');
+  assert.equal(orderReads, 1, 'the second run stops at the REFUNDED queue row');
+});
+
+test('an admin refund stops when PayPal already shows the refund and still revokes access', async () => {
+  const queue = memoryQueue({ order_id: 'ORDER-1', status: 'DELIVERED' });
+  let refundCalls = 0;
+  const refundedOrder = paidOrder({ create_time: '2026-12-20T12:00:00.000Z' });
+  refundedOrder.purchase_units[0].payments.refunds = [{ id: 'REF-PAYPAL-1', status: 'COMPLETED' }];
+
+  const result = await refundAdminOrder({
+    orderId: 'ORDER-1',
+    queue,
+    getOrder: async () => refundedOrder,
+    refundImpl: async () => { refundCalls += 1; return { ok: true, id: 'SHOULD-NOT-RUN' }; },
+    actor: 'bob',
+    reason: 'customer_request',
+    now: new Date('2026-12-21T12:30:00.000Z'),
+    emailApiKey: ''
+  });
+
+  assert.equal(result.ok, true);
+  assert.equal(result.duplicate, true);
+  assert.equal(result.reason, 'ALREADY_REFUNDED');
+  assert.equal(result.refundId, 'REF-PAYPAL-1');
+  assert.equal(result.access_revoked, true);
+  assert.equal(result.email, null, 'the buyer is not emailed a second time');
+  assert.equal(refundCalls, 0, 'PayPal refund must not be called when the order already shows a refund');
+  assert.equal(queue.peek().status, 'REFUNDED');
+  assert.equal(queue.peek().refunded_by, 'bob');
+  assert.equal(queue.peek().reason, 'customer_request');
 });
 
 test('isWithinRefundWindow reflects the 7-day boundary', () => {

@@ -435,6 +435,54 @@ test('reconciliation creates a missing alert state table and throttles on the ne
   assert.equal(sent.length, 1);
 });
 
+test('Postgres alert throttling requires the refund_reconciliation_state migration', async () => {
+  const migration = fs.readFileSync(
+    new URL('../db/migrations/002_refund_reconciliation_state.up.sql', import.meta.url),
+    'utf8'
+  );
+  assert.match(migration, /CREATE TABLE IF NOT EXISTS refund_reconciliation_state/);
+  assert.match(migration, /fingerprint\s+text PRIMARY KEY/);
+  assert.match(migration, /last_event_at\s+timestamptz NOT NULL/);
+
+  const client = {
+    async query(text) {
+      const sql = String(text).replace(/\s+/g, ' ').trim();
+      if (sql.startsWith('SELECT * FROM fulfillment_queue')) {
+        return {
+          rows: [{
+            order_id: 'ORD-PG-MIGRATION',
+            capture_id: 'CAP-PG-MIGRATION',
+            status: 'DELIVERED',
+            created_at: '2026-12-22T10:00:00Z',
+            payload: { order_id: 'ORD-PG-MIGRATION', status: 'DELIVERED', timestamp: '2026-12-22T10:00:00Z' }
+          }]
+        };
+      }
+      if (sql.startsWith('CREATE TABLE IF NOT EXISTS refund_reconciliation_state')) {
+        throw new Error('permission denied for schema public');
+      }
+      throw new Error(`unexpected query: ${sql}`);
+    }
+  };
+  const sent = [];
+
+  await assert.rejects(
+    () => reconcileRefundedAccess({
+      paypal: fakePaypal({
+        refunds: [{ kind: 'refund', refund_id: 'REF-PG-MIGRATION', reference_id: 'CAP-PG-MIGRATION' }]
+      }),
+      env: { VERCEL: '1', DATABASE_URL: 'postgres://test', RESEND_API_KEY: 're_test' },
+      client,
+      fetchImpl: async (url, init) => {
+        sent.push(JSON.parse(init.body));
+        return new Response('{}', { status: 200 });
+      }
+    }),
+    /refund_reconciliation_state.*npm run db:migrate/
+  );
+  assert.equal(sent.length, 0, 'no alert is sent before the throttle state can be stored');
+});
+
 test('PayPal loaders fetch refund transactions and dispute details', async () => {
   const calls = [];
   const loaded = await loadPayPalRefundAndDisputeReferences({

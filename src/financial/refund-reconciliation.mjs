@@ -127,9 +127,10 @@ export async function loadFulfillmentQueueEntries({ env = process.env, queueFile
 }
 
 /**
- * Match refund/dispute references to queue rows and return the orders whose
- * latest row still allows `/access/<token>`. One order is reported once even
- * when it was refunded more than once.
+ * Match refund/dispute references to queue rows and return the ones that may
+ * still allow `/access/<token>`. One row is reported once even when it has
+ * several refunds. A reference with no queue row is also reported: the access
+ * route answers unless a row says REFUNDED.
  */
 export function findRefundedOrdersWithLiveAccess({ references = [], entries = [] } = {}) {
   const byOrder = new Map();
@@ -143,8 +144,7 @@ export function findRefundedOrdersWithLiveAccess({ references = [], entries = []
 
   const liveAccess = [];
   const revokedOrders = new Set();
-  const liveOrders = new Set();
-  const unmatched = [];
+  const reported = new Set();
 
   for (const reference of references) {
     if (!reference) continue;
@@ -152,7 +152,18 @@ export function findRefundedOrdersWithLiveAccess({ references = [], entries = []
     if (!refId) continue;
     const entry = byOrder.get(refId) || byCapture.get(refId);
     if (!entry) {
-      unmatched.push({ ...reference, reason: 'ORDER_NOT_FOUND' });
+      const key = `ref:${refId}`;
+      if (reported.has(key)) continue;
+      reported.add(key);
+      liveAccess.push({
+        order_id: null,
+        reference_id: refId,
+        capture_id: null,
+        status: 'NO_QUEUE_ROW',
+        kind: reference.kind || 'refund',
+        refund_id: reference.refund_id || null,
+        dispute_id: reference.dispute_id || null
+      });
       continue;
     }
     const orderId = String(entry.order_id ?? entry.id ?? '').trim();
@@ -161,8 +172,9 @@ export function findRefundedOrdersWithLiveAccess({ references = [], entries = []
       revokedOrders.add(orderId);
       continue;
     }
-    if (liveOrders.has(orderId)) continue;
-    liveOrders.add(orderId);
+    const key = `order:${orderId}`;
+    if (reported.has(key)) continue;
+    reported.add(key);
     liveAccess.push({
       order_id: orderId,
       capture_id: entry.capture_id || null,
@@ -175,8 +187,7 @@ export function findRefundedOrdersWithLiveAccess({ references = [], entries = []
 
   return {
     live_access: liveAccess,
-    already_revoked_count: revokedOrders.size,
-    unmatched
+    already_revoked_count: revokedOrders.size
   };
 }
 
@@ -187,12 +198,15 @@ async function sendLiveAccessAlert(orders, { env = process.env, fetchImpl = glob
     const detail = order.kind === 'dispute'
       ? `dispute ${order.dispute_id || '(unknown)'}`
       : `refund ${order.refund_id || '(unknown)'}`;
+    if (!order.order_id) {
+      return `No fulfillment_queue row matches ${detail} (reference ${order.reference_id || '(unknown)'}). Access may still be live.`;
+    }
     return `Order ${order.order_id}${order.capture_id ? ` (capture ${order.capture_id})` : ''} is ${order.status || 'unknown'} after ${detail}.`;
   });
   const text = [
     `The scheduled PayPal reconciliation found ${count} refunded or disputed order${count === 1 ? '' : 's'} whose fulfillment_queue row is not REFUNDED. The buyer's /access/<token> link may still work.`,
     ...lines,
-    'For each order, set status REFUNDED and access_revoked true in the fulfillment queue (Postgres fulfillment_queue on Vercel or the local queue file in development), then confirm /access returns 410.'
+    'For each order, set status REFUNDED and access_revoked true in the fulfillment queue (Postgres fulfillment_queue on Vercel or the local queue file in development; add the row if it is missing), then confirm /access returns 410.'
   ].join('\n\n');
   const to = env.FULFILLMENT_SUPPORT_EMAIL || DEFAULT_SUPPORT_EMAIL;
   const result = await sendResendEmail(
@@ -251,8 +265,6 @@ export async function reconcileRefundedAccess({
     live_access_count: found.live_access.length,
     live_access: found.live_access,
     already_revoked_count: found.already_revoked_count,
-    unmatched_count: found.unmatched.length,
-    unmatched: found.unmatched,
     alert,
     errors: loaded.errors
   };

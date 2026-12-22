@@ -82,7 +82,8 @@ async function main() {
     } else {
       console.log(`  LIVE ACCESS: ${report.live_access_count}`);
       for (const order of report.live_access) {
-        console.log(`    ${order.order_id} — ${order.status || 'unknown'} — ${order.kind} ${order.refund_id || order.dispute_id || ''}`.trim());
+        const subject = order.order_id || `reference ${order.reference_id}`;
+        console.log(`    ${subject} — ${order.status || 'unknown'} — ${order.kind} ${order.refund_id || order.dispute_id || ''}`.trim());
       }
       if (report.alert) console.log(`  support alert: ${report.alert.ok ? 'sent' : `failed (${report.alert.reason || 'unknown'})`}`);
       else console.log('  support alert: disabled');
@@ -90,7 +91,6 @@ async function main() {
     for (const error of report.errors) {
       console.log(`  ERROR ${error.source}: ${error.error}${error.dispute_id ? ` (${error.dispute_id})` : ''}`);
     }
-    if (report.unmatched_count) console.log(`  unmatched PayPal references: ${report.unmatched_count}`);
   }
 
   if (report.errors.length || alertFailed) process.exitCode = 1;

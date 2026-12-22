@@ -122,14 +122,18 @@ test('refunded orders are matched by capture and order id, and only live rows ar
       { kind: 'refund', refund_id: 'REF-1B', reference_id: 'CAP-LIVE' },
       { kind: 'refund', refund_id: 'REF-2', reference_id: 'CAP-REVOKED' },
       { kind: 'dispute', dispute_id: 'PP-D-1', reference_id: 'ORD-ORDER-REF' },
-      { kind: 'refund', refund_id: 'REF-UNKNOWN', reference_id: 'CAP-NOPE' }
+      { kind: 'refund', refund_id: 'REF-UNKNOWN', reference_id: 'CAP-NOPE' },
+      { kind: 'refund', refund_id: 'REF-UNKNOWN-2', reference_id: 'CAP-NOPE' }
     ],
     entries
   });
-  assert.deepEqual(result.live_access.map((row) => row.order_id).sort(), ['ORD-LIVE', 'ORD-ORDER-REF']);
+  const matched = result.live_access.filter((row) => row.order_id);
+  assert.deepEqual(matched.map((row) => row.order_id).sort(), ['ORD-LIVE', 'ORD-ORDER-REF']);
+  const missing = result.live_access.filter((row) => !row.order_id);
+  assert.equal(missing.length, 1, 'a refund with no queue row is flagged once');
+  assert.equal(missing[0].reference_id, 'CAP-NOPE');
+  assert.equal(missing[0].status, 'NO_QUEUE_ROW');
   assert.equal(result.already_revoked_count, 1);
-  assert.equal(result.unmatched.length, 1);
-  assert.equal(result.unmatched[0].reason, 'ORDER_NOT_FOUND');
 });
 
 test('reconciliation emails support when a refunded order still has live access', async () => {
@@ -181,6 +185,28 @@ test('reconciliation alerts support for a disputed order whose access is still l
   assert.equal(report.live_access_count, 1);
   assert.match(sent[0].text, /PP-D-LIVE/);
   assert.match(sent[0].text, /dispute/);
+});
+
+test('reconciliation alerts support when a refund matches no fulfillment_queue row', async () => {
+  const sent = [];
+  const report = await reconcileRefundedAccess({
+    paypal: fakePaypal({
+      refunds: [{ kind: 'refund', refund_id: 'REF-ORPHAN', reference_id: 'CAP-ORPHAN' }]
+    }),
+    entries: [{ order_id: 'ORD-OTHER', capture_id: 'CAP-OTHER', status: 'DELIVERED' }],
+    env: { RESEND_API_KEY: 're_test' },
+    fetchImpl: async (url, init) => {
+      sent.push(JSON.parse(init.body));
+      return new Response(JSON.stringify({ id: 'email-orphan' }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+  });
+  assert.equal(report.live_access_count, 1);
+  assert.equal(report.live_access[0].order_id, null);
+  assert.equal(report.live_access[0].status, 'NO_QUEUE_ROW');
+  assert.equal(report.alert.ok, true);
+  assert.equal(sent.length, 1);
+  assert.match(sent[0].text, /No fulfillment_queue row matches refund REF-ORPHAN/);
+  assert.match(sent[0].text, /CAP-ORPHAN/);
 });
 
 test('reconciliation stays quiet when every refunded order is already revoked', async () => {

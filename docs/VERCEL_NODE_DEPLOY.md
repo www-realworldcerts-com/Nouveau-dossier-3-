@@ -280,9 +280,9 @@ search, and each PayPal dispute from the disputes API, for the last 30 days
 queue: Postgres `fulfillment_queue` through `DATABASE_URL` on Vercel, or the
 queue file through `FULFILLMENT_QUEUE_FILE` or `--queue <file>` in local
 development. A refunded or disputed order whose latest queue row is not
-`REFUNDED` is a live-access finding, because `/access/<token>` may still
-answer `200`. One order is reported once even when PayPal shows several
-refunds for it.
+`REFUNDED`, or that matches no queue row at all, is a live-access finding,
+because `/access/<token>` may still answer `200`. One order, or one unmatched
+reference, is reported once even when PayPal shows several refunds for it.
 
 The workflow step reads these secrets: `DATABASE_URL`, `PAYPAL_CLIENT_ID`,
 `PAYPAL_CLIENT_SECRET`, `PAYPAL_MODE`, `RESEND_API_KEY`,

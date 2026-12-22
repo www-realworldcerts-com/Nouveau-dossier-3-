@@ -315,6 +315,24 @@ not change the exit code `2` rule, and a failed alert exits `1` with
 `FINDING REFUND_RECONCILIATION_RUN_ALERT_NOT_SENT [critical]`. `--no-alert`
 reports a gap without emailing or updating the run state.
 
+An independent watchdog covers a fully stopped schedule. The reconciliation
+job can report a gap only on its next successful scan, so the
+`Refund Reconciliation Watchdog` workflow
+(`.github/workflows/refund-reconciliation-watchdog.yml`) runs every 30 minutes
+on its own schedule. It runs `node scripts/check-refund-reconciliation.mjs`
+(also `npm run reconcile:refunds:watchdog`), reads the stored `last_success_at`
+from `refund_reconciliation_runs` in Postgres or `<queue file>.alerts.json`,
+and emails support when no successful scan is recorded or the last scan is
+older than `REFUND_RECONCILIATION_MISSED_RUN_MS` (default 90 minutes). The
+subject starts with `ACTION REQUIRED: scheduled refund reconciliation is not
+running`. The CLI prints `FINDING REFUND_RECONCILIATION_STOPPED [critical]`
+when the scan is stale. Exit codes are `0` fresh, `2` stale with the alert
+sent, and `1` error or the alert failed; a stale exit makes the watchdog run
+fail too, so the schedule cannot stay silent. `--queue <file>` checks a local
+state file, and `--json` prints the full report. It uses these secrets:
+`DATABASE_URL`, `RESEND_API_KEY`, `FULFILLMENT_FROM_EMAIL`, and
+`FULFILLMENT_SUPPORT_EMAIL`.
+
 The workflow step reads these secrets: `DATABASE_URL`, `PAYPAL_CLIENT_ID`,
 `PAYPAL_CLIENT_SECRET`, `PAYPAL_MODE`, `RESEND_API_KEY`,
 `FULFILLMENT_FROM_EMAIL`, and `FULFILLMENT_SUPPORT_EMAIL`.

@@ -191,6 +191,11 @@ function fileAlertStateStore(file) {
       const lastSuccessAt = typeof raw[FILE_RUN_STATE_KEY] === 'string' ? raw[FILE_RUN_STATE_KEY] : null;
       return { entries, now: at.toISOString(), lastSuccessAt };
     },
+    async loadRunState(at = new Date()) {
+      const raw = read();
+      const lastSuccessAt = typeof raw[FILE_RUN_STATE_KEY] === 'string' ? raw[FILE_RUN_STATE_KEY] : null;
+      return { lastSuccessAt, now: at.toISOString() };
+    },
     async save(findings, at = new Date()) {
       const raw = read();
       const stamp = at.toISOString();
@@ -302,6 +307,18 @@ function postgresAlertStateStore(pg) {
         ? new Date(runResult.rows[0].last_success_at).toISOString()
         : null;
       return { entries, now: stateNow || at.toISOString(), lastSuccessAt };
+    },
+    async loadRunState(at = new Date()) {
+      await ensureTable();
+      const result = await pg.query(
+        'SELECT last_success_at, now() AS state_now FROM refund_reconciliation_runs WHERE job = $1',
+        [RUN_JOB]
+      );
+      const row = result?.rows?.[0];
+      return {
+        lastSuccessAt: row?.last_success_at ? new Date(row.last_success_at).toISOString() : null,
+        now: row?.state_now ? new Date(row.state_now).toISOString() : at.toISOString()
+      };
     },
     async save(findings) {
       await ensureTable();
@@ -736,6 +753,57 @@ function persistedLiveAccessFindings({ state = {}, entries = [], current = [], f
     kept.push(finding);
   }
   return { kept, removed };
+}
+
+/**
+ * Independent check for a fully stopped schedule. The reconciliation job can
+ * only report a gap on its next successful scan; this check reads the stored
+ * last success time and emails support when it is missing or too old.
+ */
+export async function checkRefundReconciliationWatchdog({
+  env = process.env,
+  queueFile = null,
+  client = null,
+  now = new Date(),
+  fetchImpl = globalThis.fetch
+} = {}) {
+  const at = now instanceof Date ? now : new Date(now);
+  const store = await openAlertStateStore({ env, queueFile, client });
+  const loaded = await store.loadRunState(at);
+  const nowMs = Date.parse(loaded?.now || '') || at.getTime();
+  const lastMs = Date.parse(loaded?.lastSuccessAt || '');
+  const limitMs = missedRunMs(env);
+  const gapMs = Number.isFinite(lastMs) ? nowMs - lastMs : null;
+  const stale = !Number.isFinite(lastMs) || gapMs > limitMs;
+  if (!stale) {
+    return { stale: false, last_success_at: loaded.lastSuccessAt, gap_ms: gapMs, alert: null };
+  }
+
+  const reason = Number.isFinite(lastMs)
+    ? `The last successful scan was ${formatGap(gapMs)} ago (${loaded.lastSuccessAt}), longer than the ${formatGap(limitMs)} limit.`
+    : 'No successful scan is recorded.';
+  const subject = 'ACTION REQUIRED: scheduled refund reconciliation is not running';
+  const text = [
+    'The independent refund reconciliation check found that the scheduled job has stopped running.',
+    reason,
+    'Check the Swarm Tick schedule and recent workflow runs. Refunds and disputes are not being checked, so a refunded order may still answer /access/<token>.',
+    'After the schedule is fixed, run the reconciliation with a larger --lookback-days value to cover the missing period.'
+  ].join('\n\n');
+  const to = supportAddress(env);
+  const result = await sendResendEmail(
+    { to, subject, text },
+    {
+      fetchImpl,
+      apiKey: env.RESEND_API_KEY || '',
+      from: env.FULFILLMENT_FROM_EMAIL || 'billing@realworldcerts.com'
+    }
+  );
+  return {
+    stale: true,
+    last_success_at: loaded.lastSuccessAt,
+    gap_ms: gapMs,
+    alert: { to, ...result }
+  };
 }
 
 /**

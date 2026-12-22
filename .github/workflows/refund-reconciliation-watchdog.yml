@@ -1,0 +1,45 @@
+name: Refund Reconciliation Watchdog
+
+# Independent of Swarm Tick. The reconciliation job can only report a missed
+# scan on its next successful run, so a fully stopped schedule would stay
+# silent. This workflow runs on its own schedule and emails support when the
+# stored last successful scan is missing or stale.
+
+on:
+  schedule:
+    - cron: '*/30 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: refund-reconciliation-watchdog
+  cancel-in-progress: false
+
+jobs:
+  watchdog:
+    name: Refund reconciliation watchdog
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Set up Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Alert support when the refund schedule is stale
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
+          FULFILLMENT_FROM_EMAIL: ${{ secrets.FULFILLMENT_FROM_EMAIL }}
+          FULFILLMENT_SUPPORT_EMAIL: ${{ secrets.FULFILLMENT_SUPPORT_EMAIL }}
+        run: node scripts/check-refund-reconciliation.mjs

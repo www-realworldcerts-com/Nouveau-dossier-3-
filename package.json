@@ -41,6 +41,7 @@
     "redress": "node scripts/silent-failure.mjs redress",
     "reconcile:paypal": "node scripts/reconcile-paypal.mjs",
     "reconcile:refunds": "node scripts/reconcile-refunds.mjs",
+    "reconcile:refunds:watchdog": "node scripts/check-refund-reconciliation.mjs",
     "fulfillment:drain": "node scripts/drain-fulfillment.mjs",
     "audit:revenue-proofs": "node scripts/revenue-proof-audit.mjs",
     "ledger:quarantine": "node scripts/quarantine-unverified-revenue.mjs",
@@ -70,5 +71,8 @@
     "express": "^5.2.1",
     "pg": "^8.23.1",
     "tweetnacl": "^1.0.3"
+  },
+  "devDependencies": {
+    "@electric-sql/pglite": "^0.6.4"
   }
 }

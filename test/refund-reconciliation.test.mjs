@@ -5,6 +5,7 @@ import path from 'node:path';
 import test from 'node:test';
 
 import {
+  checkRefundReconciliationWatchdog,
   extractPayPalDisputes,
   extractPayPalRefundTransactions,
   findRefundedOrdersWithLiveAccess,
@@ -434,19 +435,16 @@ test('confirmed refunds are revoked automatically and the queue row is read back
 test('refund reconciliation auto-revocation makes the real /access route return 410', async () => {
   const orderId = 'ORD-ROUTE-REVOKED';
   const captureId = 'CAP-ROUTE-REVOKED';
-  const secret = 'route-revoked-test-secret';
   const queueFile = path.join(tempDir(), 'fulfillment_queue.log');
   fs.writeFileSync(queueFile, JSON.stringify({
     order_id: orderId,
     capture_id: captureId,
-    status: 'DELIVERED',
-    timestamp: '2026-12-22T10:00:00.000Z'
+    status: 'DELIVERED'
   }) + '\n');
-  const envNames = ['FULFILLMENT_ACCESS_SECRET', 'FULFILLMENT_QUEUE_FILE', 'DATABASE_URL', 'VERCEL'];
+  const envNames = ['FULFILLMENT_ACCESS_SECRET', 'FULFILLMENT_QUEUE_FILE', 'VERCEL'];
   const previous = Object.fromEntries(envNames.map((name) => [name, process.env[name]]));
-  process.env.FULFILLMENT_ACCESS_SECRET = secret;
+  process.env.FULFILLMENT_ACCESS_SECRET = 'route-revoked-test-secret';
   process.env.FULFILLMENT_QUEUE_FILE = queueFile;
-  delete process.env.DATABASE_URL;
   delete process.env.VERCEL;
 
   const callAccess = async (handler, token) => {
@@ -460,11 +458,9 @@ test('refund reconciliation auto-revocation makes the real /access route return 
     };
     const res = {
       statusCode: 200,
-      headers: {},
-      body: null,
-      setHeader(key, value) { this.headers[key] = value; },
-      getHeader(key) { return this.headers[key]; },
-      writeHead(status, headers) { this.statusCode = status; Object.assign(this.headers, headers || {}); return this; },
+      body: '',
+      setHeader() {},
+      writeHead(status) { this.statusCode = status; return this; },
       end(body) { this.body = String(body ?? ''); }
     };
     await handler(req, res);
@@ -474,18 +470,18 @@ test('refund reconciliation auto-revocation makes the real /access route return 
   try {
     const { createAccessToken } = await import('../src/financial/fulfillment-service.mjs');
     const { default: handler } = await import('../api/index.mjs');
-    const token = createAccessToken({ orderId, productId: 'solidworks-certification-preptest' }, secret);
+    const token = createAccessToken(
+      { orderId, productId: 'solidworks-certification-preptest' },
+      process.env.FULFILLMENT_ACCESS_SECRET
+    );
 
-    const before = await callAccess(handler, token);
-    assert.equal(before.statusCode, 200);
+    assert.equal((await callAccess(handler, token)).statusCode, 200);
 
     const report = await reconcileRefundedAccess({
       paypal: fakePaypal({
         refunds: [{ kind: 'refund', refund_id: 'REF-ROUTE-REVOKED', reference_id: captureId }]
       }),
-      queueFile,
-      env: { RESEND_API_KEY: 're_test' },
-      alertSupport: false
+      queueFile
     });
     assert.equal(report.auto_revoked_count, 1);
 
@@ -966,6 +962,57 @@ test('an unresolved Postgres finding reminds after it leaves the PayPal lookback
   assert.equal(fixed.live_access_count, 0);
   assert.deepEqual(deleted, ['order:ORD-PERSIST']);
   assert.equal(state.size, 0);
+});
+
+test('the independent watchdog alerts support when the reconciliation schedule is stale', async () => {
+  const queueFile = path.join(tempDir(), 'fulfillment_queue.log');
+  fs.writeFileSync(queueFile, '');
+  const stateFile = `${queueFile}.alerts.json`;
+  const sent = [];
+  const fetchImpl = async (url, init) => {
+    sent.push(JSON.parse(init.body));
+    return new Response(JSON.stringify({ id: `email-${sent.length}` }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' }
+    });
+  };
+  const env = { RESEND_API_KEY: 're_test', REFUND_RECONCILIATION_MISSED_RUN_MS: '3600000' };
+
+  const missing = await checkRefundReconciliationWatchdog({
+    queueFile,
+    env,
+    fetchImpl,
+    now: new Date('2026-12-22T10:00:00Z')
+  });
+  assert.equal(missing.stale, true);
+  assert.equal(missing.last_success_at, null);
+  assert.equal(missing.alert.ok, true);
+  assert.equal(sent.length, 1);
+  assert.match(sent[0].subject, /ACTION REQUIRED: scheduled refund reconciliation is not running/);
+  assert.match(sent[0].text, /No successful scan is recorded/);
+
+  fs.writeFileSync(stateFile, JSON.stringify({ __last_success_at: '2026-12-22T09:00:00.000Z' }));
+  const stale = await checkRefundReconciliationWatchdog({
+    queueFile,
+    env,
+    fetchImpl,
+    now: new Date('2026-12-22T10:30:00Z')
+  });
+  assert.equal(stale.stale, true);
+  assert.equal(stale.alert.ok, true);
+  assert.equal(sent.length, 2);
+  assert.match(sent[1].text, /last successful scan was 2 hours ago/);
+  assert.match(sent[1].text, /longer than the 1 hour limit/);
+
+  const fresh = await checkRefundReconciliationWatchdog({
+    queueFile,
+    env,
+    fetchImpl,
+    now: new Date('2026-12-22T09:15:00Z')
+  });
+  assert.equal(fresh.stale, false);
+  assert.equal(fresh.alert, null);
+  assert.equal(sent.length, 2, 'a fresh scan sends no alert');
 });
 
 test('PayPal loaders fetch refund transactions and dispute details', async () => {

@@ -1,0 +1,245 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import test from 'node:test';
+
+import { PGlite } from '@electric-sql/pglite';
+
+import {
+  checkRefundReconciliationWatchdog,
+  markRefundFindingResolved,
+  reconcileRefundedAccess
+} from '../src/financial/refund-reconciliation.mjs';
+import { isOrderRevoked } from '../src/financial/access-revocation.mjs';
+
+const MIGRATIONS_DIR = new URL('../db/migrations/', import.meta.url);
+
+async function openMigratedDb(t) {
+  const db = new PGlite();
+  t.after(() => db.close());
+  const migrations = fs.readdirSync(MIGRATIONS_DIR)
+    .filter((name) => /^\d+_.*\.up\.sql$/.test(name))
+    .sort();
+  for (const name of migrations) {
+    await db.exec(fs.readFileSync(new URL(name, MIGRATIONS_DIR), 'utf8'));
+  }
+  return { db, client: { query: (text, params = []) => db.query(text, params) } };
+}
+
+function fakePaypal({ refunds = [], disputes = [] } = {}) {
+  return {
+    searchTransactions: async () => ({
+      transaction_details: refunds.map((refund) => ({
+        transaction_info: {
+          transaction_id: refund.refund_id,
+          transaction_status: 'S',
+          transaction_event_code: 'T1107',
+          paypal_reference_id: refund.reference_id,
+          transaction_initiation_date: '2026-12-20T09:00:00.000Z'
+        }
+      }))
+    }),
+    listDisputes: async () => ({
+      items: disputes.map((dispute) => ({ dispute_id: dispute.dispute_id }))
+    }),
+    getDispute: async (id) => ({
+      dispute_id: id,
+      create_time: '2026-12-20T09:00:00.000Z',
+      disputed_transactions: disputes
+        .filter((dispute) => dispute.dispute_id === id)
+        .map((dispute) => ({ seller_transaction_id: dispute.reference_id }))
+    })
+  };
+}
+
+function emailCapture() {
+  const sent = [];
+  return {
+    sent,
+    fetchImpl: async (url, init) => {
+      sent.push(JSON.parse(init.body));
+      return new Response(JSON.stringify({ id: `email-${sent.length}` }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      });
+    }
+  };
+}
+
+async function insertQueueRow(db, { orderId, captureId, status = 'DELIVERED' }) {
+  const payload = { order_id: orderId, capture_id: captureId, status, timestamp: '2026-12-20T09:00:00.000Z' };
+  await db.query(
+    `INSERT INTO fulfillment_queue (order_id, capture_id, status, payload)
+     VALUES ($1, $2, $3, $4::jsonb)
+     ON CONFLICT (order_id) DO UPDATE SET
+       capture_id = EXCLUDED.capture_id,
+       status = EXCLUDED.status,
+       payload = EXCLUDED.payload`,
+    [orderId, captureId, status, JSON.stringify(payload)]
+  );
+}
+
+const env = {
+  VERCEL: '1',
+  DATABASE_URL: 'postgres://test',
+  RESEND_API_KEY: 're_test',
+  REFUND_RECONCILIATION_MISSED_RUN_MS: '3600000'
+};
+
+test('Postgres reminder continues for an unresolved finding after the PayPal lookback window', async (t) => {
+  const { db, client } = await openMigratedDb(t);
+  await insertQueueRow(db, { orderId: 'ORD-REMIND', captureId: 'CAP-REMIND' });
+  const { sent, fetchImpl } = emailCapture();
+
+  const first = await reconcileRefundedAccess({
+    paypal: fakePaypal({
+      disputes: [{ dispute_id: 'PP-D-REMIND', reference_id: 'CAP-REMIND' }]
+    }),
+    env,
+    client,
+    fetchImpl
+  });
+  assert.equal(first.alert.ok, true);
+  assert.equal(sent.length, 1);
+
+  const stored = (await db.query(
+    `SELECT status, kind, capture_id, resolved_at FROM refund_reconciliation_state WHERE fingerprint = 'order:ORD-REMIND'`
+  )).rows[0];
+  assert.equal(stored.status, 'DELIVERED');
+  assert.equal(stored.kind, 'dispute');
+  assert.equal(stored.capture_id, 'CAP-REMIND');
+  assert.equal(stored.resolved_at, null);
+
+  await db.query(
+    `UPDATE refund_reconciliation_state SET updated_at = now() - interval '2 days' WHERE fingerprint = 'order:ORD-REMIND'`
+  );
+  const reminder = await reconcileRefundedAccess({
+    paypal: fakePaypal({}),
+    env,
+    client,
+    fetchImpl
+  });
+  assert.equal(reminder.scanned_disputes, 0);
+  assert.equal(reminder.live_access_count, 1);
+  assert.equal(reminder.live_access[0].order_id, 'ORD-REMIND');
+  assert.equal(reminder.alert.reminder, true);
+  assert.equal(sent.length, 2);
+  assert.match(sent[1].text, /order:ORD-REMIND/);
+
+  await markRefundFindingResolved({ fingerprint: 'order:ORD-REMIND', env, client });
+  await db.query(
+    `UPDATE refund_reconciliation_state SET updated_at = now() - interval '2 days' WHERE fingerprint = 'order:ORD-REMIND'`
+  );
+  const afterResolve = await reconcileRefundedAccess({
+    paypal: fakePaypal({}),
+    env,
+    client,
+    fetchImpl
+  });
+  assert.equal(afterResolve.live_access_count, 0);
+  assert.equal(afterResolve.alert, null);
+  assert.equal(sent.length, 2, 'a resolved finding does not remind');
+
+  await db.query(`UPDATE fulfillment_queue SET status = 'REFUNDED' WHERE order_id = 'ORD-REMIND'`);
+  const fixed = await reconcileRefundedAccess({
+    paypal: fakePaypal({}),
+    env,
+    client,
+    fetchImpl
+  });
+  assert.equal(fixed.live_access_count, 0);
+  const remaining = await db.query(
+    `SELECT fingerprint FROM refund_reconciliation_state WHERE fingerprint = 'order:ORD-REMIND'`
+  );
+  assert.equal(remaining.rows.length, 0, 'a REFUNDED queue row removes the stored finding');
+});
+
+test('Postgres auto-revoke marks a confirmed refund REFUNDED and the read-back blocks access', async (t) => {
+  const { db, client } = await openMigratedDb(t);
+  await insertQueueRow(db, { orderId: 'ORD-AUTO', captureId: 'CAP-AUTO' });
+  const { sent, fetchImpl } = emailCapture();
+
+  const report = await reconcileRefundedAccess({
+    paypal: fakePaypal({
+      refunds: [{ refund_id: 'REF-AUTO', reference_id: 'CAP-AUTO' }]
+    }),
+    env,
+    client,
+    fetchImpl
+  });
+  assert.equal(report.auto_revoked_count, 1);
+  assert.equal(report.auto_revoke_failed_count, 0);
+  assert.equal(report.auto_revoked[0].access_blocked, true);
+  assert.equal(report.live_access_count, 0);
+  assert.equal(report.alert, null);
+  assert.equal(sent.length, 0);
+
+  const row = (await db.query(
+    `SELECT status, payload FROM fulfillment_queue WHERE order_id = 'ORD-AUTO'`
+  )).rows[0];
+  assert.equal(row.status, 'REFUNDED');
+  assert.equal(row.payload.access_revoked, true);
+  assert.equal(row.payload.revoked_by, 'refund_reconciliation');
+  assert.equal(row.payload.refund_id, 'REF-AUTO');
+  assert.equal(row.payload.reason, 'paypal_refund');
+  assert.ok(row.payload.revoked_at);
+  assert.equal(await isOrderRevoked('ORD-AUTO', { env, client }), true);
+});
+
+test('Postgres watchdog alerts support when the reconciliation schedule is stale', async (t) => {
+  const { db, client } = await openMigratedDb(t);
+  const { sent, fetchImpl } = emailCapture();
+
+  const missing = await checkRefundReconciliationWatchdog({ env, client, fetchImpl });
+  assert.equal(missing.stale, true);
+  assert.equal(missing.last_success_at, null);
+  assert.equal(missing.alert.ok, true);
+  assert.equal(sent.length, 1);
+  assert.match(sent[0].subject, /scheduled refund reconciliation is not running/);
+
+  await db.query(
+    `INSERT INTO refund_reconciliation_runs (job, last_success_at)
+     VALUES ('refund_reconciliation', now() - interval '2 hours')`
+  );
+  const stale = await checkRefundReconciliationWatchdog({ env, client, fetchImpl });
+  assert.equal(stale.stale, true);
+  assert.equal(stale.alert.ok, true);
+  assert.equal(sent.length, 2);
+  assert.match(sent[1].text, /last successful scan was 2 hours ago/);
+
+  await db.query(`UPDATE refund_reconciliation_runs SET last_success_at = now() WHERE job = 'refund_reconciliation'`);
+  const fresh = await checkRefundReconciliationWatchdog({ env, client, fetchImpl });
+  assert.equal(fresh.stale, false);
+  assert.equal(fresh.alert, null);
+  assert.equal(sent.length, 2, 'a fresh scan sends no alert');
+});
+
+test('Postgres missed-run alert sends once, then updates the run state after success', async (t) => {
+  const { db, client } = await openMigratedDb(t);
+  await db.query(
+    `INSERT INTO refund_reconciliation_runs (job, last_success_at)
+     VALUES ('refund_reconciliation', now() - interval '2 hours')`
+  );
+  const { sent, fetchImpl } = emailCapture();
+
+  const missed = await reconcileRefundedAccess({
+    paypal: fakePaypal({}),
+    env,
+    client,
+    fetchImpl
+  });
+  assert.equal(missed.run_health.missed_run, true);
+  assert.equal(missed.run_health.alert.ok, true);
+  assert.equal(sent.length, 1);
+  assert.match(sent[0].subject, /missed scheduled runs/);
+  assert.match(sent[0].text, /last success/);
+
+  const onTime = await reconcileRefundedAccess({
+    paypal: fakePaypal({}),
+    env,
+    client,
+    fetchImpl
+  });
+  assert.equal(onTime.run_health.missed_run, false);
+  assert.equal(onTime.run_health.alert, null);
+  assert.equal(sent.length, 1, 'a successful gap alert updates last_success_at');
+});

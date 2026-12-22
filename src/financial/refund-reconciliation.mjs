@@ -141,6 +141,22 @@ function fileFulfillmentQueue(file) {
 
 const FILE_RUN_STATE_KEY = '__last_success_at';
 
+function findingDetails(finding) {
+  return {
+    order_id: finding?.order_id ?? null,
+    reference_id: finding?.reference_id ?? null,
+    capture_id: finding?.capture_id ?? null,
+    status: finding?.status ?? null,
+    kind: finding?.kind ?? null,
+    refund_id: finding?.refund_id ?? null,
+    dispute_id: finding?.dispute_id ?? null
+  };
+}
+
+function queueEntryStatus(entry) {
+  return String(entry?.status ?? '').trim().toUpperCase() || null;
+}
+
 function fileAlertStateStore(file) {
   const read = () => {
     if (!fs.existsSync(file)) return {};
@@ -167,20 +183,39 @@ function fileAlertStateStore(file) {
           entries[fingerprint] = {
             last_event_at: value.last_event_at || null,
             updated_at: value.updated_at || value.last_event_at || null,
-            resolved_at: value.resolved_at || null
+            resolved_at: value.resolved_at || null,
+            ...findingDetails(value)
           };
         }
       }
       const lastSuccessAt = typeof raw[FILE_RUN_STATE_KEY] === 'string' ? raw[FILE_RUN_STATE_KEY] : null;
       return { entries, now: at.toISOString(), lastSuccessAt };
     },
-    async save(updates, at = new Date()) {
+    async save(findings, at = new Date()) {
       const raw = read();
       const stamp = at.toISOString();
-      for (const [fingerprint, eventAt] of Object.entries(updates)) {
-        raw[fingerprint] = { last_event_at: eventAt, updated_at: stamp, resolved_at: null };
+      for (const finding of findings) {
+        const eventMs = Date.parse(finding?.event_at || '');
+        if (!Number.isFinite(eventMs)) continue;
+        raw[alertFingerprint(finding)] = {
+          last_event_at: new Date(eventMs).toISOString(),
+          updated_at: stamp,
+          resolved_at: null,
+          ...findingDetails(finding)
+        };
       }
       write(raw);
+    },
+    async remove(fingerprints = []) {
+      const raw = read();
+      let changed = false;
+      for (const fingerprint of fingerprints) {
+        if (fingerprint in raw) {
+          delete raw[fingerprint];
+          changed = true;
+        }
+      }
+      if (changed) write(raw);
     },
     async saveRun(at = new Date()) {
       const raw = read();
@@ -211,6 +246,14 @@ const CREATE_ALERT_STATE_TABLE = `CREATE TABLE IF NOT EXISTS refund_reconciliati
   updated_at    timestamptz NOT NULL DEFAULT now()
 )`;
 const ADD_ALERT_STATE_RESOLVED_COLUMN = 'ALTER TABLE refund_reconciliation_state ADD COLUMN IF NOT EXISTS resolved_at timestamptz';
+const ADD_ALERT_STATE_FINDING_COLUMNS = `ALTER TABLE refund_reconciliation_state
+  ADD COLUMN IF NOT EXISTS order_id text,
+  ADD COLUMN IF NOT EXISTS reference_id text,
+  ADD COLUMN IF NOT EXISTS capture_id text,
+  ADD COLUMN IF NOT EXISTS status text,
+  ADD COLUMN IF NOT EXISTS kind text,
+  ADD COLUMN IF NOT EXISTS refund_id text,
+  ADD COLUMN IF NOT EXISTS dispute_id text`;
 const CREATE_RUN_STATE_TABLE = `CREATE TABLE IF NOT EXISTS refund_reconciliation_runs (
   job text PRIMARY KEY,
   last_success_at timestamptz NOT NULL,
@@ -225,6 +268,7 @@ function postgresAlertStateStore(pg) {
       ready = (async () => {
         await pg.query(CREATE_ALERT_STATE_TABLE);
         await pg.query(ADD_ALERT_STATE_RESOLVED_COLUMN);
+        await pg.query(ADD_ALERT_STATE_FINDING_COLUMNS);
         await pg.query(CREATE_RUN_STATE_TABLE);
       })().catch((error) => {
         ready = null;
@@ -237,7 +281,7 @@ function postgresAlertStateStore(pg) {
     async load(at = new Date()) {
       await ensureTable();
       const result = await pg.query(
-        'SELECT fingerprint, last_event_at, updated_at, resolved_at, now() AS state_now FROM refund_reconciliation_state'
+        'SELECT fingerprint, last_event_at, updated_at, resolved_at, order_id, reference_id, capture_id, status, kind, refund_id, dispute_id, now() AS state_now FROM refund_reconciliation_state'
       );
       const entries = {};
       let stateNow = null;
@@ -245,7 +289,8 @@ function postgresAlertStateStore(pg) {
         entries[row.fingerprint] = {
           last_event_at: new Date(row.last_event_at).toISOString(),
           updated_at: row.updated_at ? new Date(row.updated_at).toISOString() : null,
-          resolved_at: row.resolved_at ? new Date(row.resolved_at).toISOString() : null
+          resolved_at: row.resolved_at ? new Date(row.resolved_at).toISOString() : null,
+          ...findingDetails(row)
         };
         if (row.state_now) stateNow = new Date(row.state_now).toISOString();
       }
@@ -258,18 +303,45 @@ function postgresAlertStateStore(pg) {
         : null;
       return { entries, now: stateNow || at.toISOString(), lastSuccessAt };
     },
-    async save(updates) {
+    async save(findings) {
       await ensureTable();
-      for (const [fingerprint, eventAt] of Object.entries(updates)) {
+      for (const finding of findings) {
+        const eventMs = Date.parse(finding?.event_at || '');
+        if (!Number.isFinite(eventMs)) continue;
+        const details = findingDetails(finding);
         await pg.query(
-          `INSERT INTO refund_reconciliation_state (fingerprint, last_event_at)
-           VALUES ($1, $2::timestamptz)
+          `INSERT INTO refund_reconciliation_state
+             (fingerprint, last_event_at, order_id, reference_id, capture_id, status, kind, refund_id, dispute_id)
+           VALUES ($1, $2::timestamptz, $3, $4, $5, $6, $7, $8, $9)
            ON CONFLICT (fingerprint) DO UPDATE SET
              last_event_at = EXCLUDED.last_event_at,
+             order_id = EXCLUDED.order_id,
+             reference_id = EXCLUDED.reference_id,
+             capture_id = EXCLUDED.capture_id,
+             status = EXCLUDED.status,
+             kind = EXCLUDED.kind,
+             refund_id = EXCLUDED.refund_id,
+             dispute_id = EXCLUDED.dispute_id,
              resolved_at = NULL,
              updated_at = now()`,
-          [fingerprint, eventAt]
+          [
+            alertFingerprint(finding),
+            new Date(eventMs).toISOString(),
+            details.order_id,
+            details.reference_id,
+            details.capture_id,
+            details.status,
+            details.kind,
+            details.refund_id,
+            details.dispute_id
+          ]
         );
+      }
+    },
+    async remove(fingerprints = []) {
+      await ensureTable();
+      for (const fingerprint of fingerprints) {
+        await pg.query('DELETE FROM refund_reconciliation_state WHERE fingerprint = $1', [fingerprint]);
       }
     },
     async saveRun(at = new Date()) {
@@ -595,14 +667,75 @@ async function maybeSendLiveAccessAlert(orders, { env, fetchImpl, store, at, loa
   }
   const result = await sendLiveAccessAlert(orders, { env, fetchImpl, reminder });
   if (result.ok === true && store) {
-    const updates = {};
-    for (const order of orders) {
-      const eventMs = eventTimeMs(order);
-      if (Number.isFinite(eventMs)) updates[alertFingerprint(order)] = new Date(eventMs).toISOString();
-    }
-    if (Object.keys(updates).length) await store.save(updates, at);
+    const toSave = orders.filter((order) => Number.isFinite(eventTimeMs(order)));
+    if (toSave.length) await store.save(toSave, at);
   }
   return reminder ? { ...result, reminder: true } : result;
+}
+
+/**
+ * Rebuild unresolved findings stored in state that are no longer in the PayPal
+ * lookback window. A stored finding stays live until its fulfillment queue row
+ * is REFUNDED; a resolved finding keeps its state row but stops reminding.
+ */
+function persistedLiveAccessFindings({ state = {}, entries = [], current = [], fixed = new Set() }) {
+  const byOrder = new Map();
+  const byCapture = new Map();
+  for (const entry of entries) {
+    const orderId = String(entry?.order_id ?? entry?.id ?? '').trim();
+    if (orderId) byOrder.set(orderId, entry);
+    const captureId = String(entry?.capture_id ?? '').trim();
+    if (captureId) byCapture.set(captureId, entry);
+  }
+  const currentFingerprints = new Set(current.map(alertFingerprint));
+  const kept = [];
+  const removed = [];
+  for (const [fingerprint, stored] of Object.entries(state)) {
+    if (!stored) continue;
+    let finding = null;
+    if (stored.order_id || fingerprint.startsWith('order:')) {
+      const orderId = String(stored.order_id || fingerprint.slice('order:'.length)).trim();
+      if (!orderId) continue;
+      const row = byOrder.get(orderId);
+      if (row && queueEntryStatus(row) === 'REFUNDED') {
+        removed.push(fingerprint);
+        continue;
+      }
+      finding = {
+        ...findingDetails(stored),
+        order_id: orderId,
+        reference_id: null,
+        capture_id: row?.capture_id ?? stored.capture_id ?? null,
+        status: row ? queueEntryStatus(row) : (stored.status || null),
+        kind: stored.kind || 'refund'
+      };
+    } else if (stored.reference_id || fingerprint.startsWith('reference:')) {
+      const referenceId = String(stored.reference_id || fingerprint.slice('reference:'.length)).trim();
+      if (!referenceId) continue;
+      const row = byCapture.get(referenceId);
+      if (row && queueEntryStatus(row) === 'REFUNDED') {
+        removed.push(fingerprint);
+        continue;
+      }
+      finding = {
+        ...findingDetails(stored),
+        order_id: null,
+        reference_id: referenceId,
+        capture_id: null,
+        status: row ? queueEntryStatus(row) : 'NO_QUEUE_ROW',
+        kind: stored.kind || 'refund'
+      };
+    }
+    if (!finding) continue;
+    if (fixed.has(fingerprint)) {
+      removed.push(fingerprint);
+      continue;
+    }
+    finding.event_at = stored.last_event_at || null;
+    if (currentFingerprints.has(fingerprint) || stored.resolved_at) continue;
+    kept.push(finding);
+  }
+  return { kept, removed };
 }
 
 /**
@@ -670,7 +803,17 @@ export async function reconcileRefundedAccess({
       });
     }
   }
-  const liveAccess = found.live_access.filter((order) => !revokedFindings.has(alertFingerprint(order)));
+  const currentLive = found.live_access.filter((order) => !revokedFindings.has(alertFingerprint(order)));
+  const persisted = persistedLiveAccessFindings({
+    state: alertState?.entries ?? {},
+    entries: queueEntries,
+    current: currentLive,
+    fixed: revokedFindings
+  });
+  if (alertSupport && alertStateStore && persisted.removed.length) {
+    await alertStateStore.remove(persisted.removed);
+  }
+  const liveAccess = [...currentLive, ...persisted.kept];
   const alert = alertSupport && liveAccess.length
     ? await maybeSendLiveAccessAlert(liveAccess, {
       env,

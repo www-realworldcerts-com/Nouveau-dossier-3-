@@ -345,9 +345,15 @@ cooldown, even when its event timestamp has not changed. With Postgres, the
 reminder interval is measured on the database clock (`now()`), not the workflow
 runner clock. The reminder subject starts with `ACTION REQUIRED (REMINDER):`,
 the report has `alert.reminder: true`, and the CLI prints
-`support alert: reminder sent`. Reminders stop when the finding is no longer
-reported (for example after the queue row is set to `REFUNDED`), or when
-someone marks the finding resolved:
+`support alert: reminder sent`. The job stores the finding details (order or
+reference, capture, status, refund or dispute id) in
+`refund_reconciliation_state` (migration 005 adds these columns). An unresolved
+finding stays in state after its refund or dispute leaves the PayPal lookback
+window. Each run checks its current fulfillment queue row, and reminders
+continue on the cooldown until someone marks the finding resolved or the queue
+row is set to `REFUNDED`. A fixed finding is removed from state. Reminders also
+stop when a finding is no longer reported, or when someone marks the finding
+resolved:
 
 ```bash
 npm run reconcile:refunds -- --resolve order:ORD-123
@@ -365,8 +371,8 @@ throttled or resolved, no email is sent: the report has
 stays `2`. A failed email send does not update the stored timestamp, so the
 next run retries it. Alert and resolution state is stored in Postgres table
 `refund_reconciliation_state` (created automatically on first use, or by
-`npm run db:migrate`; migration 003 adds `resolved_at`) or in
-`<queue file>.alerts.json` beside a local queue file.
+`npm run db:migrate`; migration 003 adds `resolved_at` and migration 005 adds
+the finding details) or in `<queue file>.alerts.json` beside a local queue file.
 
 Exit codes:
 

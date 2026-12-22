@@ -648,7 +648,7 @@ test('reconciliation creates a missing alert state table and throttles on the ne
       if (sql.startsWith('ALTER TABLE refund_reconciliation_state ADD COLUMN')) {
         return { rows: [] };
       }
-      if (sql.startsWith('SELECT fingerprint, last_event_at, updated_at, resolved_at, now() AS state_now FROM refund_reconciliation_state')) {
+      if (sql.startsWith('SELECT fingerprint, last_event_at, updated_at, resolved_at, order_id, reference_id, capture_id, status, kind, refund_id, dispute_id, now() AS state_now FROM refund_reconciliation_state')) {
         if (!created) {
           const error = new Error('relation "refund_reconciliation_state" does not exist');
           error.code = '42P01';
@@ -777,7 +777,7 @@ test('Postgres reminders use database time and stop when a finding is resolved',
       }
       if (sql.startsWith('CREATE TABLE IF NOT EXISTS refund_reconciliation_state')) return { rows: [] };
       if (sql.startsWith('ALTER TABLE refund_reconciliation_state ADD COLUMN')) return { rows: [] };
-      if (sql.startsWith('SELECT fingerprint, last_event_at, updated_at, resolved_at, now() AS state_now FROM refund_reconciliation_state')) {
+      if (sql.startsWith('SELECT fingerprint, last_event_at, updated_at, resolved_at, order_id, reference_id, capture_id, status, kind, refund_id, dispute_id, now() AS state_now FROM refund_reconciliation_state')) {
         return {
           rows: [...state.entries()].map(([fingerprint, row]) => ({
             fingerprint,
@@ -839,6 +839,133 @@ test('Postgres reminders use database time and stop when a finding is resolved',
   const afterResolve = await reconcileRefundedAccess({ ...base, now: new Date(runnerNow.getTime() + 45 * 60 * 1000) });
   assert.equal(afterResolve.alert.skipped, 'THROTTLED');
   assert.equal(sent.length, 2, 'a resolved finding does not remind again');
+});
+
+test('an unresolved Postgres finding reminds after it leaves the PayPal lookback window until resolved', async () => {
+  let dbNowMs = Date.parse('2026-12-22T10:05:00.000Z');
+  let queueStatus = 'DELIVERED';
+  const state = new Map();
+  const deleted = [];
+  const client = {
+    async query(text, params = []) {
+      const sql = String(text).replace(/\s+/g, ' ').trim();
+      if (sql.startsWith('SELECT * FROM fulfillment_queue')) {
+        return {
+          rows: [{
+            order_id: 'ORD-PERSIST',
+            capture_id: 'CAP-PERSIST',
+            status: queueStatus,
+            payload: {
+              order_id: 'ORD-PERSIST',
+              capture_id: 'CAP-PERSIST',
+              status: queueStatus,
+              timestamp: '2026-12-20T09:00:00.000Z'
+            }
+          }]
+        };
+      }
+      if (sql.startsWith('CREATE TABLE IF NOT EXISTS refund_reconciliation_state')) return { rows: [] };
+      if (sql.startsWith('ALTER TABLE refund_reconciliation_state ADD COLUMN')) return { rows: [] };
+      if (sql.startsWith('CREATE TABLE IF NOT EXISTS refund_reconciliation_runs')) return { rows: [] };
+      if (sql.startsWith('SELECT last_success_at FROM refund_reconciliation_runs')) return { rows: [] };
+      if (sql.startsWith('INSERT INTO refund_reconciliation_runs')) return { rows: [] };
+      if (sql.startsWith('SELECT fingerprint, last_event_at, updated_at, resolved_at, order_id')) {
+        return {
+          rows: [...state.entries()].map(([fingerprint, row]) => ({
+            fingerprint,
+            ...row,
+            state_now: new Date(dbNowMs).toISOString()
+          }))
+        };
+      }
+      if (sql.startsWith('INSERT INTO refund_reconciliation_state')) {
+        state.set(params[0], {
+          last_event_at: params[1],
+          updated_at: new Date(dbNowMs).toISOString(),
+          resolved_at: null,
+          order_id: params[2],
+          reference_id: params[3],
+          capture_id: params[4],
+          status: params[5],
+          kind: params[6],
+          refund_id: params[7],
+          dispute_id: params[8]
+        });
+        return { rows: [] };
+      }
+      if (sql.startsWith('UPDATE refund_reconciliation_state SET resolved_at = now()')) {
+        const row = state.get(params[0]);
+        if (!row) return { rows: [] };
+        row.resolved_at = new Date(dbNowMs).toISOString();
+        return { rows: [{ fingerprint: params[0], resolved_at: row.resolved_at }] };
+      }
+      if (sql.startsWith('DELETE FROM refund_reconciliation_state WHERE fingerprint = $1')) {
+        deleted.push(params[0]);
+        state.delete(params[0]);
+        return { rows: [] };
+      }
+      throw new Error(`unexpected query: ${sql}`);
+    }
+  };
+  const sent = [];
+  const env = { VERCEL: '1', DATABASE_URL: 'postgres://test', RESEND_API_KEY: 're_test' };
+  const base = {
+    env,
+    client,
+    fetchImpl: async (url, init) => {
+      sent.push(JSON.parse(init.body));
+      return new Response(JSON.stringify({ id: `email-${sent.length}` }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+  };
+  const firstAt = new Date('2026-12-22T10:05:00Z');
+
+  const first = await reconcileRefundedAccess({
+    ...base,
+    paypal: fakePaypal({
+      disputes: [{ kind: 'dispute', dispute_id: 'PP-D-PERSIST', reference_id: 'CAP-PERSIST' }]
+    }),
+    now: firstAt
+  });
+  assert.equal(first.alert.ok, true);
+  assert.equal(sent.length, 1);
+  assert.equal(state.get('order:ORD-PERSIST').status, 'DELIVERED');
+  assert.equal(state.get('order:ORD-PERSIST').kind, 'dispute');
+
+  dbNowMs += 24 * 60 * 60 * 1000;
+  const reminder = await reconcileRefundedAccess({
+    ...base,
+    paypal: fakePaypal({}),
+    now: new Date(firstAt.getTime() + 24 * 60 * 60 * 1000)
+  });
+  assert.equal(reminder.scanned_disputes, 0);
+  assert.equal(reminder.live_access_count, 1);
+  assert.equal(reminder.live_access[0].order_id, 'ORD-PERSIST');
+  assert.equal(reminder.live_access[0].status, 'DELIVERED');
+  assert.equal(reminder.alert.reminder, true);
+  assert.equal(sent.length, 2, 'the stored finding reminds after the PayPal lookback window passes');
+  assert.match(sent[1].text, /ORD-PERSIST/);
+  assert.match(sent[1].text, /order:ORD-PERSIST/);
+
+  await markRefundFindingResolved({ fingerprint: 'order:ORD-PERSIST', env, client });
+  dbNowMs += 24 * 60 * 60 * 1000;
+  const afterResolve = await reconcileRefundedAccess({
+    ...base,
+    paypal: fakePaypal({}),
+    now: new Date(firstAt.getTime() + 48 * 60 * 60 * 1000)
+  });
+  assert.equal(afterResolve.live_access_count, 0);
+  assert.equal(afterResolve.alert, null);
+  assert.equal(sent.length, 2, 'a resolved finding does not remind after it leaves the window');
+
+  queueStatus = 'REFUNDED';
+  const fixed = await reconcileRefundedAccess({
+    ...base,
+    paypal: fakePaypal({}),
+    now: new Date(firstAt.getTime() + 72 * 60 * 60 * 1000)
+  });
+  assert.equal(fixed.live_access_count, 0);
+  assert.deepEqual(deleted, ['order:ORD-PERSIST']);
+  assert.equal(state.size, 0);
 });
 
 test('PayPal loaders fetch refund transactions and dispute details', async () => {

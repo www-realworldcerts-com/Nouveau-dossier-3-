@@ -73,12 +73,27 @@ export async function loadPayPalRefundAndDisputeReferences({ paypal, from, to } 
   let refunds = [];
   let disputes = [];
 
+  // PayPal's transaction search accepts at most 31 days per request, so a
+  // longer window (catch-up or a manual --lookback-days) is split into
+  // 31-day chunks and the results are merged and de-duplicated.
   try {
-    const response = await paypal.searchTransactions({
-      startDate: from.toISOString(),
-      endDate: to.toISOString()
-    });
-    refunds = extractPayPalRefundTransactions(response);
+    const chunkMs = 31 * 86400000;
+    const seen = new Set();
+    let cursor = from.getTime();
+    while (cursor < to.getTime()) {
+      const chunkEnd = Math.min(cursor + chunkMs, to.getTime());
+      const response = await paypal.searchTransactions({
+        startDate: new Date(cursor).toISOString(),
+        endDate: new Date(chunkEnd).toISOString()
+      });
+      for (const row of extractPayPalRefundTransactions(response)) {
+        const key = row.refund_id || row.reference_id;
+        if (key && seen.has(key)) continue;
+        if (key) seen.add(key);
+        refunds.push(row);
+      }
+      cursor = chunkEnd;
+    }
   } catch (error) {
     errors.push({ source: 'refunds', error: error?.message ?? String(error) });
   }
@@ -819,11 +834,14 @@ export async function reconcileRefundedAccess({
   client = null,
   now = new Date(),
   lookbackDays = 30,
+  catchUpMaxDays = 90,
   alertSupport = true,
   fetchImpl = globalThis.fetch
 } = {}) {
   const at = now instanceof Date ? now : new Date(now);
-  const from = new Date(at.getTime() - Number(lookbackDays) * 86400000);
+  const safeCatchUpMaxDays = Number.isFinite(Number(catchUpMaxDays)) && Number(catchUpMaxDays) > 0
+    ? Number(catchUpMaxDays)
+    : 90;
 
   let queueEntries = entries;
   let queueSource = 'injected';
@@ -837,6 +855,17 @@ export async function reconcileRefundedAccess({
     queue = loadedQueue.queue;
   }
   const alertState = alertStateStore ? await alertStateStore.load(at) : null;
+
+  // Scan from the last successful run when it is older than the lookback
+  // window, so refunds in the gap are not missed. The scan is capped at
+  // catchUpMaxDays days so a very long gap cannot make one run huge.
+  const lastSuccessMs = alertState?.lastSuccessAt ? Date.parse(alertState.lastSuccessAt) : NaN;
+  const gapDays = Number.isFinite(lastSuccessMs) ? (at.getTime() - lastSuccessMs) / 86400000 : 0;
+  const effectiveLookbackDays = Math.min(
+    safeCatchUpMaxDays,
+    Math.max(Number(lookbackDays), gapDays)
+  );
+  const from = new Date(at.getTime() - effectiveLookbackDays * 86400000);
 
   const loaded = await loadPayPalRefundAndDisputeReferences({ paypal, from, to: at });
 

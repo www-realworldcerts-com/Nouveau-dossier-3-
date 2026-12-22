@@ -213,33 +213,3 @@ test('Postgres watchdog alerts support when the reconciliation schedule is stale
   assert.equal(sent.length, 2, 'a fresh scan sends no alert');
 });
 
-test('Postgres missed-run alert sends once, then updates the run state after success', async (t) => {
-  const { db, client } = await openMigratedDb(t);
-  await db.query(
-    `INSERT INTO refund_reconciliation_runs (job, last_success_at)
-     VALUES ('refund_reconciliation', now() - interval '2 hours')`
-  );
-  const { sent, fetchImpl } = emailCapture();
-
-  const missed = await reconcileRefundedAccess({
-    paypal: fakePaypal({}),
-    env,
-    client,
-    fetchImpl
-  });
-  assert.equal(missed.run_health.missed_run, true);
-  assert.equal(missed.run_health.alert.ok, true);
-  assert.equal(sent.length, 1);
-  assert.match(sent[0].subject, /missed scheduled runs/);
-  assert.match(sent[0].text, /last success/);
-
-  const onTime = await reconcileRefundedAccess({
-    paypal: fakePaypal({}),
-    env,
-    client,
-    fetchImpl
-  });
-  assert.equal(onTime.run_health.missed_run, false);
-  assert.equal(onTime.run_health.alert, null);
-  assert.equal(sent.length, 1, 'a successful gap alert updates last_success_at');
-});

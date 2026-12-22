@@ -284,6 +284,18 @@ development. A refunded or disputed order whose latest queue row is not
 because `/access/<token>` may still answer `200`. One order, or one unmatched
 reference, is reported once even when PayPal shows several refunds for it.
 
+A confirmed refund (`kind: refund`) that matches a fulfillment queue row is
+revoked automatically: the job appends a row with status `REFUNDED`,
+`access_revoked: true`, `revoked_by: refund_reconciliation`, `refund_id` and
+`revoked_at`, then reads the latest queue row back and checks that its status is
+`REFUNDED`. A verified revocation is listed under `auto_revoked` in the JSON
+report and the CLI prints
+`auto-revoked: <n> confirmed refund(s); queue row confirmed REFUNDED.` If the
+write fails or the read-back status is not `REFUNDED`, the finding stays in
+`live_access`, appears in `auto_revoke_failures`, and still triggers the support
+alert. Disputes and refund references with no queue row are not revoked
+automatically; they remain support alerts.
+
 The workflow step reads these secrets: `DATABASE_URL`, `PAYPAL_CLIENT_ID`,
 `PAYPAL_CLIENT_SECRET`, `PAYPAL_MODE`, `RESEND_API_KEY`,
 `FULFILLMENT_FROM_EMAIL`, and `FULFILLMENT_SUPPORT_EMAIL`.
@@ -300,24 +312,42 @@ prints the full report.
 Support alerts are throttled per finding, using the finding's event timestamp
 from the fulfillment queue (`timestamp`) when it matches a queue row, or from
 PayPal (the refund `transaction_initiation_date` or dispute `create_time`) when
-no queue row matches. The workflow runner clock is not used for the throttle.
-A finding is keyed as `order:<orderId>` when it matches a queue row, or
-`reference:<captureId>` when no queue row matches. The job does not email the
-same finding again until its event timestamp advances by the cooldown since the
-last alerted event timestamp. The default cooldown is 24 hours (86400000 ms).
-Set `REFUND_RECONCILIATION_ALERT_COOLDOWN_MS` to override it in milliseconds;
-`0` sends the alert on every run. An invalid or negative value falls back to
-the 24-hour default. A new finding alerts immediately even when another finding
-is still throttled, and the email lists every live-access finding from that
-run. When all findings are throttled, no email is sent: the report has
+no queue row matches. The workflow runner clock is not used for new-event
+throttling. A finding is keyed as `order:<orderId>` when it matches a queue
+row, or `reference:<captureId>` when no queue row matches. The job does not
+email the same finding again until its event timestamp advances by the
+cooldown since the last alerted event timestamp. The default cooldown is 24
+hours (86400000 ms). Set `REFUND_RECONCILIATION_ALERT_COOLDOWN_MS` to override
+it in milliseconds; `0` sends the alert on every run. An invalid or negative
+value falls back to the 24-hour default.
+
+An unresolved live-access finding also sends a reminder email after the same
+cooldown, even when its event timestamp has not changed. With Postgres, the
+reminder interval is measured on the database clock (`now()`), not the workflow
+runner clock. The reminder subject starts with `ACTION REQUIRED (REMINDER):`,
+the report has `alert.reminder: true`, and the CLI prints
+`support alert: reminder sent`. Reminders stop when the finding is no longer
+reported (for example after the queue row is set to `REFUNDED`), or when
+someone marks the finding resolved:
+
+```bash
+npm run reconcile:refunds -- --resolve order:ORD-123
+npm run reconcile:refunds -- --resolve reference:CAP-123
+```
+
+Use `--queue <file>` with `--resolve` for a local queue file. Marking a finding
+resolved only stops reminders; it does not revoke access. A new or advanced
+event on the same finding clears the resolution and can alert again. A new
+finding alerts immediately even when another finding is still throttled, and
+the email lists every live-access finding from that run. When all findings are
+throttled or resolved, no email is sent: the report has
 `alert.skipped: "THROTTLED"`, the CLI prints
 `support alert: throttled (already sent within cooldown)`, and the exit code
-stays `2`. A skewed runner clock does not change whether an alert is sent. A
-failed email send does not update the stored timestamp, so the next run retries
-it. The last alerted event timestamp is stored in Postgres table
+stays `2`. A failed email send does not update the stored timestamp, so the
+next run retries it. Alert and resolution state is stored in Postgres table
 `refund_reconciliation_state` (created automatically on first use, or by
-`npm run db:migrate`) or in `<queue file>.alerts.json` beside a local queue
-file.
+`npm run db:migrate`; migration 003 adds `resolved_at`) or in
+`<queue file>.alerts.json` beside a local queue file.
 
 Exit codes:
 

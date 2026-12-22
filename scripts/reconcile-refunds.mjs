@@ -6,7 +6,10 @@ import {
   listPayPalDisputes,
   searchTransactions
 } from '../src/paypal-api.mjs';
-import { reconcileRefundedAccess } from '../src/financial/refund-reconciliation.mjs';
+import {
+  markRefundFindingResolved,
+  reconcileRefundedAccess
+} from '../src/financial/refund-reconciliation.mjs';
 
 /**
  * Scheduled refund/dispute access reconciliation.
@@ -41,6 +44,7 @@ Usage:
 Options:
   --lookback-days <n>  Days of PayPal history to scan (default 30)
   --queue <file>       Fulfillment queue file (default $FULFILLMENT_QUEUE_FILE or Postgres on Vercel)
+  --resolve <finding>  Mark order:<id> or reference:<id> resolved and stop reminders
   --no-alert           Do not email support; only report
   --json               Machine-readable report
   --help               This help
@@ -51,6 +55,18 @@ or support alert failed.`;
 async function main() {
   const flags = parseArgs(process.argv.slice(2));
   if (flags.help) return console.log(HELP);
+
+  if (flags.resolve !== undefined) {
+    if (flags.resolve === true) {
+      throw new Error('--resolve needs a finding fingerprint, for example order:ORD-123.');
+    }
+    const resolved = await markRefundFindingResolved({
+      fingerprint: flags.resolve,
+      queueFile: typeof flags.queue === 'string' ? flags.queue : null
+    });
+    console.log(`Marked ${resolved.fingerprint} resolved. Reminders stopped; confirm /access returns 410.`);
+    return;
+  }
 
   const report = await reconcileRefundedAccess({
     paypal: {
@@ -77,6 +93,12 @@ async function main() {
     console.log(`Refund reconciliation — ${report.at}`);
     console.log(`  queue: ${report.queue}`);
     console.log(`  scanned ${report.scanned_refunds} refund(s) and ${report.scanned_disputes} dispute transaction(s)`);
+    if (report.auto_revoked_count) {
+      console.log(`  auto-revoked: ${report.auto_revoked_count} confirmed refund(s); queue row confirmed REFUNDED.`);
+    }
+    for (const failure of report.auto_revoke_failures) {
+      console.log(`  AUTO-REVOKE FAILED ${failure.order_id}: ${failure.error}`);
+    }
     if (!report.live_access_count) {
       console.log('  no refunded order with live access.');
     } else {
@@ -88,7 +110,7 @@ async function main() {
       if (report.alert) {
         const status = report.alert.skipped === 'THROTTLED'
           ? 'throttled (already sent within cooldown)'
-          : report.alert.ok ? 'sent' : `failed (${report.alert.reason || 'unknown'})`;
+          : report.alert.ok ? (report.alert.reminder ? 'reminder sent' : 'sent') : `failed (${report.alert.reason || 'unknown'})`;
         console.log(`  support alert: ${status}`);
       } else {
         console.log('  support alert: disabled');

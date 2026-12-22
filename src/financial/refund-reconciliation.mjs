@@ -120,21 +120,76 @@ function latestFileEntries(file) {
   return [...latest.values()];
 }
 
-function fileAlertStateStore(file) {
+function fileFulfillmentQueue(file) {
   return {
-    async load() {
-      if (!fs.existsSync(file)) return {};
-      try {
-        return JSON.parse(fs.readFileSync(file, 'utf8')) || {};
-      } catch {
-        return {};
+    async latest(orderId) {
+      const id = String(orderId ?? '').trim();
+      let found = null;
+      for (const entry of readFulfillmentQueue(file)) {
+        if (String(entry?.order_id ?? entry?.id ?? '').trim() === id) found = entry;
       }
+      return found;
     },
-    async save(updates) {
-      const state = await this.load();
-      Object.assign(state, updates);
-      fs.mkdirSync(path.dirname(file), { recursive: true });
-      fs.writeFileSync(file, `${JSON.stringify(state, null, 2)}\n`);
+    async append(entry) {
+      const timestamp = entry?.timestamp ? new Date(entry.timestamp).toISOString() : new Date().toISOString();
+      fs.appendFileSync(file, `${JSON.stringify({ ...entry, timestamp })}\n`);
+      return { status: String(entry?.status || 'PENDING_DELIVERY'), timestamp };
+    }
+  };
+}
+
+function fileAlertStateStore(file) {
+  const read = () => {
+    if (!fs.existsSync(file)) return {};
+    try {
+      const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+    } catch {
+      return {};
+    }
+  };
+  const write = (state) => {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, `${JSON.stringify(state, null, 2)}\n`);
+  };
+  return {
+    async load(at = new Date()) {
+      const raw = read();
+      const entries = {};
+      for (const [fingerprint, value] of Object.entries(raw)) {
+        if (typeof value === 'string') {
+          entries[fingerprint] = { last_event_at: value, updated_at: value, resolved_at: null };
+        } else if (value && typeof value === 'object') {
+          entries[fingerprint] = {
+            last_event_at: value.last_event_at || null,
+            updated_at: value.updated_at || value.last_event_at || null,
+            resolved_at: value.resolved_at || null
+          };
+        }
+      }
+      return { entries, now: at.toISOString() };
+    },
+    async save(updates, at = new Date()) {
+      const raw = read();
+      const stamp = at.toISOString();
+      for (const [fingerprint, eventAt] of Object.entries(updates)) {
+        raw[fingerprint] = { last_event_at: eventAt, updated_at: stamp, resolved_at: null };
+      }
+      write(raw);
+    },
+    async markResolved(fingerprint, at = new Date()) {
+      const raw = read();
+      if (!(fingerprint in raw)) {
+        throw new Error(`No refund reconciliation state row found for ${fingerprint}.`);
+      }
+      const existing = raw[fingerprint];
+      const entry = typeof existing === 'string'
+        ? { last_event_at: existing, updated_at: existing, resolved_at: null }
+        : { ...existing };
+      entry.resolved_at = at.toISOString();
+      raw[fingerprint] = entry;
+      write(raw);
+      return { fingerprint, resolved_at: entry.resolved_at };
     }
   };
 }
@@ -144,27 +199,39 @@ const CREATE_ALERT_STATE_TABLE = `CREATE TABLE IF NOT EXISTS refund_reconciliati
   last_event_at timestamptz NOT NULL,
   updated_at    timestamptz NOT NULL DEFAULT now()
 )`;
+const ADD_ALERT_STATE_RESOLVED_COLUMN = 'ALTER TABLE refund_reconciliation_state ADD COLUMN IF NOT EXISTS resolved_at timestamptz';
 
 function postgresAlertStateStore(pg) {
   let ready = null;
   const ensureTable = () => {
     if (!ready) {
-      ready = pg.query(CREATE_ALERT_STATE_TABLE).catch((error) => {
+      ready = (async () => {
+        await pg.query(CREATE_ALERT_STATE_TABLE);
+        await pg.query(ADD_ALERT_STATE_RESOLVED_COLUMN);
+      })().catch((error) => {
         ready = null;
-        throw new Error(`could not create refund_reconciliation_state table (${error?.message ?? error}). Run npm run db:migrate with a database owner.`);
+        throw new Error(`could not create or update refund_reconciliation_state table (${error?.message ?? error}). Run npm run db:migrate with a database owner.`);
       });
     }
     return ready;
   };
   return {
-    async load() {
+    async load(at = new Date()) {
       await ensureTable();
-      const result = await pg.query('SELECT fingerprint, last_event_at FROM refund_reconciliation_state');
-      const state = {};
+      const result = await pg.query(
+        'SELECT fingerprint, last_event_at, updated_at, resolved_at, now() AS state_now FROM refund_reconciliation_state'
+      );
+      const entries = {};
+      let stateNow = null;
       for (const row of result?.rows ?? []) {
-        state[row.fingerprint] = new Date(row.last_event_at).toISOString();
+        entries[row.fingerprint] = {
+          last_event_at: new Date(row.last_event_at).toISOString(),
+          updated_at: row.updated_at ? new Date(row.updated_at).toISOString() : null,
+          resolved_at: row.resolved_at ? new Date(row.resolved_at).toISOString() : null
+        };
+        if (row.state_now) stateNow = new Date(row.state_now).toISOString();
       }
-      return state;
+      return { entries, now: stateNow || at.toISOString() };
     },
     async save(updates) {
       await ensureTable();
@@ -174,10 +241,27 @@ function postgresAlertStateStore(pg) {
            VALUES ($1, $2::timestamptz)
            ON CONFLICT (fingerprint) DO UPDATE SET
              last_event_at = EXCLUDED.last_event_at,
+             resolved_at = NULL,
              updated_at = now()`,
           [fingerprint, eventAt]
         );
       }
+    },
+    async markResolved(fingerprint) {
+      await ensureTable();
+      const result = await pg.query(
+        `UPDATE refund_reconciliation_state
+         SET resolved_at = now()
+         WHERE fingerprint = $1
+         RETURNING fingerprint, resolved_at`,
+        [fingerprint]
+      );
+      const row = result?.rows?.[0];
+      if (!row) throw new Error(`No refund reconciliation state row found for ${fingerprint}.`);
+      return {
+        fingerprint: row.fingerprint,
+        resolved_at: new Date(row.resolved_at).toISOString()
+      };
     }
   };
 }
@@ -187,7 +271,8 @@ export async function loadFulfillmentQueueEntries({ env = process.env, queueFile
     return {
       entries: latestFileEntries(queueFile),
       source: `file:${queueFile}`,
-      alertStateStore: fileAlertStateStore(`${queueFile}.alerts.json`)
+      alertStateStore: fileAlertStateStore(`${queueFile}.alerts.json`),
+      queue: fileFulfillmentQueue(queueFile)
     };
   }
   if (usesPostgresFulfillmentQueue(env)) {
@@ -197,15 +282,43 @@ export async function loadFulfillmentQueueEntries({ env = process.env, queueFile
     return {
       entries: await queue.all(),
       source: 'postgres:fulfillment_queue',
-      alertStateStore: postgresAlertStateStore(pg)
+      alertStateStore: postgresAlertStateStore(pg),
+      queue
     };
   }
   const file = fulfillmentQueueFile(env);
   return {
     entries: latestFileEntries(file),
     source: `file:${file}`,
-    alertStateStore: fileAlertStateStore(`${file}.alerts.json`)
+    alertStateStore: fileAlertStateStore(`${file}.alerts.json`),
+    queue: fileFulfillmentQueue(file)
   };
+}
+
+async function openAlertStateStore({ env = process.env, queueFile = null, client = null } = {}) {
+  if (queueFile) return fileAlertStateStore(`${queueFile}.alerts.json`);
+  if (usesPostgresFulfillmentQueue(env)) {
+    const pg = client || await getPostgresClient(env);
+    if (!pg) throw new Error('Postgres fulfillment queue is not available: set DATABASE_URL.');
+    return postgresAlertStateStore(pg);
+  }
+  return fileAlertStateStore(`${fulfillmentQueueFile(env)}.alerts.json`);
+}
+
+/** Mark one finding resolved so unchanged live access stops sending reminders. */
+export async function markRefundFindingResolved({
+  fingerprint,
+  env = process.env,
+  queueFile = null,
+  client = null,
+  at = new Date()
+} = {}) {
+  const key = String(fingerprint ?? '').trim();
+  if (!/^(order|reference):.+/.test(key)) {
+    throw new Error('A finding fingerprint is required, for example order:ORD-123 or reference:CAP-123.');
+  }
+  const store = await openAlertStateStore({ env, queueFile, client });
+  return store.markResolved(key, at instanceof Date ? at : new Date(at));
 }
 
 /**
@@ -275,6 +388,42 @@ export function findRefundedOrdersWithLiveAccess({ references = [], entries = []
   };
 }
 
+async function revokeConfirmedRefund(order, { queue, at }) {
+  const orderId = order.order_id;
+  let lastError = null;
+  for (let attempt = 1; attempt <= 2; attempt += 1) {
+    try {
+      const existing = await queue.latest(orderId);
+      if (String(existing?.status || '').trim().toUpperCase() === 'REFUNDED') {
+        return { revoked: true, changed: false, revoked_at: existing.revoked_at || at.toISOString() };
+      }
+      const revokedAt = at.toISOString();
+      const record = {
+        ...(existing ?? {}),
+        order_id: orderId,
+        capture_id: existing?.capture_id ?? order.capture_id ?? null,
+        status: 'REFUNDED',
+        access_revoked: true,
+        revoked_at: revokedAt,
+        revoked_by: 'refund_reconciliation',
+        reason: 'paypal_refund',
+        refund_id: order.refund_id || null,
+        timestamp: revokedAt
+      };
+      await queue.append(record);
+      const confirmed = await queue.latest(orderId);
+      const status = String(confirmed?.status || '').trim().toUpperCase();
+      if (status !== 'REFUNDED') {
+        throw new Error(`queue row status after revoke is ${status || 'missing'}, expected REFUNDED`);
+      }
+      return { revoked: true, changed: true, revoked_at: revokedAt };
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  return { revoked: false, reason: lastError?.message ?? String(lastError) };
+}
+
 const DEFAULT_ALERT_COOLDOWN_MS = 24 * 60 * 60 * 1000;
 
 function supportAddress(env) {
@@ -290,22 +439,25 @@ function alertCooldownMs(env) {
   return Number.isFinite(ms) && ms >= 0 ? ms : DEFAULT_ALERT_COOLDOWN_MS;
 }
 
-async function sendLiveAccessAlert(orders, { env = process.env, fetchImpl = globalThis.fetch } = {}) {
+async function sendLiveAccessAlert(orders, { env = process.env, fetchImpl = globalThis.fetch, reminder = false } = {}) {
   const count = orders.length;
-  const subject = `ACTION REQUIRED: ${count} refunded or disputed order${count === 1 ? '' : 's'} still ${count === 1 ? 'has' : 'have'} live access`;
+  const prefix = reminder ? 'ACTION REQUIRED (REMINDER)' : 'ACTION REQUIRED';
+  const subject = `${prefix}: ${count} refunded or disputed order${count === 1 ? '' : 's'} still ${count === 1 ? 'has' : 'have'} live access`;
   const lines = orders.map((order) => {
     const detail = order.kind === 'dispute'
       ? `dispute ${order.dispute_id || '(unknown)'}`
       : `refund ${order.refund_id || '(unknown)'}`;
+    const finding = alertFingerprint(order);
     if (!order.order_id) {
-      return `No fulfillment_queue row matches ${detail} (reference ${order.reference_id || '(unknown)'}). Access may still be live.`;
+      return `No fulfillment_queue row matches ${detail} (reference ${order.reference_id || '(unknown)'}). Access may still be live. Finding: ${finding}.`;
     }
-    return `Order ${order.order_id}${order.capture_id ? ` (capture ${order.capture_id})` : ''} is ${order.status || 'unknown'} after ${detail}.`;
+    return `Order ${order.order_id}${order.capture_id ? ` (capture ${order.capture_id})` : ''} is ${order.status || 'unknown'} after ${detail}. Finding: ${finding}.`;
   });
   const text = [
-    `The scheduled PayPal reconciliation found ${count} refunded or disputed order${count === 1 ? '' : 's'} whose fulfillment_queue row is not REFUNDED. The buyer's /access/<token> link may still work.`,
+    `${reminder ? 'Reminder: the scheduled' : 'The scheduled'} PayPal reconciliation ${reminder ? 'still finds' : 'found'} ${count} refunded or disputed order${count === 1 ? '' : 's'} whose fulfillment_queue row is not REFUNDED. The buyer's /access/<token> link may still work.`,
     ...lines,
-    'For each order, set status REFUNDED and access_revoked true in the fulfillment queue (Postgres fulfillment_queue on Vercel or the local queue file in development; add the row if it is missing), then confirm /access returns 410.'
+    'For each order, set status REFUNDED and access_revoked true in the fulfillment queue (Postgres fulfillment_queue on Vercel or the local queue file in development; add the row if it is missing), then confirm /access returns 410.',
+    'After the finding is handled, stop reminders with: npm run reconcile:refunds -- --resolve <finding>. Marking a finding resolved only stops reminders; it does not revoke access.'
   ].join('\n\n');
   const to = supportAddress(env);
   const result = await sendResendEmail(
@@ -323,29 +475,41 @@ function eventTimeMs(order) {
   return Date.parse(order.event_at || '');
 }
 
-async function maybeSendLiveAccessAlert(orders, { env, fetchImpl, store }) {
+async function maybeSendLiveAccessAlert(orders, { env, fetchImpl, store, at }) {
   const to = supportAddress(env);
+  let reminder = false;
   if (store) {
-    const state = await store.load();
+    const loaded = await store.load(at);
+    const state = loaded?.entries ?? {};
+    const stateNowMs = Date.parse(loaded?.now || '') || at.getTime();
     const cooldownMs = alertCooldownMs(env);
-    const due = orders.some((order) => {
+    let newEventDue = false;
+    let reminderDue = false;
+    for (const order of orders) {
+      const entry = state[alertFingerprint(order)];
       const eventMs = eventTimeMs(order);
-      const lastMs = Date.parse(state[alertFingerprint(order)] || '');
-      if (!Number.isFinite(eventMs) || !Number.isFinite(lastMs)) return true;
-      return eventMs - lastMs >= cooldownMs;
-    });
-    if (!due) return { to, ok: true, skipped: 'THROTTLED' };
+      const lastEventMs = Date.parse(entry?.last_event_at || '');
+      if (!entry || !Number.isFinite(eventMs) || !Number.isFinite(lastEventMs) || eventMs - lastEventMs >= cooldownMs) {
+        newEventDue = true;
+        continue;
+      }
+      if (entry.resolved_at) continue;
+      const lastAlertMs = Date.parse(entry.updated_at || entry.last_event_at || '');
+      if (Number.isFinite(lastAlertMs) && stateNowMs - lastAlertMs >= cooldownMs) reminderDue = true;
+    }
+    if (!newEventDue && !reminderDue) return { to, ok: true, skipped: 'THROTTLED' };
+    reminder = !newEventDue && reminderDue;
   }
-  const result = await sendLiveAccessAlert(orders, { env, fetchImpl });
+  const result = await sendLiveAccessAlert(orders, { env, fetchImpl, reminder });
   if (result.ok === true && store) {
     const updates = {};
     for (const order of orders) {
       const eventMs = eventTimeMs(order);
       if (Number.isFinite(eventMs)) updates[alertFingerprint(order)] = new Date(eventMs).toISOString();
     }
-    if (Object.keys(updates).length) await store.save(updates);
+    if (Object.keys(updates).length) await store.save(updates, at);
   }
-  return result;
+  return reminder ? { ...result, reminder: true } : result;
 }
 
 /**
@@ -370,11 +534,13 @@ export async function reconcileRefundedAccess({
   let queueEntries = entries;
   let queueSource = 'injected';
   let alertStateStore = null;
+  let queue = null;
   if (!Array.isArray(queueEntries)) {
     const loadedQueue = await loadFulfillmentQueueEntries({ env, queueFile, client });
     queueEntries = loadedQueue.entries;
     queueSource = loadedQueue.source;
     alertStateStore = loadedQueue.alertStateStore;
+    queue = loadedQueue.queue;
   }
 
   const loaded = await loadPayPalRefundAndDisputeReferences({ paypal, from, to: at });
@@ -383,11 +549,39 @@ export async function reconcileRefundedAccess({
     references: [...loaded.refunds, ...loaded.disputes],
     entries: queueEntries
   });
-  const alert = alertSupport && found.live_access.length
-    ? await maybeSendLiveAccessAlert(found.live_access, {
+
+  const autoRevoked = [];
+  const autoRevokeFailures = [];
+  const revokedFindings = new Set();
+  const revocable = queue
+    ? found.live_access.filter((order) => order.kind === 'refund' && order.order_id)
+    : [];
+  for (const order of revocable) {
+    const result = await revokeConfirmedRefund(order, { queue, at });
+    if (result.revoked) {
+      revokedFindings.add(alertFingerprint(order));
+      autoRevoked.push({
+        order_id: order.order_id,
+        refund_id: order.refund_id || null,
+        status: 'REFUNDED',
+        revoked_at: result.revoked_at,
+        changed: result.changed
+      });
+    } else {
+      autoRevokeFailures.push({
+        order_id: order.order_id,
+        refund_id: order.refund_id || null,
+        error: result.reason
+      });
+    }
+  }
+  const liveAccess = found.live_access.filter((order) => !revokedFindings.has(alertFingerprint(order)));
+  const alert = alertSupport && liveAccess.length
+    ? await maybeSendLiveAccessAlert(liveAccess, {
       env,
       fetchImpl,
-      store: alertStateStore
+      store: alertStateStore,
+      at
     })
     : null;
 
@@ -397,9 +591,13 @@ export async function reconcileRefundedAccess({
     queue: queueSource,
     scanned_refunds: loaded.refunds.length,
     scanned_disputes: loaded.disputes.length,
-    live_access_count: found.live_access.length,
-    live_access: found.live_access,
+    live_access_count: liveAccess.length,
+    live_access: liveAccess,
     already_revoked_count: found.already_revoked_count,
+    auto_revoked_count: autoRevoked.length,
+    auto_revoked: autoRevoked,
+    auto_revoke_failed_count: autoRevokeFailures.length,
+    auto_revoke_failures: autoRevokeFailures,
     alert,
     errors: loaded.errors
   };

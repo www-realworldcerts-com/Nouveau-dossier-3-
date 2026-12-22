@@ -179,7 +179,13 @@ test('reconcile-refunds exits 2, prints the order, and emails support when a dis
 
 test('reconcile-refunds exits 1 when the support alert cannot be sent', async (t) => {
   const stub = await startStub({
-    refunds: [refundDetail({ id: 'REF-LIVE', captureId: 'CAP-LIVE' })],
+    disputes: [{ dispute_id: 'PP-D-LIVE' }],
+    disputeDetails: {
+      'PP-D-LIVE': {
+        dispute_id: 'PP-D-LIVE',
+        disputed_transactions: [{ seller_transaction_id: 'CAP-LIVE' }]
+      }
+    },
     alertStatus: 500
   });
   t.after(() => stub.close());
@@ -199,11 +205,17 @@ test('reconcile-refunds exits 1 when the support alert cannot be sent', async (t
 
 test('reconcile-refunds throttles a repeated support alert for the same finding', async (t) => {
   const stub = await startStub({
-    refunds: [refundDetail({ id: 'REF-LIVE', captureId: 'CAP-LIVE' })]
+    disputes: [{ dispute_id: 'PP-D-LIVE' }],
+    disputeDetails: {
+      'PP-D-LIVE': {
+        dispute_id: 'PP-D-LIVE',
+        disputed_transactions: [{ seller_transaction_id: 'CAP-LIVE' }]
+      }
+    }
   });
   t.after(() => stub.close());
   const { dir, file } = tempQueue([
-    { order_id: 'ORD-LIVE', capture_id: 'CAP-LIVE', status: 'DELIVERED' }
+    { order_id: 'ORD-LIVE', capture_id: 'CAP-LIVE', status: 'DELIVERED', timestamp: '2026-12-20T09:00:00.000Z' }
   ]);
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 
@@ -217,6 +229,52 @@ test('reconcile-refunds throttles a repeated support alert for the same finding'
   assert.match(second.stdout, /LIVE ACCESS: 1/);
   assert.match(second.stdout, /support alert: throttled/);
   assert.equal(stub.requests.filter((request) => request.path === '/resend/emails').length, 1);
+});
+
+test('reconcile-refunds auto-revokes a confirmed refund and confirms the queue row is REFUNDED', async (t) => {
+  const stub = await startStub({
+    refunds: [refundDetail({ id: 'REF-AUTO', captureId: 'CAP-AUTO' })]
+  });
+  t.after(() => stub.close());
+  const { dir, file } = tempQueue([
+    { order_id: 'ORD-AUTO', capture_id: 'CAP-AUTO', status: 'DELIVERED' }
+  ]);
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const run = await runCli(['--queue', file], cliEnv(stub.baseUrl));
+
+  assert.equal(run.status, 0, run.stderr);
+  assert.match(run.stdout, /auto-revoked: 1 confirmed refund\(s\); queue row confirmed REFUNDED/);
+  assert.match(run.stdout, /no refunded order with live access\./);
+  assert.equal(stub.requests.some((request) => request.path === '/resend/emails'), false);
+  const entries = fs.readFileSync(file, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+  const latest = entries.at(-1);
+  assert.equal(latest.order_id, 'ORD-AUTO');
+  assert.equal(latest.status, 'REFUNDED');
+  assert.equal(latest.access_revoked, true);
+  assert.equal(latest.revoked_by, 'refund_reconciliation');
+});
+
+test('reconcile-refunds --resolve marks a finding resolved in the local state file', async (t) => {
+  const { dir, file } = tempQueue([
+    { order_id: 'ORD-LIVE', capture_id: 'CAP-LIVE', status: 'DELIVERED' }
+  ]);
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const stateFile = `${file}.alerts.json`;
+  fs.writeFileSync(stateFile, JSON.stringify({
+    'order:ORD-LIVE': {
+      last_event_at: '2026-12-20T09:00:00.000Z',
+      updated_at: new Date().toISOString(),
+      resolved_at: null
+    }
+  }, null, 2));
+
+  const run = await runCli(['--queue', file, '--resolve', 'order:ORD-LIVE'], cliEnv('http://127.0.0.1:1'));
+
+  assert.equal(run.status, 0, run.stderr);
+  assert.match(run.stdout, /Marked order:ORD-LIVE resolved/);
+  const state = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+  assert.ok(state['order:ORD-LIVE'].resolved_at);
 });
 
 test('reconcile-refunds exits 1 when the queue file is missing instead of reporting a clean scan', async () => {

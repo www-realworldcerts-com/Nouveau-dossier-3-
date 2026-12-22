@@ -10,6 +10,7 @@ import {
   findRefundedOrdersWithLiveAccess,
   loadFulfillmentQueueEntries,
   loadPayPalRefundAndDisputeReferences,
+  markRefundFindingResolved,
   reconcileRefundedAccess
 } from '../src/financial/refund-reconciliation.mjs';
 
@@ -226,7 +227,7 @@ test('a persistent live-access finding alerts once per event timestamp window', 
   const sent = [];
   const base = {
     paypal: fakePaypal({
-      refunds: [{ kind: 'refund', refund_id: 'REF-LIVE', reference_id: 'CAP-LIVE' }]
+      disputes: [{ kind: 'dispute', dispute_id: 'PP-D-PERSIST', reference_id: 'CAP-LIVE' }]
     }),
     queueFile,
     env: { RESEND_API_KEY: 're_test' },
@@ -260,6 +261,61 @@ test('a persistent live-access finding alerts once per event timestamp window', 
   assert.equal(sent.length, 2, 'a newer event timestamp past the cooldown alerts again');
 });
 
+test('an unresolved live-access finding reminds after the cooldown until marked resolved', async () => {
+  const queueFile = path.join(tempDir(), 'fulfillment_queue.log');
+  fs.writeFileSync(queueFile, JSON.stringify({
+    order_id: 'ORD-REMIND',
+    capture_id: 'CAP-REMIND',
+    status: 'DELIVERED',
+    timestamp: '2026-12-22T10:00:00.000Z'
+  }) + '\n');
+  const sent = [];
+  const base = {
+    paypal: fakePaypal({
+      disputes: [{ kind: 'dispute', dispute_id: 'PP-D-REMIND', reference_id: 'CAP-REMIND' }]
+    }),
+    queueFile,
+    env: { RESEND_API_KEY: 're_test' },
+    fetchImpl: async (url, init) => {
+      sent.push(JSON.parse(init.body));
+      return new Response(JSON.stringify({ id: `email-${sent.length}` }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+  };
+  const firstAt = new Date('2026-12-22T10:05:00Z');
+  const first = await reconcileRefundedAccess({ ...base, now: firstAt });
+  assert.equal(first.alert.ok, true);
+  assert.equal(first.alert.reminder, undefined);
+  assert.equal(sent.length, 1);
+
+  const early = await reconcileRefundedAccess({ ...base, now: new Date(firstAt.getTime() + 15 * 60 * 1000) });
+  assert.equal(early.alert.skipped, 'THROTTLED');
+  assert.equal(sent.length, 1);
+
+  const remindAt = new Date(firstAt.getTime() + 24 * 60 * 60 * 1000);
+  const reminder = await reconcileRefundedAccess({ ...base, now: remindAt });
+  assert.equal(reminder.live_access_count, 1);
+  assert.equal(reminder.alert.ok, true);
+  assert.equal(reminder.alert.reminder, true);
+  assert.equal(reminder.alert.skipped, undefined);
+  assert.equal(sent.length, 2);
+  assert.match(sent[1].subject, /ACTION REQUIRED \(REMINDER\)/);
+  assert.match(sent[1].text, /Reminder:/);
+  assert.match(sent[1].text, /order:ORD-REMIND/);
+
+  const resolved = await markRefundFindingResolved({
+    fingerprint: 'order:ORD-REMIND',
+    queueFile,
+    at: new Date(remindAt.getTime() + 60 * 1000)
+  });
+  assert.equal(resolved.fingerprint, 'order:ORD-REMIND');
+  const afterResolve = await reconcileRefundedAccess({
+    ...base,
+    now: new Date(remindAt.getTime() + 24 * 60 * 60 * 1000)
+  });
+  assert.equal(afterResolve.alert.skipped, 'THROTTLED');
+  assert.equal(sent.length, 2, 'a resolved finding does not remind again');
+});
+
 test('the alert throttle ignores a skewed workflow runner clock', async () => {
   const queueFile = path.join(tempDir(), 'fulfillment_queue.log');
   fs.writeFileSync(queueFile, JSON.stringify({
@@ -271,10 +327,10 @@ test('the alert throttle ignores a skewed workflow runner clock', async () => {
   const sent = [];
   const base = {
     paypal: fakePaypal({
-      refunds: [{ kind: 'refund', refund_id: 'REF-SKEW', reference_id: 'CAP-SKEW' }]
+      disputes: [{ kind: 'dispute', dispute_id: 'PP-D-SKEW', reference_id: 'CAP-SKEW' }]
     }),
     queueFile,
-    env: { RESEND_API_KEY: 're_test' },
+    env: { RESEND_API_KEY: 're_test', REFUND_RECONCILIATION_ALERT_COOLDOWN_MS: String(10 * 365 * 86400000) },
     fetchImpl: async (url, init) => {
       sent.push(JSON.parse(init.body));
       return new Response(JSON.stringify({ id: `email-${sent.length}` }), { status: 200, headers: { 'content-type': 'application/json' } });
@@ -290,6 +346,41 @@ test('the alert throttle ignores a skewed workflow runner clock', async () => {
   const behind = await reconcileRefundedAccess({ ...base, now: new Date('2020-01-01T00:00:00Z') });
   assert.equal(behind.alert.skipped, 'THROTTLED', 'a backward-jumped runner clock does not change the throttle');
   assert.equal(sent.length, 1);
+});
+
+test('confirmed refunds are revoked automatically and the queue row is read back as REFUNDED', async () => {
+  const queueFile = path.join(tempDir(), 'fulfillment_queue.log');
+  fs.writeFileSync(queueFile, JSON.stringify({
+    order_id: 'ORD-AUTO',
+    capture_id: 'CAP-AUTO',
+    status: 'DELIVERED',
+    timestamp: '2026-12-22T10:00:00.000Z'
+  }) + '\n');
+  const sent = [];
+  const report = await reconcileRefundedAccess({
+    paypal: fakePaypal({
+      refunds: [{ kind: 'refund', refund_id: 'REF-AUTO', reference_id: 'CAP-AUTO' }]
+    }),
+    queueFile,
+    env: { RESEND_API_KEY: 're_test' },
+    fetchImpl: async (url, init) => {
+      sent.push(JSON.parse(init.body));
+      return new Response(JSON.stringify({ id: 'email' }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+  });
+  assert.equal(report.live_access_count, 0);
+  assert.equal(report.auto_revoked_count, 1);
+  assert.equal(report.auto_revoke_failed_count, 0);
+  assert.equal(report.alert, null);
+  assert.equal(sent.length, 0, 'a confirmed refund needs no manual alert after revocation');
+  const entries = fs.readFileSync(queueFile, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+  const latest = entries.at(-1);
+  assert.equal(latest.order_id, 'ORD-AUTO');
+  assert.equal(latest.capture_id, 'CAP-AUTO');
+  assert.equal(latest.status, 'REFUNDED');
+  assert.equal(latest.access_revoked, true);
+  assert.equal(latest.revoked_by, 'refund_reconciliation');
+  assert.equal(latest.refund_id, 'REF-AUTO');
 });
 
 test('reconciliation stays quiet when every refunded order is already revoked', async () => {
@@ -320,7 +411,7 @@ test('reconciliation reads the local queue file when no DATABASE_URL selects Pos
 
   const report = await reconcileRefundedAccess({
     paypal: fakePaypal({
-      refunds: [{ kind: 'refund', refund_id: 'REF-FILE', reference_id: 'CAP-FILE' }]
+      disputes: [{ kind: 'dispute', dispute_id: 'PP-D-FILE', reference_id: 'CAP-FILE' }]
     }),
     env: {},
     queueFile,
@@ -331,18 +422,30 @@ test('reconciliation reads the local queue file when no DATABASE_URL selects Pos
   assert.equal(report.live_access[0].order_id, 'ORD-FILE');
 });
 
-test('reconciliation reads Postgres fulfillment_queue rows when selected', async () => {
+test('reconciliation revokes a confirmed refund in Postgres and confirms the row is REFUNDED', async () => {
+  let row = {
+    order_id: 'ORD-PG',
+    capture_id: 'CAP-PG',
+    status: 'DELIVERED',
+    payload: { order_id: 'ORD-PG', status: 'DELIVERED' }
+  };
   const client = {
-    async query(text) {
-      assert.match(String(text), /SELECT \* FROM fulfillment_queue/);
-      return {
-        rows: [{
-          order_id: 'ORD-PG',
-          capture_id: 'CAP-PG',
-          status: 'DELIVERED',
-          payload: { order_id: 'ORD-PG', status: 'DELIVERED' }
-        }]
-      };
+    async query(text, params = []) {
+      const sql = String(text).replace(/\s+/g, ' ').trim();
+      if (sql === 'SELECT * FROM fulfillment_queue ORDER BY created_at ASC') return { rows: [row] };
+      if (sql === 'SELECT * FROM fulfillment_queue WHERE order_id = $1') {
+        return { rows: params[0] === row.order_id ? [row] : [] };
+      }
+      if (sql.startsWith('INSERT INTO fulfillment_queue')) {
+        row = {
+          order_id: params[0],
+          capture_id: params[1],
+          status: params[2],
+          payload: JSON.parse(params[3])
+        };
+        return { rows: [] };
+      }
+      throw new Error(`unexpected query: ${sql}`);
     }
   };
   const report = await reconcileRefundedAccess({
@@ -354,8 +457,41 @@ test('reconciliation reads Postgres fulfillment_queue rows when selected', async
     alertSupport: false
   });
   assert.equal(report.queue, 'postgres:fulfillment_queue');
+  assert.equal(report.live_access_count, 0);
+  assert.equal(report.auto_revoked_count, 1);
+  assert.equal(report.auto_revoke_failed_count, 0);
+  assert.equal(row.status, 'REFUNDED');
+  assert.equal(row.payload.access_revoked, true);
+});
+
+test('a confirmed refund with an unconfirmed queue write stays a live-access finding', async () => {
+  const row = {
+    order_id: 'ORD-PG-DENY',
+    capture_id: 'CAP-PG-DENY',
+    status: 'DELIVERED',
+    payload: { order_id: 'ORD-PG-DENY', status: 'DELIVERED' }
+  };
+  const client = {
+    async query(text) {
+      const sql = String(text).replace(/\s+/g, ' ').trim();
+      if (sql.startsWith('SELECT * FROM fulfillment_queue')) return { rows: [row] };
+      if (sql.startsWith('INSERT INTO fulfillment_queue')) return { rows: [] };
+      throw new Error(`unexpected query: ${sql}`);
+    }
+  };
+  const report = await reconcileRefundedAccess({
+    paypal: fakePaypal({
+      refunds: [{ kind: 'refund', refund_id: 'REF-PG-DENY', reference_id: 'CAP-PG-DENY' }]
+    }),
+    env: { VERCEL: '1', DATABASE_URL: 'postgres://test' },
+    client,
+    alertSupport: false
+  });
   assert.equal(report.live_access_count, 1);
-  assert.equal(report.live_access[0].order_id, 'ORD-PG');
+  assert.equal(report.live_access[0].order_id, 'ORD-PG-DENY');
+  assert.equal(report.auto_revoked_count, 0);
+  assert.equal(report.auto_revoke_failed_count, 1);
+  assert.match(report.auto_revoke_failures[0].error, /expected REFUNDED/);
 });
 
 test('reconciliation creates a missing alert state table and throttles on the next run', async () => {
@@ -381,14 +517,21 @@ test('reconciliation creates a missing alert state table and throttles on the ne
         created = true;
         return { rows: [] };
       }
-      if (sql.startsWith('SELECT fingerprint, last_event_at FROM refund_reconciliation_state')) {
+      if (sql.startsWith('ALTER TABLE refund_reconciliation_state ADD COLUMN')) {
+        return { rows: [] };
+      }
+      if (sql.startsWith('SELECT fingerprint, last_event_at, updated_at, resolved_at, now() AS state_now FROM refund_reconciliation_state')) {
         if (!created) {
           const error = new Error('relation "refund_reconciliation_state" does not exist');
           error.code = '42P01';
           throw error;
         }
         return {
-          rows: [...state.entries()].map(([fingerprint, last_event_at]) => ({ fingerprint, last_event_at }))
+          rows: [...state.entries()].map(([fingerprint, row]) => ({
+            fingerprint,
+            ...row,
+            state_now: '2026-12-22T10:15:00.000Z'
+          }))
         };
       }
       if (sql.startsWith('INSERT INTO refund_reconciliation_state')) {
@@ -397,7 +540,11 @@ test('reconciliation creates a missing alert state table and throttles on the ne
           error.code = '42P01';
           throw error;
         }
-        state.set(params[0], params[1]);
+        state.set(params[0], {
+          last_event_at: params[1],
+          updated_at: '2026-12-22T10:00:00.000Z',
+          resolved_at: null
+        });
         return { rows: [] };
       }
       throw new Error(`unexpected query: ${sql}`);
@@ -406,7 +553,7 @@ test('reconciliation creates a missing alert state table and throttles on the ne
   const sent = [];
   const base = {
     paypal: fakePaypal({
-      refunds: [{ kind: 'refund', refund_id: 'REF-PG-LIVE', reference_id: 'CAP-PG-LIVE' }]
+      disputes: [{ kind: 'dispute', dispute_id: 'PP-D-PG-LIVE', reference_id: 'CAP-PG-LIVE' }]
     }),
     env: { VERCEL: '1', DATABASE_URL: 'postgres://test', RESEND_API_KEY: 're_test' },
     client,
@@ -435,15 +582,16 @@ test('reconciliation creates a missing alert state table and throttles on the ne
   assert.equal(sent.length, 1);
 });
 
-test('Postgres alert throttling requires the refund_reconciliation_state migration', async () => {
+test('Postgres alert throttling requires the refund_reconciliation_state migration schema', async () => {
+  const normalize = (sql) => String(sql).replace(/\s+/g, ' ').replace(/;\s*$/, '').trim();
   const migration = fs.readFileSync(
     new URL('../db/migrations/002_refund_reconciliation_state.up.sql', import.meta.url),
     'utf8'
   );
-  assert.match(migration, /CREATE TABLE IF NOT EXISTS refund_reconciliation_state/);
-  assert.match(migration, /fingerprint\s+text PRIMARY KEY/);
-  assert.match(migration, /last_event_at\s+timestamptz NOT NULL/);
+  const migrationTable = migration.match(/CREATE TABLE IF NOT EXISTS refund_reconciliation_state\s*\([\s\S]*?\)\s*;/)?.[0];
+  assert.ok(migrationTable, 'migration must define refund_reconciliation_state');
 
+  let createQuery = null;
   const client = {
     async query(text) {
       const sql = String(text).replace(/\s+/g, ' ').trim();
@@ -452,35 +600,111 @@ test('Postgres alert throttling requires the refund_reconciliation_state migrati
           rows: [{
             order_id: 'ORD-PG-MIGRATION',
             capture_id: 'CAP-PG-MIGRATION',
-            status: 'DELIVERED',
-            created_at: '2026-12-22T10:00:00Z',
-            payload: { order_id: 'ORD-PG-MIGRATION', status: 'DELIVERED', timestamp: '2026-12-22T10:00:00Z' }
+            status: 'DELIVERED'
           }]
         };
       }
       if (sql.startsWith('CREATE TABLE IF NOT EXISTS refund_reconciliation_state')) {
+        createQuery = sql;
         throw new Error('permission denied for schema public');
       }
       throw new Error(`unexpected query: ${sql}`);
     }
   };
-  const sent = [];
 
   await assert.rejects(
     () => reconcileRefundedAccess({
       paypal: fakePaypal({
-        refunds: [{ kind: 'refund', refund_id: 'REF-PG-MIGRATION', reference_id: 'CAP-PG-MIGRATION' }]
+        disputes: [{ kind: 'dispute', dispute_id: 'PP-D-PG-MIGRATION', reference_id: 'CAP-PG-MIGRATION' }]
       }),
       env: { VERCEL: '1', DATABASE_URL: 'postgres://test', RESEND_API_KEY: 're_test' },
       client,
-      fetchImpl: async (url, init) => {
-        sent.push(JSON.parse(init.body));
-        return new Response('{}', { status: 200 });
+      fetchImpl: async () => {
+        throw new Error('alert must not be sent before throttle state is stored');
       }
     }),
     /refund_reconciliation_state.*npm run db:migrate/
   );
-  assert.equal(sent.length, 0, 'no alert is sent before the throttle state can be stored');
+  assert.equal(normalize(createQuery), normalize(migrationTable), 'the fallback table DDL must match the migration');
+});
+
+test('Postgres reminders use database time and stop when a finding is resolved', async () => {
+  let dbNowMs = Date.parse('2026-12-22T10:05:00.000Z');
+  const state = new Map();
+  const client = {
+    async query(text, params = []) {
+      const sql = String(text).replace(/\s+/g, ' ').trim();
+      if (sql.startsWith('SELECT * FROM fulfillment_queue')) {
+        return {
+          rows: [{
+            order_id: 'ORD-PG-REMIND',
+            capture_id: 'CAP-PG-REMIND',
+            status: 'DELIVERED',
+            payload: { order_id: 'ORD-PG-REMIND', status: 'DELIVERED', timestamp: '2026-12-22T10:00:00.000Z' }
+          }]
+        };
+      }
+      if (sql.startsWith('CREATE TABLE IF NOT EXISTS refund_reconciliation_state')) return { rows: [] };
+      if (sql.startsWith('ALTER TABLE refund_reconciliation_state ADD COLUMN')) return { rows: [] };
+      if (sql.startsWith('SELECT fingerprint, last_event_at, updated_at, resolved_at, now() AS state_now FROM refund_reconciliation_state')) {
+        return {
+          rows: [...state.entries()].map(([fingerprint, row]) => ({
+            fingerprint,
+            ...row,
+            state_now: new Date(dbNowMs).toISOString()
+          }))
+        };
+      }
+      if (sql.startsWith('INSERT INTO refund_reconciliation_state')) {
+        state.set(params[0], {
+          last_event_at: params[1],
+          updated_at: new Date(dbNowMs).toISOString(),
+          resolved_at: null
+        });
+        return { rows: [] };
+      }
+      if (sql.startsWith('UPDATE refund_reconciliation_state SET resolved_at = now()')) {
+        const row = state.get(params[0]);
+        if (!row) return { rows: [] };
+        row.resolved_at = new Date(dbNowMs).toISOString();
+        return { rows: [{ fingerprint: params[0], resolved_at: row.resolved_at }] };
+      }
+      throw new Error(`unexpected query: ${sql}`);
+    }
+  };
+  const sent = [];
+  const env = { VERCEL: '1', DATABASE_URL: 'postgres://test', RESEND_API_KEY: 're_test' };
+  const base = {
+    paypal: fakePaypal({
+      disputes: [{ kind: 'dispute', dispute_id: 'PP-D-PG-REMIND', reference_id: 'CAP-PG-REMIND' }]
+    }),
+    env,
+    client,
+    fetchImpl: async (url, init) => {
+      sent.push(JSON.parse(init.body));
+      return new Response(JSON.stringify({ id: `email-${sent.length}` }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+  };
+  const runnerNow = new Date('2026-12-22T10:05:00Z');
+
+  const first = await reconcileRefundedAccess({ ...base, now: runnerNow });
+  assert.equal(first.alert.ok, true);
+  assert.equal(sent.length, 1);
+  const second = await reconcileRefundedAccess({ ...base, now: new Date(runnerNow.getTime() + 15 * 60 * 1000) });
+  assert.equal(second.alert.skipped, 'THROTTLED');
+  assert.equal(sent.length, 1);
+
+  dbNowMs += 24 * 60 * 60 * 1000;
+  const reminder = await reconcileRefundedAccess({ ...base, now: new Date(runnerNow.getTime() + 30 * 60 * 1000) });
+  assert.equal(reminder.alert.reminder, true, 'the database clock advances the reminder, not the runner clock');
+  assert.equal(sent.length, 2);
+
+  const resolved = await markRefundFindingResolved({ fingerprint: 'order:ORD-PG-REMIND', env, client });
+  assert.ok(resolved.resolved_at);
+  dbNowMs += 24 * 60 * 60 * 1000;
+  const afterResolve = await reconcileRefundedAccess({ ...base, now: new Date(runnerNow.getTime() + 45 * 60 * 1000) });
+  assert.equal(afterResolve.alert.skipped, 'THROTTLED');
+  assert.equal(sent.length, 2, 'a resolved finding does not remind again');
 });
 
 test('PayPal loaders fetch refund transactions and dispute details', async () => {

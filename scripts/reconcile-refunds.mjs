@@ -49,8 +49,8 @@ Options:
   --json               Machine-readable report
   --help               This help
 
-Exit codes: 0 clean, 2 refunded/disputed orders still have live access, 1 error
-or support alert failed.`;
+Exit codes: 0 clean, 2 live-access finding or missed/gap alert, 1 error or
+support alert failed.`;
 
 async function main() {
   const flags = parseArgs(process.argv.slice(2));
@@ -86,6 +86,15 @@ async function main() {
       `${report.live_access_count} refunded order(s) with live access (${report.alert.reason ?? 'unknown'}).\n`
     );
   }
+  const runHealth = report.run_health;
+  const runProblem = Boolean(runHealth && (runHealth.missed_run || runHealth.gap_exceeds_lookback));
+  const runAlertFailed = Boolean(runHealth?.alert && runHealth.alert.ok !== true);
+  if (runAlertFailed) {
+    process.stderr.write(
+      `FINDING REFUND_RECONCILIATION_RUN_ALERT_NOT_SENT [critical] Support was not emailed about ` +
+      `the reconciliation scan gap (${runHealth.alert.reason ?? 'unknown'}).\n`
+    );
+  }
 
   if (flags.json) {
     console.log(JSON.stringify(report, null, 2));
@@ -93,8 +102,18 @@ async function main() {
     console.log(`Refund reconciliation — ${report.at}`);
     console.log(`  queue: ${report.queue}`);
     console.log(`  scanned ${report.scanned_refunds} refund(s) and ${report.scanned_disputes} dispute transaction(s)`);
+    if (runProblem) {
+      const reasons = [];
+      if (runHealth.missed_run) reasons.push(`missed scheduled run (gap ${Math.round(runHealth.gap_ms / 60000)} minute(s), last success ${runHealth.last_success_at})`);
+      if (runHealth.gap_exceeds_lookback) reasons.push('gap exceeds lookback window');
+      console.log(`  RUN GAP: ${reasons.join('; ')}`);
+      const status = !runHealth.alert
+        ? 'disabled'
+        : runHealth.alert.ok ? 'sent' : `failed (${runHealth.alert.reason || 'unknown'})`;
+      console.log(`  schedule alert: ${status}`);
+    }
     if (report.auto_revoked_count) {
-      console.log(`  auto-revoked: ${report.auto_revoked_count} confirmed refund(s); queue row confirmed REFUNDED.`);
+      console.log(`  auto-revoked: ${report.auto_revoked_count} confirmed refund(s); queue row confirmed REFUNDED and access blocked.`);
     }
     for (const failure of report.auto_revoke_failures) {
       console.log(`  AUTO-REVOKE FAILED ${failure.order_id}: ${failure.error}`);
@@ -121,8 +140,8 @@ async function main() {
     }
   }
 
-  if (report.errors.length || alertFailed) process.exitCode = 1;
-  else if (report.live_access_count) process.exitCode = 2;
+  if (report.errors.length || alertFailed || runAlertFailed) process.exitCode = 1;
+  else if (report.live_access_count || runProblem) process.exitCode = 2;
 }
 
 main().catch((error) => {

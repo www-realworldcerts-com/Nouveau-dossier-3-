@@ -244,7 +244,7 @@ test('reconcile-refunds auto-revokes a confirmed refund and confirms the queue r
   const run = await runCli(['--queue', file], cliEnv(stub.baseUrl));
 
   assert.equal(run.status, 0, run.stderr);
-  assert.match(run.stdout, /auto-revoked: 1 confirmed refund\(s\); queue row confirmed REFUNDED/);
+  assert.match(run.stdout, /auto-revoked: 1 confirmed refund\(s\); queue row confirmed REFUNDED and access blocked/);
   assert.match(run.stdout, /no refunded order with live access\./);
   assert.equal(stub.requests.some((request) => request.path === '/resend/emails'), false);
   const entries = fs.readFileSync(file, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
@@ -253,6 +253,29 @@ test('reconcile-refunds auto-revokes a confirmed refund and confirms the queue r
   assert.equal(latest.status, 'REFUNDED');
   assert.equal(latest.access_revoked, true);
   assert.equal(latest.revoked_by, 'refund_reconciliation');
+});
+
+test('reconcile-refunds alerts support when the scheduled run was missed', async (t) => {
+  const stub = await startStub({});
+  t.after(() => stub.close());
+  const { dir, file } = tempQueue([]);
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const stateFile = `${file}.alerts.json`;
+  fs.writeFileSync(stateFile, JSON.stringify({
+    __last_success_at: new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString()
+  }));
+
+  const run = await runCli(['--queue', file], cliEnv(stub.baseUrl, {
+    REFUND_RECONCILIATION_MISSED_RUN_MS: '3600000'
+  }));
+
+  assert.equal(run.status, 2, run.stderr);
+  assert.match(run.stdout, /RUN GAP: missed scheduled run/);
+  assert.match(run.stdout, /schedule alert: sent/);
+  const emails = stub.requests.filter((request) => request.path === '/resend/emails');
+  assert.equal(emails.length, 1);
+  assert.match(emails[0].body.subject, /missed scheduled runs/);
+  assert.match(emails[0].body.text, /last success/);
 });
 
 test('reconcile-refunds --resolve marks a finding resolved in the local state file', async (t) => {

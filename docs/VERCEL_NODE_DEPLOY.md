@@ -288,13 +288,32 @@ A confirmed refund (`kind: refund`) that matches a fulfillment queue row is
 revoked automatically: the job appends a row with status `REFUNDED`,
 `access_revoked: true`, `revoked_by: refund_reconciliation`, `refund_id` and
 `revoked_at`, then reads the latest queue row back and checks that its status is
-`REFUNDED`. A verified revocation is listed under `auto_revoked` in the JSON
-report and the CLI prints
-`auto-revoked: <n> confirmed refund(s); queue row confirmed REFUNDED.` If the
-write fails or the read-back status is not `REFUNDED`, the finding stays in
-`live_access`, appears in `auto_revoke_failures`, and still triggers the support
-alert. Disputes and refund references with no queue row are not revoked
-automatically; they remain support alerts.
+`REFUNDED` and checks it with `isRevokedRecord`, the same revoked-status rule
+that `/access/<token>` uses through `isOrderRevoked`. A verified revocation
+is listed under `auto_revoked` with `access_blocked: true` in the JSON report,
+and the CLI prints
+`auto-revoked: <n> confirmed refund(s); queue row confirmed REFUNDED and access blocked.`
+If the write fails, the read-back status is not `REFUNDED`, or the access check
+still reports the order as not revoked, the finding stays in `live_access`,
+appears in `auto_revoke_failures`, and still triggers the support alert.
+Disputes and refund references with no queue row are not revoked automatically;
+they remain support alerts.
+
+The job stores the time of each successful scan (`last_success_at`) in
+`refund_reconciliation_runs` in Postgres (migration 004), or under
+`__last_success_at` in `<queue file>.alerts.json` for a local queue. On the next
+successful scan it alerts support when the gap since the last successful scan
+is longer than `REFUND_RECONCILIATION_MISSED_RUN_MS` (default 90 minutes), or
+longer than the lookback window (`--lookback-days`, default 30 days). The
+subject starts with `ACTION REQUIRED: refund reconciliation missed scheduled
+runs` or `ACTION REQUIRED: refund reconciliation scan gap exceeds lookback
+window`. The JSON report has `run_health` with `last_success_at`, `gap_ms`,
+`missed_run`, `gap_exceeds_lookback` and `alert`; the CLI prints `RUN GAP:` and
+`schedule alert: sent`. A failed gap alert is retried on the next run because
+`last_success_at` is updated only after the alert succeeds. A gap alert does
+not change the exit code `2` rule, and a failed alert exits `1` with
+`FINDING REFUND_RECONCILIATION_RUN_ALERT_NOT_SENT [critical]`. `--no-alert`
+reports a gap without emailing or updating the run state.
 
 The workflow step reads these secrets: `DATABASE_URL`, `PAYPAL_CLIENT_ID`,
 `PAYPAL_CLIENT_SECRET`, `PAYPAL_MODE`, `RESEND_API_KEY`,

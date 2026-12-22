@@ -26,7 +26,7 @@ const REVOCATION_EVENT_TYPES = new Set([
   'CUSTOMER.DISPUTE.CREATED'
 ]);
 
-function isRevokedRecord(entry) {
+export function isRevokedRecord(entry) {
   return String(entry?.status || '').trim().toUpperCase() === 'REFUNDED';
 }
 

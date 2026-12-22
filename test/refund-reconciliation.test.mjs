@@ -230,7 +230,7 @@ test('a persistent live-access finding alerts once per event timestamp window', 
       disputes: [{ kind: 'dispute', dispute_id: 'PP-D-PERSIST', reference_id: 'CAP-LIVE' }]
     }),
     queueFile,
-    env: { RESEND_API_KEY: 're_test' },
+    env: { RESEND_API_KEY: 're_test', REFUND_RECONCILIATION_MISSED_RUN_MS: String(10 * 365 * 86400000) },
     fetchImpl: async (url, init) => {
       sent.push(JSON.parse(init.body));
       return new Response(JSON.stringify({ id: `email-${sent.length}` }), { status: 200, headers: { 'content-type': 'application/json' } });
@@ -275,7 +275,7 @@ test('an unresolved live-access finding reminds after the cooldown until marked 
       disputes: [{ kind: 'dispute', dispute_id: 'PP-D-REMIND', reference_id: 'CAP-REMIND' }]
     }),
     queueFile,
-    env: { RESEND_API_KEY: 're_test' },
+    env: { RESEND_API_KEY: 're_test', REFUND_RECONCILIATION_MISSED_RUN_MS: String(10 * 365 * 86400000) },
     fetchImpl: async (url, init) => {
       sent.push(JSON.parse(init.body));
       return new Response(JSON.stringify({ id: `email-${sent.length}` }), { status: 200, headers: { 'content-type': 'application/json' } });
@@ -316,6 +316,52 @@ test('an unresolved live-access finding reminds after the cooldown until marked 
   assert.equal(sent.length, 2, 'a resolved finding does not remind again');
 });
 
+test('alerts support when a scheduled run is missed or the scan gap exceeds the lookback window', async () => {
+  const queueFile = path.join(tempDir(), 'fulfillment_queue.log');
+  fs.writeFileSync(queueFile, '');
+  const sent = [];
+  const base = {
+    paypal: fakePaypal({}),
+    queueFile,
+    env: { RESEND_API_KEY: 're_test', REFUND_RECONCILIATION_MISSED_RUN_MS: '3600000' },
+    fetchImpl: async (url, init) => {
+      sent.push(JSON.parse(init.body));
+      return new Response(JSON.stringify({ id: `email-${sent.length}` }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+  };
+  const t0 = new Date('2026-12-01T00:00:00Z');
+  const first = await reconcileRefundedAccess({ ...base, now: t0 });
+  assert.equal(first.run_health.last_success_at, null);
+  assert.equal(first.run_health.missed_run, false);
+  assert.equal(sent.length, 0);
+
+  const onTime = await reconcileRefundedAccess({ ...base, now: new Date(t0.getTime() + 15 * 60 * 1000) });
+  assert.equal(onTime.run_health.missed_run, false);
+  assert.equal(onTime.run_health.alert, null);
+  assert.equal(sent.length, 0);
+
+  const missed = await reconcileRefundedAccess({ ...base, now: new Date(t0.getTime() + 2 * 60 * 60 * 1000) });
+  assert.equal(missed.run_health.missed_run, true);
+  assert.equal(missed.run_health.gap_exceeds_lookback, false);
+  assert.equal(missed.run_health.alert.ok, true);
+  assert.equal(sent.length, 1);
+  assert.match(sent[0].subject, /missed scheduled runs/);
+  assert.match(sent[0].text, /last success/);
+
+  const recovered = await reconcileRefundedAccess({ ...base, now: new Date(t0.getTime() + 2 * 60 * 60 * 1000 + 15 * 60 * 1000) });
+  assert.equal(recovered.run_health.missed_run, false);
+  assert.equal(sent.length, 1);
+
+  const gapAt = new Date(t0.getTime() + 2 * 60 * 60 * 1000 + 15 * 60 * 1000 + 31 * 86400000);
+  const gap = await reconcileRefundedAccess({ ...base, now: gapAt });
+  assert.equal(gap.run_health.missed_run, true);
+  assert.equal(gap.run_health.gap_exceeds_lookback, true);
+  assert.equal(gap.run_health.alert.ok, true);
+  assert.equal(sent.length, 2);
+  assert.match(sent[1].subject, /lookback window/);
+  assert.match(sent[1].text, /30-day lookback window/);
+});
+
 test('the alert throttle ignores a skewed workflow runner clock', async () => {
   const queueFile = path.join(tempDir(), 'fulfillment_queue.log');
   fs.writeFileSync(queueFile, JSON.stringify({
@@ -330,7 +376,8 @@ test('the alert throttle ignores a skewed workflow runner clock', async () => {
       disputes: [{ kind: 'dispute', dispute_id: 'PP-D-SKEW', reference_id: 'CAP-SKEW' }]
     }),
     queueFile,
-    env: { RESEND_API_KEY: 're_test', REFUND_RECONCILIATION_ALERT_COOLDOWN_MS: String(10 * 365 * 86400000) },
+    lookbackDays: 36500,
+    env: { RESEND_API_KEY: 're_test', REFUND_RECONCILIATION_ALERT_COOLDOWN_MS: String(10 * 365 * 86400000), REFUND_RECONCILIATION_MISSED_RUN_MS: String(10 * 365 * 86400000) },
     fetchImpl: async (url, init) => {
       sent.push(JSON.parse(init.body));
       return new Response(JSON.stringify({ id: `email-${sent.length}` }), { status: 200, headers: { 'content-type': 'application/json' } });
@@ -371,6 +418,7 @@ test('confirmed refunds are revoked automatically and the queue row is read back
   assert.equal(report.live_access_count, 0);
   assert.equal(report.auto_revoked_count, 1);
   assert.equal(report.auto_revoke_failed_count, 0);
+  assert.equal(report.auto_revoked[0].access_blocked, true);
   assert.equal(report.alert, null);
   assert.equal(sent.length, 0, 'a confirmed refund needs no manual alert after revocation');
   const entries = fs.readFileSync(queueFile, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
@@ -445,6 +493,11 @@ test('reconciliation revokes a confirmed refund in Postgres and confirms the row
         };
         return { rows: [] };
       }
+      if (sql.startsWith('CREATE TABLE IF NOT EXISTS refund_reconciliation_state')) return { rows: [] };
+      if (sql.startsWith('ALTER TABLE refund_reconciliation_state ADD COLUMN')) return { rows: [] };
+      if (sql.startsWith('CREATE TABLE IF NOT EXISTS refund_reconciliation_runs')) return { rows: [] };
+      if (sql.startsWith('SELECT fingerprint, last_event_at')) return { rows: [] };
+      if (sql.startsWith('SELECT last_success_at FROM refund_reconciliation_runs')) return { rows: [] };
       throw new Error(`unexpected query: ${sql}`);
     }
   };
@@ -460,6 +513,7 @@ test('reconciliation revokes a confirmed refund in Postgres and confirms the row
   assert.equal(report.live_access_count, 0);
   assert.equal(report.auto_revoked_count, 1);
   assert.equal(report.auto_revoke_failed_count, 0);
+  assert.equal(report.auto_revoked[0].access_blocked, true);
   assert.equal(row.status, 'REFUNDED');
   assert.equal(row.payload.access_revoked, true);
 });
@@ -476,6 +530,11 @@ test('a confirmed refund with an unconfirmed queue write stays a live-access fin
       const sql = String(text).replace(/\s+/g, ' ').trim();
       if (sql.startsWith('SELECT * FROM fulfillment_queue')) return { rows: [row] };
       if (sql.startsWith('INSERT INTO fulfillment_queue')) return { rows: [] };
+      if (sql.startsWith('CREATE TABLE IF NOT EXISTS refund_reconciliation_state')) return { rows: [] };
+      if (sql.startsWith('ALTER TABLE refund_reconciliation_state ADD COLUMN')) return { rows: [] };
+      if (sql.startsWith('CREATE TABLE IF NOT EXISTS refund_reconciliation_runs')) return { rows: [] };
+      if (sql.startsWith('SELECT fingerprint, last_event_at')) return { rows: [] };
+      if (sql.startsWith('SELECT last_success_at FROM refund_reconciliation_runs')) return { rows: [] };
       throw new Error(`unexpected query: ${sql}`);
     }
   };
@@ -547,6 +606,9 @@ test('reconciliation creates a missing alert state table and throttles on the ne
         });
         return { rows: [] };
       }
+      if (sql.startsWith('CREATE TABLE IF NOT EXISTS refund_reconciliation_runs')) return { rows: [] };
+      if (sql.startsWith('SELECT last_success_at FROM refund_reconciliation_runs')) return { rows: [] };
+      if (sql.startsWith('INSERT INTO refund_reconciliation_runs')) return { rows: [] };
       throw new Error(`unexpected query: ${sql}`);
     }
   };
@@ -669,6 +731,9 @@ test('Postgres reminders use database time and stop when a finding is resolved',
         row.resolved_at = new Date(dbNowMs).toISOString();
         return { rows: [{ fingerprint: params[0], resolved_at: row.resolved_at }] };
       }
+      if (sql.startsWith('CREATE TABLE IF NOT EXISTS refund_reconciliation_runs')) return { rows: [] };
+      if (sql.startsWith('SELECT last_success_at FROM refund_reconciliation_runs')) return { rows: [] };
+      if (sql.startsWith('INSERT INTO refund_reconciliation_runs')) return { rows: [] };
       throw new Error(`unexpected query: ${sql}`);
     }
   };

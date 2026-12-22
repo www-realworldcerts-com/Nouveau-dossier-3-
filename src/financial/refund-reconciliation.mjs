@@ -9,6 +9,7 @@ import {
 } from '../real/fulfillment/PostgresFulfillmentQueue.mjs';
 import { readFulfillmentQueue } from '../real/fulfillment/paypal-reconciliation.mjs';
 import { DEFAULT_SUPPORT_EMAIL, sendResendEmail } from './fulfillment-service.mjs';
+import { isRevokedRecord } from './access-revocation.mjs';
 
 /**
  * Compare PayPal refunds and disputes with the fulfillment queue. A refunded
@@ -138,6 +139,8 @@ function fileFulfillmentQueue(file) {
   };
 }
 
+const FILE_RUN_STATE_KEY = '__last_success_at';
+
 function fileAlertStateStore(file) {
   const read = () => {
     if (!fs.existsSync(file)) return {};
@@ -157,6 +160,7 @@ function fileAlertStateStore(file) {
       const raw = read();
       const entries = {};
       for (const [fingerprint, value] of Object.entries(raw)) {
+        if (fingerprint === FILE_RUN_STATE_KEY) continue;
         if (typeof value === 'string') {
           entries[fingerprint] = { last_event_at: value, updated_at: value, resolved_at: null };
         } else if (value && typeof value === 'object') {
@@ -167,7 +171,8 @@ function fileAlertStateStore(file) {
           };
         }
       }
-      return { entries, now: at.toISOString() };
+      const lastSuccessAt = typeof raw[FILE_RUN_STATE_KEY] === 'string' ? raw[FILE_RUN_STATE_KEY] : null;
+      return { entries, now: at.toISOString(), lastSuccessAt };
     },
     async save(updates, at = new Date()) {
       const raw = read();
@@ -176,6 +181,12 @@ function fileAlertStateStore(file) {
         raw[fingerprint] = { last_event_at: eventAt, updated_at: stamp, resolved_at: null };
       }
       write(raw);
+    },
+    async saveRun(at = new Date()) {
+      const raw = read();
+      raw[FILE_RUN_STATE_KEY] = at.toISOString();
+      write(raw);
+      return raw[FILE_RUN_STATE_KEY];
     },
     async markResolved(fingerprint, at = new Date()) {
       const raw = read();
@@ -200,6 +211,12 @@ const CREATE_ALERT_STATE_TABLE = `CREATE TABLE IF NOT EXISTS refund_reconciliati
   updated_at    timestamptz NOT NULL DEFAULT now()
 )`;
 const ADD_ALERT_STATE_RESOLVED_COLUMN = 'ALTER TABLE refund_reconciliation_state ADD COLUMN IF NOT EXISTS resolved_at timestamptz';
+const CREATE_RUN_STATE_TABLE = `CREATE TABLE IF NOT EXISTS refund_reconciliation_runs (
+  job text PRIMARY KEY,
+  last_success_at timestamptz NOT NULL,
+  updated_at timestamptz NOT NULL DEFAULT now()
+)`;
+const RUN_JOB = 'refund_reconciliation';
 
 function postgresAlertStateStore(pg) {
   let ready = null;
@@ -208,6 +225,7 @@ function postgresAlertStateStore(pg) {
       ready = (async () => {
         await pg.query(CREATE_ALERT_STATE_TABLE);
         await pg.query(ADD_ALERT_STATE_RESOLVED_COLUMN);
+        await pg.query(CREATE_RUN_STATE_TABLE);
       })().catch((error) => {
         ready = null;
         throw new Error(`could not create or update refund_reconciliation_state table (${error?.message ?? error}). Run npm run db:migrate with a database owner.`);
@@ -231,7 +249,14 @@ function postgresAlertStateStore(pg) {
         };
         if (row.state_now) stateNow = new Date(row.state_now).toISOString();
       }
-      return { entries, now: stateNow || at.toISOString() };
+      const runResult = await pg.query(
+        'SELECT last_success_at FROM refund_reconciliation_runs WHERE job = $1',
+        [RUN_JOB]
+      );
+      const lastSuccessAt = runResult?.rows?.[0]?.last_success_at
+        ? new Date(runResult.rows[0].last_success_at).toISOString()
+        : null;
+      return { entries, now: stateNow || at.toISOString(), lastSuccessAt };
     },
     async save(updates) {
       await ensureTable();
@@ -246,6 +271,19 @@ function postgresAlertStateStore(pg) {
           [fingerprint, eventAt]
         );
       }
+    },
+    async saveRun(at = new Date()) {
+      await ensureTable();
+      const stamp = at.toISOString();
+      await pg.query(
+        `INSERT INTO refund_reconciliation_runs (job, last_success_at)
+         VALUES ($1, $2::timestamptz)
+         ON CONFLICT (job) DO UPDATE SET
+           last_success_at = EXCLUDED.last_success_at,
+           updated_at = now()`,
+        [RUN_JOB, stamp]
+      );
+      return stamp;
     },
     async markResolved(fingerprint) {
       await ensureTable();
@@ -394,29 +432,32 @@ async function revokeConfirmedRefund(order, { queue, at }) {
   for (let attempt = 1; attempt <= 2; attempt += 1) {
     try {
       const existing = await queue.latest(orderId);
-      if (String(existing?.status || '').trim().toUpperCase() === 'REFUNDED') {
-        return { revoked: true, changed: false, revoked_at: existing.revoked_at || at.toISOString() };
+      const alreadyRefunded = isRevokedRecord(existing);
+      const revokedAt = existing?.revoked_at || at.toISOString();
+      if (!alreadyRefunded) {
+        await queue.append({
+          ...(existing ?? {}),
+          order_id: orderId,
+          capture_id: existing?.capture_id ?? order.capture_id ?? null,
+          status: 'REFUNDED',
+          access_revoked: true,
+          revoked_at: revokedAt,
+          revoked_by: 'refund_reconciliation',
+          reason: 'paypal_refund',
+          refund_id: order.refund_id || null,
+          timestamp: revokedAt
+        });
       }
-      const revokedAt = at.toISOString();
-      const record = {
-        ...(existing ?? {}),
-        order_id: orderId,
-        capture_id: existing?.capture_id ?? order.capture_id ?? null,
-        status: 'REFUNDED',
-        access_revoked: true,
-        revoked_at: revokedAt,
-        revoked_by: 'refund_reconciliation',
-        reason: 'paypal_refund',
-        refund_id: order.refund_id || null,
-        timestamp: revokedAt
-      };
-      await queue.append(record);
       const confirmed = await queue.latest(orderId);
-      const status = String(confirmed?.status || '').trim().toUpperCase();
-      if (status !== 'REFUNDED') {
-        throw new Error(`queue row status after revoke is ${status || 'missing'}, expected REFUNDED`);
+      if (!isRevokedRecord(confirmed)) {
+        throw new Error(`queue row status after revoke is ${confirmed?.status || 'missing'}, expected REFUNDED`);
       }
-      return { revoked: true, changed: true, revoked_at: revokedAt };
+      return {
+        revoked: true,
+        changed: !alreadyRefunded,
+        access_blocked: true,
+        revoked_at: confirmed?.revoked_at || revokedAt
+      };
     } catch (error) {
       lastError = error;
     }
@@ -425,6 +466,7 @@ async function revokeConfirmedRefund(order, { queue, at }) {
 }
 
 const DEFAULT_ALERT_COOLDOWN_MS = 24 * 60 * 60 * 1000;
+const DEFAULT_MISSED_RUN_MS = 90 * 60 * 1000;
 
 function supportAddress(env) {
   return env.FULFILLMENT_SUPPORT_EMAIL || DEFAULT_SUPPORT_EMAIL;
@@ -437,6 +479,57 @@ function alertFingerprint(order) {
 function alertCooldownMs(env) {
   const ms = Number(env.REFUND_RECONCILIATION_ALERT_COOLDOWN_MS);
   return Number.isFinite(ms) && ms >= 0 ? ms : DEFAULT_ALERT_COOLDOWN_MS;
+}
+
+function missedRunMs(env) {
+  const ms = Number(env.REFUND_RECONCILIATION_MISSED_RUN_MS);
+  return Number.isFinite(ms) && ms >= 0 ? ms : DEFAULT_MISSED_RUN_MS;
+}
+
+function assessRunHealth({ lastSuccessAt, at, lookbackDays, env }) {
+  const previousMs = Date.parse(lastSuccessAt || '');
+  const gapMs = Number.isFinite(previousMs) ? at.getTime() - previousMs : null;
+  const lookbackMs = Number(lookbackDays) * 86400000;
+  return {
+    last_success_at: lastSuccessAt || null,
+    gap_ms: gapMs,
+    missed_run: gapMs !== null && gapMs > missedRunMs(env),
+    gap_exceeds_lookback: gapMs !== null && Number.isFinite(lookbackMs) && lookbackMs >= 0 && gapMs > lookbackMs
+  };
+}
+
+function formatGap(ms) {
+  const minutes = Math.max(0, Math.round(ms / 60000));
+  if (minutes < 60) return `${minutes} minute${minutes === 1 ? '' : 's'}`;
+  const hours = Math.round(minutes / 60);
+  if (hours < 48) return `${hours} hour${hours === 1 ? '' : 's'}`;
+  return `${Math.round(hours / 24)} days`;
+}
+
+async function sendRunHealthAlert(runHealth, { env = process.env, fetchImpl = globalThis.fetch, lookbackDays = 30 } = {}) {
+  const reasons = [];
+  if (runHealth.missed_run) {
+    reasons.push(`No scheduled refund reconciliation run succeeded for ${formatGap(runHealth.gap_ms)} (last success: ${runHealth.last_success_at}).`);
+  }
+  if (runHealth.gap_exceeds_lookback) {
+    reasons.push(`The gap is longer than the ${lookbackDays}-day lookback window, so some refunds or disputes were not scanned.`);
+  }
+  const subject = `ACTION REQUIRED: refund reconciliation ${runHealth.gap_exceeds_lookback ? 'scan gap exceeds lookback window' : 'missed scheduled runs'}`;
+  const text = [
+    'The scheduled PayPal refund reconciliation detected a coverage gap.',
+    ...reasons,
+    'Check the Swarm Tick schedule and recent workflow runs. For a gap longer than the lookback window, run the reconciliation with a larger --lookback-days value to cover the missing period.'
+  ].join('\n\n');
+  const to = supportAddress(env);
+  const result = await sendResendEmail(
+    { to, subject, text },
+    {
+      fetchImpl,
+      apiKey: env.RESEND_API_KEY || '',
+      from: env.FULFILLMENT_FROM_EMAIL || 'billing@realworldcerts.com'
+    }
+  );
+  return { to, ...result };
 }
 
 async function sendLiveAccessAlert(orders, { env = process.env, fetchImpl = globalThis.fetch, reminder = false } = {}) {
@@ -475,11 +568,11 @@ function eventTimeMs(order) {
   return Date.parse(order.event_at || '');
 }
 
-async function maybeSendLiveAccessAlert(orders, { env, fetchImpl, store, at }) {
+async function maybeSendLiveAccessAlert(orders, { env, fetchImpl, store, at, loadedState = null }) {
   const to = supportAddress(env);
   let reminder = false;
   if (store) {
-    const loaded = await store.load(at);
+    const loaded = loadedState || await store.load(at);
     const state = loaded?.entries ?? {};
     const stateNowMs = Date.parse(loaded?.now || '') || at.getTime();
     const cooldownMs = alertCooldownMs(env);
@@ -542,6 +635,7 @@ export async function reconcileRefundedAccess({
     alertStateStore = loadedQueue.alertStateStore;
     queue = loadedQueue.queue;
   }
+  const alertState = alertStateStore ? await alertStateStore.load(at) : null;
 
   const loaded = await loadPayPalRefundAndDisputeReferences({ paypal, from, to: at });
 
@@ -564,6 +658,7 @@ export async function reconcileRefundedAccess({
         order_id: order.order_id,
         refund_id: order.refund_id || null,
         status: 'REFUNDED',
+        access_blocked: result.access_blocked,
         revoked_at: result.revoked_at,
         changed: result.changed
       });
@@ -581,9 +676,28 @@ export async function reconcileRefundedAccess({
       env,
       fetchImpl,
       store: alertStateStore,
-      at
+      at,
+      loadedState: alertState
     })
     : null;
+
+  const runHealth = assessRunHealth({
+    lastSuccessAt: alertState?.lastSuccessAt || null,
+    at,
+    lookbackDays,
+    env
+  });
+  runHealth.alert = null;
+  if (alertSupport && alertStateStore && !loaded.errors.length) {
+    const gapProblem = runHealth.missed_run || runHealth.gap_exceeds_lookback;
+    if (gapProblem) {
+      const runAlert = await sendRunHealthAlert(runHealth, { env, fetchImpl, lookbackDays });
+      runHealth.alert = runAlert;
+      if (runAlert.ok === true) await alertStateStore.saveRun(at);
+    } else {
+      await alertStateStore.saveRun(at);
+    }
+  }
 
   return {
     at: at.toISOString(),
@@ -599,6 +713,7 @@ export async function reconcileRefundedAccess({
     auto_revoke_failed_count: autoRevokeFailures.length,
     auto_revoke_failures: autoRevokeFailures,
     alert,
+    run_health: runHealth,
     errors: loaded.errors
   };
 }

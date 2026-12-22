@@ -1,0 +1,293 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+
+import {
+  extractPayPalDisputes,
+  extractPayPalRefundTransactions,
+  findRefundedOrdersWithLiveAccess,
+  loadPayPalRefundAndDisputeReferences,
+  reconcileRefundedAccess
+} from '../src/financial/refund-reconciliation.mjs';
+
+const tempDirs = [];
+function tempDir() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'refund-reconcile-'));
+  tempDirs.push(dir);
+  return dir;
+}
+test.after(() => {
+  for (const dir of tempDirs) fs.rmSync(dir, { recursive: true, force: true });
+});
+
+function transactionsResponse() {
+  return {
+    transaction_details: [
+      {
+        transaction_info: {
+          transaction_id: 'REFUND-1',
+          transaction_status: 'S',
+          transaction_event_code: 'T1107',
+          paypal_reference_id: 'CAP-1',
+          paypal_reference_id_type: 'TXN',
+          transaction_amount: { value: '-19.00', currency_code: 'USD' }
+        }
+      },
+      {
+        transaction_info: {
+          transaction_id: 'PAYMENT-1',
+          transaction_status: 'S',
+          transaction_event_code: 'T0006',
+          paypal_reference_id: 'ORD-1',
+          paypal_reference_id_type: 'ODR',
+          transaction_amount: { value: '19.00', currency_code: 'USD' }
+        }
+      },
+      {
+        transaction_info: {
+          transaction_id: 'REFUND-FAILED',
+          transaction_status: 'D',
+          transaction_event_code: 'T1107',
+          paypal_reference_id: 'CAP-2',
+          paypal_reference_id_type: 'TXN',
+          transaction_amount: { value: '-19.00', currency_code: 'USD' }
+        }
+      }
+    ]
+  };
+}
+
+test('refund extraction keeps successful refund rows and their capture reference', () => {
+  const refunds = extractPayPalRefundTransactions(transactionsResponse());
+  assert.equal(refunds.length, 1);
+  assert.equal(refunds[0].kind, 'refund');
+  assert.equal(refunds[0].refund_id, 'REFUND-1');
+  assert.equal(refunds[0].reference_id, 'CAP-1');
+});
+
+test('dispute extraction covers every transaction a dispute names', () => {
+  const disputes = extractPayPalDisputes([
+    {
+      dispute_id: 'PP-D-1',
+      disputed_transactions: [
+        { seller_transaction_id: 'CAP-1' },
+        { seller_transaction_id: 'CAP-2' }
+      ]
+    },
+    {
+      dispute_id: 'PP-D-2',
+      disputed_transactions: [{ seller_transaction_id: 'CAP-3' }]
+    }
+  ]);
+  assert.equal(disputes.length, 3);
+  assert.deepEqual(disputes.map((row) => row.reference_id), ['CAP-1', 'CAP-2', 'CAP-3']);
+  assert.ok(disputes.every((row) => row.kind === 'dispute'));
+});
+
+function fakePaypal({ refunds = [], disputes = [] } = {}) {
+  return {
+    searchTransactions: async () => ({
+      transaction_details: refunds.map((refund) => ({
+        transaction_info: {
+          transaction_id: refund.refund_id,
+          transaction_status: 'S',
+          transaction_event_code: 'T1107',
+          paypal_reference_id: refund.reference_id
+        }
+      }))
+    }),
+    listDisputes: async () => ({
+      items: disputes.map((dispute) => ({ dispute_id: dispute.dispute_id }))
+    }),
+    getDispute: async (id) => ({
+      dispute_id: id,
+      disputed_transactions: disputes
+        .filter((dispute) => dispute.dispute_id === id)
+        .map((dispute) => ({ seller_transaction_id: dispute.reference_id }))
+    })
+  };
+}
+
+test('refunded orders are matched by capture and order id, and only live rows are flagged', () => {
+  const entries = [
+    { order_id: 'ORD-LIVE', capture_id: 'CAP-LIVE', status: 'DELIVERED' },
+    { order_id: 'ORD-REVOKED', capture_id: 'CAP-REVOKED', status: 'REFUNDED', access_revoked: true },
+    { order_id: 'ORD-ORDER-REF', capture_id: 'CAP-ORDER-REF', status: 'PENDING_EMAIL' }
+  ];
+  const result = findRefundedOrdersWithLiveAccess({
+    references: [
+      { kind: 'refund', refund_id: 'REF-1', reference_id: 'CAP-LIVE' },
+      { kind: 'refund', refund_id: 'REF-1B', reference_id: 'CAP-LIVE' },
+      { kind: 'refund', refund_id: 'REF-2', reference_id: 'CAP-REVOKED' },
+      { kind: 'dispute', dispute_id: 'PP-D-1', reference_id: 'ORD-ORDER-REF' },
+      { kind: 'refund', refund_id: 'REF-UNKNOWN', reference_id: 'CAP-NOPE' }
+    ],
+    entries
+  });
+  assert.deepEqual(result.live_access.map((row) => row.order_id).sort(), ['ORD-LIVE', 'ORD-ORDER-REF']);
+  assert.equal(result.already_revoked_count, 1);
+  assert.equal(result.unmatched.length, 1);
+  assert.equal(result.unmatched[0].reason, 'ORDER_NOT_FOUND');
+});
+
+test('reconciliation emails support when a refunded order still has live access', async () => {
+  const sent = [];
+  const report = await reconcileRefundedAccess({
+    paypal: fakePaypal({
+      refunds: [{ kind: 'refund', refund_id: 'REF-LIVE', reference_id: 'CAP-LIVE' }]
+    }),
+    entries: [{ order_id: 'ORD-LIVE', capture_id: 'CAP-LIVE', status: 'DELIVERED' }],
+    env: { RESEND_API_KEY: 're_test', FULFILLMENT_FROM_EMAIL: 'billing@realworldcerts.com', FULFILLMENT_SUPPORT_EMAIL: 'support@realworldcerts.com' },
+    fetchImpl: async (url, init) => {
+      assert.equal(url, 'https://api.resend.com/emails');
+      sent.push(JSON.parse(init.body));
+      return new Response(JSON.stringify({ id: 'email-1' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      });
+    }
+  });
+
+  assert.equal(report.live_access_count, 1);
+  assert.equal(report.alert.ok, true);
+  assert.equal(report.alert.to, 'support@realworldcerts.com');
+  assert.equal(sent.length, 1);
+  assert.deepEqual(sent[0].to, ['support@realworldcerts.com']);
+  assert.match(sent[0].subject, /ACTION REQUIRED/);
+  assert.match(sent[0].subject, /live access/);
+  assert.match(sent[0].text, /ORD-LIVE/);
+  assert.match(sent[0].text, /CAP-LIVE/);
+  assert.match(sent[0].text, /REF-LIVE/);
+  assert.match(sent[0].text, /status REFUNDED/);
+  assert.match(sent[0].text, /access_revoked true/);
+  assert.match(sent[0].text, /confirm \/access returns 410/);
+});
+
+test('reconciliation alerts support for a disputed order whose access is still live', async () => {
+  const sent = [];
+  const report = await reconcileRefundedAccess({
+    paypal: fakePaypal({
+      disputes: [{ kind: 'dispute', dispute_id: 'PP-D-LIVE', reference_id: 'CAP-DISPUTE' }]
+    }),
+    entries: [{ order_id: 'ORD-DISPUTE', capture_id: 'CAP-DISPUTE', status: 'PENDING_EMAIL' }],
+    env: { RESEND_API_KEY: 're_test' },
+    fetchImpl: async (url, init) => {
+      sent.push(JSON.parse(init.body));
+      return new Response(JSON.stringify({ id: 'email-2' }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+  });
+  assert.equal(report.live_access_count, 1);
+  assert.match(sent[0].text, /PP-D-LIVE/);
+  assert.match(sent[0].text, /dispute/);
+});
+
+test('reconciliation stays quiet when every refunded order is already revoked', async () => {
+  const sent = [];
+  const report = await reconcileRefundedAccess({
+    paypal: fakePaypal({
+      refunds: [{ kind: 'refund', refund_id: 'REF-REVOKED', reference_id: 'CAP-REVOKED' }]
+    }),
+    entries: [{ order_id: 'ORD-REVOKED', capture_id: 'CAP-REVOKED', status: 'REFUNDED', access_revoked: true }],
+    env: { RESEND_API_KEY: 're_test' },
+    fetchImpl: async (url, init) => {
+      sent.push(JSON.parse(init.body));
+      return new Response(JSON.stringify({ id: 'email' }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+  });
+  assert.equal(report.live_access_count, 0);
+  assert.equal(report.already_revoked_count, 1);
+  assert.equal(report.alert, null);
+  assert.equal(sent.length, 0);
+});
+
+test('reconciliation reads the local queue file when no DATABASE_URL selects Postgres', async () => {
+  const queueFile = path.join(tempDir(), 'fulfillment_queue.log');
+  fs.writeFileSync(queueFile, [
+    JSON.stringify({ order_id: 'ORD-FILE', capture_id: 'CAP-FILE', status: 'DELIVERED' }),
+    JSON.stringify({ order_id: 'ORD-OTHER', capture_id: 'CAP-OTHER', status: 'REFUNDED' })
+  ].join('\n') + '\n');
+
+  const report = await reconcileRefundedAccess({
+    paypal: fakePaypal({
+      refunds: [{ kind: 'refund', refund_id: 'REF-FILE', reference_id: 'CAP-FILE' }]
+    }),
+    env: {},
+    queueFile,
+    alertSupport: false
+  });
+  assert.equal(report.queue, `file:${queueFile}`);
+  assert.equal(report.live_access_count, 1);
+  assert.equal(report.live_access[0].order_id, 'ORD-FILE');
+});
+
+test('reconciliation reads Postgres fulfillment_queue rows when selected', async () => {
+  const client = {
+    async query(text) {
+      assert.match(String(text), /SELECT \* FROM fulfillment_queue/);
+      return {
+        rows: [{
+          order_id: 'ORD-PG',
+          capture_id: 'CAP-PG',
+          status: 'DELIVERED',
+          payload: { order_id: 'ORD-PG', status: 'DELIVERED' }
+        }]
+      };
+    }
+  };
+  const report = await reconcileRefundedAccess({
+    paypal: fakePaypal({
+      refunds: [{ kind: 'refund', refund_id: 'REF-PG', reference_id: 'CAP-PG' }]
+    }),
+    env: { VERCEL: '1', DATABASE_URL: 'postgres://test' },
+    client,
+    alertSupport: false
+  });
+  assert.equal(report.queue, 'postgres:fulfillment_queue');
+  assert.equal(report.live_access_count, 1);
+  assert.equal(report.live_access[0].order_id, 'ORD-PG');
+});
+
+test('PayPal loaders fetch refund transactions and dispute details', async () => {
+  const calls = [];
+  const loaded = await loadPayPalRefundAndDisputeReferences({
+    paypal: {
+      searchTransactions: async (args) => {
+        calls.push(['searchTransactions', args]);
+        return transactionsResponse();
+      },
+      listDisputes: async (args) => {
+        calls.push(['listDisputes', args]);
+        return { items: [{ dispute_id: 'PP-D-1' }] };
+      },
+      getDispute: async (id) => {
+        calls.push(['getDispute', id]);
+        return { dispute_id: id, disputed_transactions: [{ seller_transaction_id: 'CAP-D-1' }] };
+      }
+    },
+    from: new Date('2026-11-01T00:00:00Z'),
+    to: new Date('2026-12-01T00:00:00Z')
+  });
+  assert.equal(loaded.refunds.length, 1);
+  assert.equal(loaded.disputes.length, 1);
+  assert.equal(loaded.disputes[0].reference_id, 'CAP-D-1');
+  assert.equal(loaded.errors.length, 0);
+  assert.equal(calls[0][0], 'searchTransactions');
+  assert.equal(calls[1][0], 'listDisputes');
+  assert.equal(calls[2][0], 'getDispute');
+});
+
+test('a failed PayPal source is reported as an error, not a clean result', async () => {
+  const loaded = await loadPayPalRefundAndDisputeReferences({
+    paypal: {
+      searchTransactions: async () => { throw new Error('reporting down'); },
+      listDisputes: async () => ({ items: [] })
+    },
+    from: new Date('2026-11-01T00:00:00Z'),
+    to: new Date('2026-12-01T00:00:00Z')
+  });
+  assert.equal(loaded.errors.length, 1);
+  assert.equal(loaded.errors[0].source, 'refunds');
+  assert.match(loaded.errors[0].error, /reporting down/);
+});

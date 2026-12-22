@@ -1,0 +1,103 @@
+#!/usr/bin/env node
+import '../src/load-env.mjs';
+
+import {
+  getPayPalDisputeDetails,
+  listPayPalDisputes,
+  searchTransactions
+} from '../src/paypal-api.mjs';
+import { reconcileRefundedAccess } from '../src/financial/refund-reconciliation.mjs';
+
+/**
+ * Scheduled refund/dispute access reconciliation.
+ *
+ * Reads PayPal refunds and disputes for the window, compares them with the
+ * latest fulfillment_queue row, and emails support when a refunded order still
+ * answers /access/<token>. Exit codes: 0 clean, 2 live-access findings, 1 error
+ * or a support alert that could not be sent.
+ */
+
+function parseArgs(argv) {
+  const flags = {};
+  for (let i = 0; i < argv.length; i += 1) {
+    const token = argv[i];
+    if (!token.startsWith('--')) continue;
+    const key = token.slice(2);
+    const next = argv[i + 1];
+    if (next === undefined || next.startsWith('--')) flags[key] = true;
+    else {
+      flags[key] = next;
+      i += 1;
+    }
+  }
+  return flags;
+}
+
+const HELP = `Reconcile PayPal refunds and disputes with the fulfillment queue.
+
+Usage:
+  node scripts/reconcile-refunds.mjs [options]
+
+Options:
+  --lookback-days <n>  Days of PayPal history to scan (default 30)
+  --queue <file>       Fulfillment queue file (default $FULFILLMENT_QUEUE_FILE or Postgres on Vercel)
+  --no-alert           Do not email support; only report
+  --json               Machine-readable report
+  --help               This help
+
+Exit codes: 0 clean, 2 refunded/disputed orders still have live access, 1 error
+or support alert failed.`;
+
+async function main() {
+  const flags = parseArgs(process.argv.slice(2));
+  if (flags.help) return console.log(HELP);
+
+  const report = await reconcileRefundedAccess({
+    paypal: {
+      searchTransactions,
+      listDisputes: listPayPalDisputes,
+      getDispute: getPayPalDisputeDetails
+    },
+    queueFile: typeof flags.queue === 'string' ? flags.queue : null,
+    lookbackDays: Number(flags['lookback-days'] || 30),
+    alertSupport: !flags['no-alert']
+  });
+
+  const alertFailed = Boolean(report.alert && report.alert.ok !== true);
+  if (alertFailed) {
+    process.stderr.write(
+      `FINDING REFUND_RECONCILIATION_ALERT_NOT_SENT [critical] Support was not emailed about ` +
+      `${report.live_access_count} refunded order(s) with live access (${report.alert.reason ?? 'unknown'}).\n`
+    );
+  }
+
+  if (flags.json) {
+    console.log(JSON.stringify(report, null, 2));
+  } else {
+    console.log(`Refund reconciliation — ${report.at}`);
+    console.log(`  queue: ${report.queue}`);
+    console.log(`  scanned ${report.scanned_refunds} refund(s) and ${report.scanned_disputes} dispute transaction(s)`);
+    if (!report.live_access_count) {
+      console.log('  no refunded order with live access.');
+    } else {
+      console.log(`  LIVE ACCESS: ${report.live_access_count}`);
+      for (const order of report.live_access) {
+        console.log(`    ${order.order_id} — ${order.status || 'unknown'} — ${order.kind} ${order.refund_id || order.dispute_id || ''}`.trim());
+      }
+      if (report.alert) console.log(`  support alert: ${report.alert.ok ? 'sent' : `failed (${report.alert.reason || 'unknown'})`}`);
+      else console.log('  support alert: disabled');
+    }
+    for (const error of report.errors) {
+      console.log(`  ERROR ${error.source}: ${error.error}${error.dispute_id ? ` (${error.dispute_id})` : ''}`);
+    }
+    if (report.unmatched_count) console.log(`  unmatched PayPal references: ${report.unmatched_count}`);
+  }
+
+  if (report.errors.length || alertFailed) process.exitCode = 1;
+  else if (report.live_access_count) process.exitCode = 2;
+}
+
+main().catch((error) => {
+  console.error(`reconcile-refunds: ${error.message}`);
+  process.exit(1);
+});

@@ -10,7 +10,20 @@ import test from 'node:test';
  */
 const HEALTH_PROBE = String.raw`
 import { setPostgresPoolFactory } from './src/data/postgres-store.mjs';
-setPostgresPoolFactory(async () => ({ query: async () => ({ rows: [] }) }));
+const fakeMode = process.env.FAKE_PG_MODE || 'ok';
+setPostgresPoolFactory(async () => {
+  if (fakeMode === 'connect_error') throw new Error('connect ECONNREFUSED');
+  return {
+    query: async (sql) => {
+      if (fakeMode === 'missing_table' && /fulfillment_queue/.test(String(sql))) {
+        const error = new Error('relation "fulfillment_queue" does not exist');
+        error.code = '42P01';
+        throw error;
+      }
+      return { rows: [] };
+    }
+  };
+});
 const { default: handler } = await import('./api/index.mjs');
 
 function call(url) {
@@ -37,7 +50,7 @@ const health = await call('/health');
 process.stdout.write('RESULT ' + JSON.stringify(health) + '\n');
 `;
 
-const CONTROLLED = ['DATABASE_URL', 'VERCEL', 'AWS_LAMBDA_FUNCTION_NAME', 'NETLIFY', 'FULFILLMENT_QUEUE_FILE'];
+const CONTROLLED = ['DATABASE_URL', 'VERCEL', 'AWS_LAMBDA_FUNCTION_NAME', 'NETLIFY', 'FULFILLMENT_QUEUE_FILE', 'FAKE_PG_MODE'];
 
 function health(envOverrides = {}) {
   const env = { ...process.env, PAYPAL_WEBHOOK_ID: 'WH-TEST-123' };
@@ -66,6 +79,8 @@ test('a Vercel deployment with Postgres reports the Postgres backend for the que
   assert.equal(storage.durable, true);
   assert.equal(storage.runtime, 'vercel');
   assert.equal(storage.database_url_configured, true);
+  assert.equal(storage.postgres_connected, true);
+  assert.equal(storage.queue_table_present, true);
   assert.equal(storage.store, 'postgres:fulfillment_queue');
   assert.deepEqual(storage.warnings, []);
 });
@@ -110,4 +125,38 @@ test('a development host reports the local file backend', () => {
   assert.equal(storage.runtime, null);
   assert.equal(storage.queue_file, '/tmp/dev-queue.log');
   assert.deepEqual(storage.warnings, []);
+});
+
+test('/health reports a bad Postgres connection string', () => {
+  const body = health({
+    VERCEL: '1',
+    DATABASE_URL: 'postgres://bad-host/db',
+    FAKE_PG_MODE: 'connect_error'
+  });
+
+  const storage = body.fulfillment_storage;
+  assert.equal(storage.database_url_configured, true);
+  assert.equal(storage.postgres_connected, false);
+  assert.equal(storage.queue_table_present, null);
+  assert.equal(storage.durable, false);
+  assert.equal(body.storage_readiness.ready, false);
+  assert.equal(body.storage_readiness.reason, 'STORAGE_CHECK_FAILED');
+  assert.ok(storage.warnings.some((w) => w.code === 'fulfillment_storage_unreachable'));
+});
+
+test('/health reports a missing fulfillment_queue table', () => {
+  const body = health({
+    VERCEL: '1',
+    DATABASE_URL: 'postgres://fake/db',
+    FAKE_PG_MODE: 'missing_table'
+  });
+
+  const storage = body.fulfillment_storage;
+  assert.equal(storage.postgres_connected, true);
+  assert.equal(storage.queue_table_present, false);
+  assert.equal(storage.durable, false);
+  assert.equal(body.storage_readiness.reason, 'STORAGE_TABLES_MISSING');
+  assert.ok(storage.warnings.some((w) => w.code === 'fulfillment_queue_table_missing'));
+  assert.match(storage.warnings.find((w) => w.code === 'fulfillment_queue_table_missing').error, /npm run db:migrate/);
+  assert.equal(body.storage_readiness.ready, false);
 });

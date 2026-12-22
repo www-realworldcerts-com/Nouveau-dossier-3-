@@ -1,0 +1,217 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+
+const CLI = path.join(process.cwd(), 'scripts', 'reconcile-refunds.mjs');
+
+async function startStub({
+  refunds = [],
+  disputes = [],
+  disputeDetails = {},
+  refundError = null,
+  alertStatus = 200
+} = {}) {
+  const requests = [];
+  const server = http.createServer((req, res) => {
+    let raw = '';
+    req.on('data', (chunk) => { raw += chunk; });
+    req.on('end', () => {
+      const url = new URL(req.url, 'http://localhost');
+      let body = null;
+      if (url.pathname === '/resend/emails' && raw) {
+        try { body = JSON.parse(raw); } catch {}
+      }
+      requests.push({ method: req.method, path: url.pathname, body });
+      const send = (status, payload) => {
+        res.writeHead(status, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(payload));
+      };
+      if (url.pathname === '/v1/oauth2/token') {
+        return send(200, { access_token: 'token', expires_in: 3600 });
+      }
+      if (url.pathname === '/v1/reporting/transactions') {
+        if (refundError) {
+          return send(refundError.status, {
+            name: refundError.name,
+            message: 'reporting down',
+            debug_id: 'dbg123'
+          });
+        }
+        return send(200, { transaction_details: refunds });
+      }
+      if (url.pathname === '/v1/customer/disputes') {
+        return send(200, { items: disputes });
+      }
+      if (url.pathname.startsWith('/v1/customer/disputes/')) {
+        const id = decodeURIComponent(url.pathname.slice('/v1/customer/disputes/'.length));
+        if (disputeDetails[id]) return send(200, disputeDetails[id]);
+        return send(404, { name: 'RESOURCE_NOT_FOUND' });
+      }
+      if (url.pathname === '/resend/emails') {
+        return send(alertStatus, alertStatus === 200 ? { id: 'email-1' } : { message: 'alert down' });
+      }
+      return send(404, { name: 'NOT_FOUND' });
+    });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  return {
+    baseUrl: `http://127.0.0.1:${port}`,
+    requests,
+    close: () => new Promise((resolve) => server.close(resolve))
+  };
+}
+
+function refundDetail({ id, captureId }) {
+  return {
+    transaction_info: {
+      transaction_id: id,
+      transaction_status: 'S',
+      transaction_event_code: 'T1107',
+      paypal_reference_id: captureId,
+      transaction_amount: { value: '-19.00', currency_code: 'USD' }
+    }
+  };
+}
+
+function tempQueue(entries) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'reconcile-cli-'));
+  const file = path.join(dir, 'fulfillment_queue.log');
+  fs.writeFileSync(file, entries.map((entry) => JSON.stringify(entry)).join('\n') + '\n');
+  return { dir, file };
+}
+
+function cliEnv(baseUrl, overrides = {}) {
+  const env = { ...process.env };
+  for (const name of ['DATABASE_URL', 'VERCEL', 'AWS_LAMBDA_FUNCTION_NAME', 'NETLIFY', 'FULFILLMENT_QUEUE_FILE']) {
+    delete env[name];
+  }
+  return {
+    ...env,
+    PAYPAL_API_BASE_URL: baseUrl,
+    PAYPAL_CLIENT_ID: 'test-client',
+    PAYPAL_CLIENT_SECRET: 'test-secret',
+    PAYPAL_MODE: 'sandbox',
+    SWARM_LIVE: 'false',
+    PAYPAL_HTTP_RETRY_ATTEMPTS: '1',
+    RESEND_API_BASE_URL: `${baseUrl}/resend`,
+    RESEND_API_KEY: 're_test',
+    FULFILLMENT_FROM_EMAIL: 'billing@realworldcerts.com',
+    FULFILLMENT_SUPPORT_EMAIL: 'support@realworldcerts.com',
+    ...overrides
+  };
+}
+
+function runCli(args, env) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [CLI, ...args], {
+      cwd: process.cwd(),
+      env,
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', (chunk) => { stdout += chunk; });
+    child.stderr.on('data', (chunk) => { stderr += chunk; });
+    child.on('error', reject);
+    child.on('close', (status) => resolve({ status, stdout, stderr }));
+  });
+}
+
+test('reconcile-refunds exits 0 and reports a clean scan when every refund is revoked', async (t) => {
+  const stub = await startStub({
+    refunds: [refundDetail({ id: 'REF-CLEAN', captureId: 'CAP-CLEAN' })]
+  });
+  t.after(() => stub.close());
+  const { dir, file } = tempQueue([
+    { order_id: 'ORD-CLEAN', capture_id: 'CAP-CLEAN', status: 'REFUNDED' }
+  ]);
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const run = await runCli(['--queue', file], cliEnv(stub.baseUrl));
+
+  assert.equal(run.status, 0, run.stderr);
+  assert.match(run.stdout, /Refund reconciliation/);
+  assert.ok(run.stdout.includes(`queue: file:${file}`), run.stdout);
+  assert.match(run.stdout, /scanned 1 refund\(s\) and 0 dispute transaction\(s\)/);
+  assert.match(run.stdout, /no refunded order with live access\./);
+  assert.equal(stub.requests.some((request) => request.path === '/resend/emails'), false);
+});
+
+test('reconcile-refunds exits 2, prints the order, and emails support when a disputed order still has live access', async (t) => {
+  const stub = await startStub({
+    disputes: [{ dispute_id: 'PP-D-LIVE' }],
+    disputeDetails: {
+      'PP-D-LIVE': {
+        dispute_id: 'PP-D-LIVE',
+        disputed_transactions: [{ seller_transaction_id: 'CAP-LIVE' }]
+      }
+    }
+  });
+  t.after(() => stub.close());
+  const { dir, file } = tempQueue([
+    { order_id: 'ORD-LIVE', capture_id: 'CAP-LIVE', status: 'DELIVERED' }
+  ]);
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const run = await runCli(['--queue', file], cliEnv(stub.baseUrl));
+
+  assert.equal(run.status, 2, run.stderr);
+  assert.match(run.stdout, /scanned 0 refund\(s\) and 1 dispute transaction\(s\)/);
+  assert.match(run.stdout, /LIVE ACCESS: 1/);
+  assert.ok(run.stdout.includes('ORD-LIVE — DELIVERED — dispute PP-D-LIVE'), run.stdout);
+  assert.match(run.stdout, /support alert: sent/);
+
+  const emails = stub.requests.filter((request) => request.path === '/resend/emails');
+  assert.equal(emails.length, 1);
+  assert.deepEqual(emails[0].body.to, ['support@realworldcerts.com']);
+  assert.match(emails[0].body.subject, /ACTION REQUIRED/);
+  assert.match(emails[0].body.text, /ORD-LIVE/);
+  assert.match(emails[0].body.text, /PP-D-LIVE/);
+});
+
+test('reconcile-refunds exits 1 when the support alert cannot be sent', async (t) => {
+  const stub = await startStub({
+    refunds: [refundDetail({ id: 'REF-LIVE', captureId: 'CAP-LIVE' })],
+    alertStatus: 500
+  });
+  t.after(() => stub.close());
+  const { dir, file } = tempQueue([
+    { order_id: 'ORD-LIVE', capture_id: 'CAP-LIVE', status: 'DELIVERED' }
+  ]);
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const run = await runCli(['--queue', file], cliEnv(stub.baseUrl));
+
+  assert.equal(run.status, 1, run.stderr);
+  assert.match(run.stdout, /LIVE ACCESS: 1/);
+  assert.match(run.stdout, /support alert: failed \(EMAIL_HTTP_500\)/);
+  assert.match(run.stderr, /FINDING REFUND_RECONCILIATION_ALERT_NOT_SENT \[critical\]/);
+  assert.equal(stub.requests.filter((request) => request.path === '/resend/emails').length, 1);
+});
+
+test('reconcile-refunds exits 1 and prints the PayPal source error', async (t) => {
+  const stub = await startStub({
+    refundError: { status: 400, name: 'INVALID_REQUEST' }
+  });
+  t.after(() => stub.close());
+  const { dir, file } = tempQueue([
+    { order_id: 'ORD-ANY', capture_id: 'CAP-ANY', status: 'DELIVERED' }
+  ]);
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const run = await runCli(['--queue', file], cliEnv(stub.baseUrl));
+
+  assert.equal(run.status, 1, run.stderr);
+  assert.match(run.stdout, /scanned 0 refund\(s\) and 0 dispute transaction\(s\)/);
+  assert.match(run.stdout, /no refunded order with live access\./);
+  assert.match(run.stdout, /ERROR refunds: PayPal request failed \(400\) GET \/v1\/reporting\/transactions/);
+  assert.match(run.stdout, /INVALID_REQUEST/);
+  assert.equal(stub.requests.some((request) => request.path === '/resend/emails'), false);
+});

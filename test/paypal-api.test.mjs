@@ -9,7 +9,9 @@ delete process.env.PAYPAL_MODE;
 const {
     getPayPalAccessToken,
     paypalRequest,
-    clearPayPalTokenCache
+    clearPayPalTokenCache,
+    listPayPalDisputes,
+    getPayPalDisputeDetails
 } = await import('../src/paypal-api.mjs');
 
 function response({ ok, status, body, headers = {} }) {
@@ -153,6 +155,68 @@ test('a per-request timeout and attempt limit bound one call', async () => {
         );
         assert.equal(apiCalls, 2, 'the per-call attempt limit is honoured');
         assert.ok(Date.now() - started < 5000, 'two one-second attempts stay inside the budget');
+    } finally {
+        restore();
+    }
+});
+
+test('listPayPalDisputes asks for the dispute window and page size', async () => {
+    clearPayPalTokenCache();
+    const calls = [];
+    const restore = installFetch(async (url, options = {}) => {
+        calls.push({ url: String(url), options });
+        if (String(url).includes('/v1/oauth2/token')) {
+            return response({ ok: true, status: 200, body: { access_token: 'token', expires_in: 3600 } });
+        }
+        if (String(url).includes('/v1/customer/disputes')) {
+            return response({
+                ok: true,
+                status: 200,
+                body: { items: [{ dispute_id: 'PP-D-1' }] },
+                headers: { 'content-type': 'application/json' }
+            });
+        }
+        throw new Error(`unexpected fetch: ${url}`);
+    });
+    try {
+        const result = await listPayPalDisputes({ startTime: '2026-12-01T00:00:00.000Z' });
+        assert.deepEqual(result, { items: [{ dispute_id: 'PP-D-1' }] });
+        const call = calls.find((entry) => entry.url.includes('/v1/customer/disputes'));
+        assert.ok(call, 'the disputes endpoint is called');
+        const url = new URL(call.url);
+        assert.equal(url.pathname, '/v1/customer/disputes');
+        assert.equal(url.searchParams.get('start_time'), '2026-12-01T00:00:00.000Z');
+        assert.equal(url.searchParams.get('page_size'), '100');
+        assert.equal(call.options.method, 'GET');
+        assert.equal(call.options.headers.Authorization, 'Bearer token');
+    } finally {
+        restore();
+    }
+});
+
+test('getPayPalDisputeDetails encodes the dispute id and rejects an empty id', async () => {
+    clearPayPalTokenCache();
+    const urls = [];
+    const restore = installFetch(async (url) => {
+        urls.push(String(url));
+        if (String(url).includes('/v1/oauth2/token')) {
+            return response({ ok: true, status: 200, body: { access_token: 'token', expires_in: 3600 } });
+        }
+        return response({
+            ok: true,
+            status: 200,
+            body: { dispute_id: 'PP-D/1 2', disputed_transactions: [{ seller_transaction_id: 'CAP-1' }] },
+            headers: { 'content-type': 'application/json' }
+        });
+    });
+    try {
+        await assert.rejects(() => getPayPalDisputeDetails('   '), /Missing PayPal dispute id/);
+        const details = await getPayPalDisputeDetails('PP-D/1 2');
+        assert.equal(details.dispute_id, 'PP-D/1 2');
+        assert.ok(
+            urls.some((url) => url.endsWith('/v1/customer/disputes/PP-D%2F1%202')),
+            `the dispute id must be URL-encoded: ${urls.join(', ')}`
+        );
     } finally {
         restore();
     }

@@ -40,6 +40,7 @@
     "resilience": "node scripts/silent-failure.mjs",
     "redress": "node scripts/silent-failure.mjs redress",
     "reconcile:paypal": "node scripts/reconcile-paypal.mjs",
+    "reconcile:refunds": "node scripts/reconcile-refunds.mjs",
     "fulfillment:drain": "node scripts/drain-fulfillment.mjs",
     "audit:revenue-proofs": "node scripts/revenue-proof-audit.mjs",
     "ledger:quarantine": "node scripts/quarantine-unverified-revenue.mjs",

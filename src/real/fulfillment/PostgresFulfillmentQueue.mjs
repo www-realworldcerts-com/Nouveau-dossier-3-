@@ -30,11 +30,23 @@ export function usesPostgresFulfillmentQueue(env = process.env) {
 /**
  * What `/health` reports about the store that holds the fulfillment queue and
  * the access revocation rows. Both live in the same place, so one report shows
- * both. A serverless deployment without `DATABASE_URL` cannot store either, and
- * this makes that misconfiguration visible instead of failing only on the first
- * paid order or refund.
+ * both. The Postgres probe reuses the readiness check that `/health` already
+ * ran, so the endpoint does not query the database twice for the same answer.
  */
-export function fulfillmentStorageReport(env = process.env) {
+function postgresProbeFromReadiness(readiness) {
+  if (readiness?.reason === 'STORAGE_CHECK_FAILED') {
+    return { connected: false, tablePresent: null };
+  }
+  if (!readiness || readiness.reason === 'DATABASE_URL_NOT_CONFIGURED') {
+    return { connected: null, tablePresent: null };
+  }
+  return {
+    connected: true,
+    tablePresent: !(Array.isArray(readiness.missing) ? readiness.missing : []).includes('fulfillment_queue')
+  };
+}
+
+export function fulfillmentStorageReport(env = process.env, readiness = null) {
   const runtime = detectServerlessRuntime(env);
   const runtimeLabel = runtime ? (RUNTIME_LABELS[runtime] || runtime) : null;
   const databaseUrlConfigured = Boolean(postgresUrlFromEnv(env));
@@ -42,10 +54,25 @@ export function fulfillmentStorageReport(env = process.env) {
   const usePostgres = usesPostgresFulfillmentQueue(env);
   const backend = usePostgres ? 'postgres' : 'file';
   const warnings = [];
+  const { connected: postgresConnected, tablePresent: queueTablePresent } =
+    postgresProbeFromReadiness(readiness);
+
   if (usePostgres && !databaseUrlConfigured) {
     warnings.push({
       code: 'fulfillment_storage_unconfigured',
       error: `DATABASE_URL is not set: the fulfillment queue and access revocation cannot be stored on ${runtimeLabel || 'this host'} without Postgres, so paid orders cannot be fulfilled and refunds cannot be revoked.`
+    });
+  }
+  if (usePostgres && postgresConnected === false) {
+    warnings.push({
+      code: 'fulfillment_storage_unreachable',
+      error: 'Postgres is not reachable (see storage_readiness): the fulfillment queue and access revocation cannot be stored, so paid orders cannot be fulfilled and refunds cannot be revoked.'
+    });
+  }
+  if (usePostgres && queueTablePresent === false) {
+    warnings.push({
+      code: 'fulfillment_queue_table_missing',
+      error: 'The fulfillment_queue table is missing from Postgres: run npm run db:migrate before taking paid orders so fulfillment and access revocation can be stored.'
     });
   }
   if (usePostgres && queueFileConfigured) {
@@ -57,10 +84,12 @@ export function fulfillmentStorageReport(env = process.env) {
   return {
     fulfillment_queue_backend: backend,
     access_revocation_backend: backend,
-    durable: usePostgres && databaseUrlConfigured,
+    durable: usePostgres && databaseUrlConfigured && postgresConnected === true && queueTablePresent === true,
     store: usePostgres ? 'postgres:fulfillment_queue' : `file:${fulfillmentQueueFile(env)}`,
     runtime,
     database_url_configured: databaseUrlConfigured,
+    postgres_connected: postgresConnected,
+    queue_table_present: queueTablePresent,
     queue_file_configured: queueFileConfigured,
     queue_file_ignored: usePostgres && queueFileConfigured,
     queue_file: usePostgres ? null : fulfillmentQueueFile(env),
@@ -114,6 +143,11 @@ export function createPostgresFulfillmentQueue({ client }) {
     async latest(orderId) {
       const result = await query('SELECT * FROM fulfillment_queue WHERE order_id = $1', [String(orderId)]);
       return result?.rows?.[0] ? rowToEntry(result.rows[0]) : null;
+    },
+
+    async all() {
+      const result = await query('SELECT * FROM fulfillment_queue ORDER BY created_at ASC');
+      return (result?.rows ?? []).map(rowToEntry);
     },
 
     async undelivered() {

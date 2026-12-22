@@ -336,6 +336,22 @@ export async function searchTransactions({ startDate, endDate, transactionId, fi
   return paypalRequest(`/v1/reporting/transactions?${params.toString()}`, { token });
 }
 
+export async function listPayPalDisputes({ startTime, pageSize = 100 } = {}) {
+  const token = await getPayPalAccessToken();
+  const params = new URLSearchParams();
+  if (startTime) params.append('start_time', startTime);
+  if (pageSize) params.append('page_size', String(pageSize));
+  const query = params.toString();
+  return paypalRequest(`/v1/customer/disputes${query ? `?${query}` : ''}`, { token });
+}
+
+export async function getPayPalDisputeDetails(disputeId) {
+  const id = String(disputeId ?? '').trim();
+  if (!id) throw new Error('Missing PayPal dispute id');
+  const token = await getPayPalAccessToken();
+  return paypalRequest(`/v1/customer/disputes/${encodeURIComponent(id)}`, { token });
+}
+
 export async function getPayPalBalance() {
   const token = await getPayPalAccessToken();
   // https://developer.paypal.com/docs/api/reporting/v1/#balances_get

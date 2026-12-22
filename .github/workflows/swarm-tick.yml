@@ -116,6 +116,23 @@ jobs:
           fi
           node scripts/silent-failure.mjs "${args[@]}"
 
+      - name: Refund and dispute access reconciliation
+        id: refunds
+        continue-on-error: true
+        # A verified refund or dispute webhook can fail to write the REFUNDED
+        # row. This scheduled pass compares PayPal's own refunds and disputes
+        # with fulfillment_queue and emails support about any order whose
+        # /access/<token> link still works.
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          PAYPAL_CLIENT_ID: ${{ secrets.PAYPAL_CLIENT_ID }}
+          PAYPAL_CLIENT_SECRET: ${{ secrets.PAYPAL_CLIENT_SECRET }}
+          PAYPAL_MODE: ${{ secrets.PAYPAL_MODE }}
+          RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
+          FULFILLMENT_FROM_EMAIL: ${{ secrets.FULFILLMENT_FROM_EMAIL }}
+          FULFILLMENT_SUPPORT_EMAIL: ${{ secrets.FULFILLMENT_SUPPORT_EMAIL }}
+        run: node scripts/reconcile-refunds.mjs
+
       - name: Fail the run on any failed step
         # continue-on-error keeps the later steps running but hides the failure
         # from the job result. This step reads the outcome of each one and fails
@@ -128,6 +145,7 @@ jobs:
           TICK: ${{ steps.tick.outcome }}
           VERIFY: ${{ steps.verify.outcome }}
           SENTINEL: ${{ steps.sentinel.outcome }}
+          REFUNDS: ${{ steps.refunds.outcome }}
         run: |
           failed=()
           [ "$DOCTOR" = failure ] && failed+=("Preflight (doctor)")
@@ -135,6 +153,7 @@ jobs:
           [ "$TICK" = failure ] && failed+=("Tick")
           [ "$VERIFY" = failure ] && failed+=("Verify the loop is alive")
           [ "$SENTINEL" = failure ] && failed+=("Silent-failure sentinel")
+          [ "$REFUNDS" = failure ] && failed+=("Refund and dispute access reconciliation")
           if [ ${#failed[@]} -gt 0 ]; then
             names=""
             for name in "${failed[@]}"; do names="${names:+$names, }$name"; done

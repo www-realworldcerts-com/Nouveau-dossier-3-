@@ -1773,7 +1773,7 @@ if (args.check === true || args["config-check"] === true) {
         // Where the fulfillment queue and the REFUNDED revocation rows live.
         // A serverless deployment without Postgres fails on the first paid
         // order or refund, so show the backend and any misconfiguration here.
-        fulfillment_storage: fulfillmentStorageReport(),
+        fulfillment_storage: fulfillmentStorageReport(process.env, storageReadiness),
         startupConfigError
       });
       return;

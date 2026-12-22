@@ -267,6 +267,54 @@ When a refund succeeds:
    `FINDING ACCESS_REVOCATION_ALERT_NOT_SENT [critical]`; revoke and notify the
    buyer by hand.
 
+### Scheduled refund and dispute reconciliation
+
+A verified refund or dispute webhook can fail to write the `REFUNDED` row.
+The `Swarm Tick` workflow (`.github/workflows/swarm-tick.yml`) runs
+`node scripts/reconcile-refunds.mjs` every 15 minutes as a second check. Run
+it by hand with `npm run reconcile:refunds`.
+
+The job reads PayPal refunds, reversals and chargebacks from transaction
+search, and each PayPal dispute from the disputes API, for the last 30 days
+(`--lookback-days <n>` changes this). It compares them with the fulfillment
+queue: Postgres `fulfillment_queue` through `DATABASE_URL` on Vercel, or the
+queue file through `FULFILLMENT_QUEUE_FILE` or `--queue <file>` in local
+development. A refunded or disputed order whose latest queue row is not
+`REFUNDED` is a live-access finding, because `/access/<token>` may still
+answer `200`. One order is reported once even when PayPal shows several
+refunds for it.
+
+The workflow step reads these secrets: `DATABASE_URL`, `PAYPAL_CLIENT_ID`,
+`PAYPAL_CLIENT_SECRET`, `PAYPAL_MODE`, `RESEND_API_KEY`,
+`FULFILLMENT_FROM_EMAIL`, and `FULFILLMENT_SUPPORT_EMAIL`.
+
+When there is at least one live-access finding, the job sends a support alert
+through Resend to `FULFILLMENT_SUPPORT_EMAIL` (default
+`billing@realworldcerts.com`) from `FULFILLMENT_FROM_EMAIL`. The subject starts
+with `ACTION REQUIRED:` and the text lists each order, its capture, the refund
+or dispute id and the status, plus the manual steps: set status `REFUNDED` and
+`access_revoked true` in the fulfillment queue, then confirm `/access` returns
+`410`. `--no-alert` reports the findings without sending email. `--json`
+prints the full report.
+
+Exit codes:
+
+- `0` — no live-access finding, no PayPal read error, and no failed support
+  alert.
+- `2` — at least one refunded or disputed order still has live access. The alert
+  was sent, or sending was disabled with `--no-alert`. The workflow treats this
+  as a failed step and fails the run.
+- `1` — a PayPal source read failed, the job could not load the fulfillment
+  queue (for example Postgres is unreachable or `DATABASE_URL` is missing), or
+  the support alert could not be sent. An alert failure also writes
+  `FINDING REFUND_RECONCILIATION_ALERT_NOT_SENT [critical]` to stderr.
+
+The workflow step uses `continue-on-error` so later steps still run. The
+final step fails the run and names `Refund and dispute access reconciliation`
+when the step exits non-zero. When the alert email failed, revoke the listed
+orders and contact support by hand; see the manual support step above for the
+downloaded pass.
+
 Required for live checkout: `PAYPAL_ENABLE_ORDER_CREATE=true`, `SWARM_LIVE=true`,
 `NO_PLATFORM_WALLET=true`, `PAYPAL_MODE=live`, and real PayPal credentials. The
 return URL is derived from the request origin, so `https://www.realworldcerts.com`

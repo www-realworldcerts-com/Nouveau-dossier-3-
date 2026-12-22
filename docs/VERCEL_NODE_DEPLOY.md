@@ -297,16 +297,39 @@ or dispute id and the status, plus the manual steps: set status `REFUNDED` and
 `410`. `--no-alert` reports the findings without sending email. `--json`
 prints the full report.
 
+Support alerts are throttled per finding, using the finding's event timestamp
+from the fulfillment queue (`timestamp`) when it matches a queue row, or from
+PayPal (the refund `transaction_initiation_date` or dispute `create_time`) when
+no queue row matches. The workflow runner clock is not used for the throttle.
+A finding is keyed as `order:<orderId>` when it matches a queue row, or
+`reference:<captureId>` when no queue row matches. The job does not email the
+same finding again until its event timestamp advances by the cooldown since the
+last alerted event timestamp. The default cooldown is 24 hours (86400000 ms).
+Set `REFUND_RECONCILIATION_ALERT_COOLDOWN_MS` to override it in milliseconds;
+`0` sends the alert on every run. An invalid or negative value falls back to
+the 24-hour default. A new finding alerts immediately even when another finding
+is still throttled, and the email lists every live-access finding from that
+run. When all findings are throttled, no email is sent: the report has
+`alert.skipped: "THROTTLED"`, the CLI prints
+`support alert: throttled (already sent within cooldown)`, and the exit code
+stays `2`. A skewed runner clock does not change whether an alert is sent. A
+failed email send does not update the stored timestamp, so the next run retries
+it. The last alerted event timestamp is stored in Postgres table
+`refund_reconciliation_state` (created automatically on first use, or by
+`npm run db:migrate`) or in `<queue file>.alerts.json` beside a local queue
+file.
+
 Exit codes:
 
 - `0` — no live-access finding, no PayPal read error, and no failed support
   alert.
 - `2` — at least one refunded or disputed order still has live access. The alert
-  was sent, or sending was disabled with `--no-alert`. The workflow treats this
+  was sent, throttled, or disabled with `--no-alert`. The workflow treats this
   as a failed step and fails the run.
 - `1` — a PayPal source read failed, the job could not load the fulfillment
-  queue (for example Postgres is unreachable or `DATABASE_URL` is missing), or
-  the support alert could not be sent. An alert failure also writes
+  queue (for example Postgres is unreachable, `DATABASE_URL` is missing, or the
+  local queue file is missing), or the support alert could not be sent. An
+  alert failure also writes
   `FINDING REFUND_RECONCILIATION_ALERT_NOT_SENT [critical]` to stderr.
 
 The workflow step uses `continue-on-error` so later steps still run. The

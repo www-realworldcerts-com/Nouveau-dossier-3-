@@ -73,6 +73,7 @@ function refundDetail({ id, captureId }) {
       transaction_status: 'S',
       transaction_event_code: 'T1107',
       paypal_reference_id: captureId,
+      transaction_initiation_date: '2026-12-20T09:00:00.000Z',
       transaction_amount: { value: '-19.00', currency_code: 'USD' }
     }
   };
@@ -194,6 +195,37 @@ test('reconcile-refunds exits 1 when the support alert cannot be sent', async (t
   assert.match(run.stdout, /support alert: failed \(EMAIL_HTTP_500\)/);
   assert.match(run.stderr, /FINDING REFUND_RECONCILIATION_ALERT_NOT_SENT \[critical\]/);
   assert.equal(stub.requests.filter((request) => request.path === '/resend/emails').length, 1);
+});
+
+test('reconcile-refunds throttles a repeated support alert for the same finding', async (t) => {
+  const stub = await startStub({
+    refunds: [refundDetail({ id: 'REF-LIVE', captureId: 'CAP-LIVE' })]
+  });
+  t.after(() => stub.close());
+  const { dir, file } = tempQueue([
+    { order_id: 'ORD-LIVE', capture_id: 'CAP-LIVE', status: 'DELIVERED' }
+  ]);
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const first = await runCli(['--queue', file], cliEnv(stub.baseUrl));
+  assert.equal(first.status, 2, first.stderr);
+  assert.match(first.stdout, /support alert: sent/);
+  assert.equal(stub.requests.filter((request) => request.path === '/resend/emails').length, 1);
+
+  const second = await runCli(['--queue', file], cliEnv(stub.baseUrl));
+  assert.equal(second.status, 2, second.stderr);
+  assert.match(second.stdout, /LIVE ACCESS: 1/);
+  assert.match(second.stdout, /support alert: throttled/);
+  assert.equal(stub.requests.filter((request) => request.path === '/resend/emails').length, 1);
+});
+
+test('reconcile-refunds exits 1 when the queue file is missing instead of reporting a clean scan', async () => {
+  const missing = path.join(os.tmpdir(), `missing-queue-${Date.now()}.log`);
+  const run = await runCli(['--queue', missing], cliEnv('http://127.0.0.1:1'));
+
+  assert.equal(run.status, 1);
+  assert.match(run.stderr, /Fulfillment queue file not found/);
+  assert.doesNotMatch(run.stdout, /no refunded order with live access/);
 });
 
 test('reconcile-refunds exits 1 and prints the PayPal source error', async (t) => {

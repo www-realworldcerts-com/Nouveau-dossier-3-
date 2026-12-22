@@ -1,3 +1,6 @@
+import fs from 'node:fs';
+import path from 'node:path';
+
 import { getPostgresClient } from '../data/postgres-store.mjs';
 import {
   createPostgresFulfillmentQueue,
@@ -32,7 +35,8 @@ export function extractPayPalRefundTransactions(response) {
     rows.push({
       kind: 'refund',
       refund_id: info.transaction_id ? String(info.transaction_id) : null,
-      reference_id: referenceId
+      reference_id: referenceId,
+      created_at: info.transaction_initiation_date || null
     });
   }
   return rows;
@@ -54,7 +58,8 @@ export function extractPayPalDisputes(disputes) {
       rows.push({
         kind: 'dispute',
         dispute_id: dispute.dispute_id ? String(dispute.dispute_id) : null,
-        reference_id: captureId
+        reference_id: captureId,
+        created_at: dispute.create_time || null
       });
     }
   }
@@ -104,6 +109,9 @@ export async function loadPayPalRefundAndDisputeReferences({ paypal, from, to } 
 }
 
 function latestFileEntries(file) {
+  if (!fs.existsSync(file)) {
+    throw new Error(`Fulfillment queue file not found: ${file}. Set DATABASE_URL to read Postgres, or FULFILLMENT_QUEUE_FILE / --queue to read a local queue file.`);
+  }
   const latest = new Map();
   for (const entry of readFulfillmentQueue(file)) {
     const orderId = String(entry?.order_id ?? entry?.id ?? '').trim();
@@ -112,18 +120,92 @@ function latestFileEntries(file) {
   return [...latest.values()];
 }
 
+function fileAlertStateStore(file) {
+  return {
+    async load() {
+      if (!fs.existsSync(file)) return {};
+      try {
+        return JSON.parse(fs.readFileSync(file, 'utf8')) || {};
+      } catch {
+        return {};
+      }
+    },
+    async save(updates) {
+      const state = await this.load();
+      Object.assign(state, updates);
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, `${JSON.stringify(state, null, 2)}\n`);
+    }
+  };
+}
+
+const CREATE_ALERT_STATE_TABLE = `CREATE TABLE IF NOT EXISTS refund_reconciliation_state (
+  fingerprint   text PRIMARY KEY,
+  last_event_at timestamptz NOT NULL,
+  updated_at    timestamptz NOT NULL DEFAULT now()
+)`;
+
+function postgresAlertStateStore(pg) {
+  let ready = null;
+  const ensureTable = () => {
+    if (!ready) {
+      ready = pg.query(CREATE_ALERT_STATE_TABLE).catch((error) => {
+        ready = null;
+        throw new Error(`could not create refund_reconciliation_state table (${error?.message ?? error}). Run npm run db:migrate with a database owner.`);
+      });
+    }
+    return ready;
+  };
+  return {
+    async load() {
+      await ensureTable();
+      const result = await pg.query('SELECT fingerprint, last_event_at FROM refund_reconciliation_state');
+      const state = {};
+      for (const row of result?.rows ?? []) {
+        state[row.fingerprint] = new Date(row.last_event_at).toISOString();
+      }
+      return state;
+    },
+    async save(updates) {
+      await ensureTable();
+      for (const [fingerprint, eventAt] of Object.entries(updates)) {
+        await pg.query(
+          `INSERT INTO refund_reconciliation_state (fingerprint, last_event_at)
+           VALUES ($1, $2::timestamptz)
+           ON CONFLICT (fingerprint) DO UPDATE SET
+             last_event_at = EXCLUDED.last_event_at,
+             updated_at = now()`,
+          [fingerprint, eventAt]
+        );
+      }
+    }
+  };
+}
+
 export async function loadFulfillmentQueueEntries({ env = process.env, queueFile = null, client = null } = {}) {
   if (queueFile) {
-    return { entries: latestFileEntries(queueFile), source: `file:${queueFile}` };
+    return {
+      entries: latestFileEntries(queueFile),
+      source: `file:${queueFile}`,
+      alertStateStore: fileAlertStateStore(`${queueFile}.alerts.json`)
+    };
   }
   if (usesPostgresFulfillmentQueue(env)) {
     const pg = client || await getPostgresClient(env);
     if (!pg) throw new Error('Postgres fulfillment queue is not available: set DATABASE_URL.');
     const queue = createPostgresFulfillmentQueue({ client: pg });
-    return { entries: await queue.all(), source: 'postgres:fulfillment_queue' };
+    return {
+      entries: await queue.all(),
+      source: 'postgres:fulfillment_queue',
+      alertStateStore: postgresAlertStateStore(pg)
+    };
   }
   const file = fulfillmentQueueFile(env);
-  return { entries: latestFileEntries(file), source: `file:${file}` };
+  return {
+    entries: latestFileEntries(file),
+    source: `file:${file}`,
+    alertStateStore: fileAlertStateStore(`${file}.alerts.json`)
+  };
 }
 
 /**
@@ -162,7 +244,8 @@ export function findRefundedOrdersWithLiveAccess({ references = [], entries = []
         status: 'NO_QUEUE_ROW',
         kind: reference.kind || 'refund',
         refund_id: reference.refund_id || null,
-        dispute_id: reference.dispute_id || null
+        dispute_id: reference.dispute_id || null,
+        event_at: reference.created_at || null
       });
       continue;
     }
@@ -181,7 +264,8 @@ export function findRefundedOrdersWithLiveAccess({ references = [], entries = []
       status,
       kind: reference.kind || 'refund',
       refund_id: reference.refund_id || null,
-      dispute_id: reference.dispute_id || null
+      dispute_id: reference.dispute_id || null,
+      event_at: entry.timestamp || reference.created_at || null
     });
   }
 
@@ -189,6 +273,21 @@ export function findRefundedOrdersWithLiveAccess({ references = [], entries = []
     live_access: liveAccess,
     already_revoked_count: revokedOrders.size
   };
+}
+
+const DEFAULT_ALERT_COOLDOWN_MS = 24 * 60 * 60 * 1000;
+
+function supportAddress(env) {
+  return env.FULFILLMENT_SUPPORT_EMAIL || DEFAULT_SUPPORT_EMAIL;
+}
+
+function alertFingerprint(order) {
+  return order.order_id ? `order:${order.order_id}` : `reference:${order.reference_id}`;
+}
+
+function alertCooldownMs(env) {
+  const ms = Number(env.REFUND_RECONCILIATION_ALERT_COOLDOWN_MS);
+  return Number.isFinite(ms) && ms >= 0 ? ms : DEFAULT_ALERT_COOLDOWN_MS;
 }
 
 async function sendLiveAccessAlert(orders, { env = process.env, fetchImpl = globalThis.fetch } = {}) {
@@ -208,7 +307,7 @@ async function sendLiveAccessAlert(orders, { env = process.env, fetchImpl = glob
     ...lines,
     'For each order, set status REFUNDED and access_revoked true in the fulfillment queue (Postgres fulfillment_queue on Vercel or the local queue file in development; add the row if it is missing), then confirm /access returns 410.'
   ].join('\n\n');
-  const to = env.FULFILLMENT_SUPPORT_EMAIL || DEFAULT_SUPPORT_EMAIL;
+  const to = supportAddress(env);
   const result = await sendResendEmail(
     { to, subject, text },
     {
@@ -218,6 +317,35 @@ async function sendLiveAccessAlert(orders, { env = process.env, fetchImpl = glob
     }
   );
   return { to, ...result };
+}
+
+function eventTimeMs(order) {
+  return Date.parse(order.event_at || '');
+}
+
+async function maybeSendLiveAccessAlert(orders, { env, fetchImpl, store }) {
+  const to = supportAddress(env);
+  if (store) {
+    const state = await store.load();
+    const cooldownMs = alertCooldownMs(env);
+    const due = orders.some((order) => {
+      const eventMs = eventTimeMs(order);
+      const lastMs = Date.parse(state[alertFingerprint(order)] || '');
+      if (!Number.isFinite(eventMs) || !Number.isFinite(lastMs)) return true;
+      return eventMs - lastMs >= cooldownMs;
+    });
+    if (!due) return { to, ok: true, skipped: 'THROTTLED' };
+  }
+  const result = await sendLiveAccessAlert(orders, { env, fetchImpl });
+  if (result.ok === true && store) {
+    const updates = {};
+    for (const order of orders) {
+      const eventMs = eventTimeMs(order);
+      if (Number.isFinite(eventMs)) updates[alertFingerprint(order)] = new Date(eventMs).toISOString();
+    }
+    if (Object.keys(updates).length) await store.save(updates);
+  }
+  return result;
 }
 
 /**
@@ -238,22 +366,29 @@ export async function reconcileRefundedAccess({
 } = {}) {
   const at = now instanceof Date ? now : new Date(now);
   const from = new Date(at.getTime() - Number(lookbackDays) * 86400000);
-  const loaded = await loadPayPalRefundAndDisputeReferences({ paypal, from, to: at });
 
   let queueEntries = entries;
   let queueSource = 'injected';
+  let alertStateStore = null;
   if (!Array.isArray(queueEntries)) {
     const loadedQueue = await loadFulfillmentQueueEntries({ env, queueFile, client });
     queueEntries = loadedQueue.entries;
     queueSource = loadedQueue.source;
+    alertStateStore = loadedQueue.alertStateStore;
   }
+
+  const loaded = await loadPayPalRefundAndDisputeReferences({ paypal, from, to: at });
 
   const found = findRefundedOrdersWithLiveAccess({
     references: [...loaded.refunds, ...loaded.disputes],
     entries: queueEntries
   });
   const alert = alertSupport && found.live_access.length
-    ? await sendLiveAccessAlert(found.live_access, { env, fetchImpl })
+    ? await maybeSendLiveAccessAlert(found.live_access, {
+      env,
+      fetchImpl,
+      store: alertStateStore
+    })
     : null;
 
   return {

@@ -85,8 +85,14 @@ async function main() {
         const subject = order.order_id || `reference ${order.reference_id}`;
         console.log(`    ${subject} — ${order.status || 'unknown'} — ${order.kind} ${order.refund_id || order.dispute_id || ''}`.trim());
       }
-      if (report.alert) console.log(`  support alert: ${report.alert.ok ? 'sent' : `failed (${report.alert.reason || 'unknown'})`}`);
-      else console.log('  support alert: disabled');
+      if (report.alert) {
+        const status = report.alert.skipped === 'THROTTLED'
+          ? 'throttled (already sent within cooldown)'
+          : report.alert.ok ? 'sent' : `failed (${report.alert.reason || 'unknown'})`;
+        console.log(`  support alert: ${status}`);
+      } else {
+        console.log('  support alert: disabled');
+      }
     }
     for (const error of report.errors) {
       console.log(`  ERROR ${error.source}: ${error.error}${error.dispute_id ? ` (${error.dispute_id})` : ''}`);

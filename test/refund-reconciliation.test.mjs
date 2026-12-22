@@ -431,6 +431,75 @@ test('confirmed refunds are revoked automatically and the queue row is read back
   assert.equal(latest.refund_id, 'REF-AUTO');
 });
 
+test('refund reconciliation auto-revocation makes the real /access route return 410', async () => {
+  const orderId = 'ORD-ROUTE-REVOKED';
+  const captureId = 'CAP-ROUTE-REVOKED';
+  const secret = 'route-revoked-test-secret';
+  const queueFile = path.join(tempDir(), 'fulfillment_queue.log');
+  fs.writeFileSync(queueFile, JSON.stringify({
+    order_id: orderId,
+    capture_id: captureId,
+    status: 'DELIVERED',
+    timestamp: '2026-12-22T10:00:00.000Z'
+  }) + '\n');
+  const envNames = ['FULFILLMENT_ACCESS_SECRET', 'FULFILLMENT_QUEUE_FILE', 'DATABASE_URL', 'VERCEL'];
+  const previous = Object.fromEntries(envNames.map((name) => [name, process.env[name]]));
+  process.env.FULFILLMENT_ACCESS_SECRET = secret;
+  process.env.FULFILLMENT_QUEUE_FILE = queueFile;
+  delete process.env.DATABASE_URL;
+  delete process.env.VERCEL;
+
+  const callAccess = async (handler, token) => {
+    const req = {
+      method: 'GET',
+      url: '/access/' + encodeURIComponent(token),
+      headers: { host: 'localhost', 'user-agent': 'test', accept: '*/*' },
+      socket: { remoteAddress: '127.0.0.1' },
+      readableEnded: true,
+      rawBody: ''
+    };
+    const res = {
+      statusCode: 200,
+      headers: {},
+      body: null,
+      setHeader(key, value) { this.headers[key] = value; },
+      getHeader(key) { return this.headers[key]; },
+      writeHead(status, headers) { this.statusCode = status; Object.assign(this.headers, headers || {}); return this; },
+      end(body) { this.body = String(body ?? ''); }
+    };
+    await handler(req, res);
+    return res;
+  };
+
+  try {
+    const { createAccessToken } = await import('../src/financial/fulfillment-service.mjs');
+    const { default: handler } = await import('../api/index.mjs');
+    const token = createAccessToken({ orderId, productId: 'solidworks-certification-preptest' }, secret);
+
+    const before = await callAccess(handler, token);
+    assert.equal(before.statusCode, 200);
+
+    const report = await reconcileRefundedAccess({
+      paypal: fakePaypal({
+        refunds: [{ kind: 'refund', refund_id: 'REF-ROUTE-REVOKED', reference_id: captureId }]
+      }),
+      queueFile,
+      env: { RESEND_API_KEY: 're_test' },
+      alertSupport: false
+    });
+    assert.equal(report.auto_revoked_count, 1);
+
+    const after = await callAccess(handler, token);
+    assert.equal(after.statusCode, 410);
+    assert.match(after.body, /Access link revoked/);
+  } finally {
+    for (const name of envNames) {
+      if (previous[name] === undefined) delete process.env[name];
+      else process.env[name] = previous[name];
+    }
+  }
+});
+
 test('reconciliation stays quiet when every refunded order is already revoked', async () => {
   const sent = [];
   const report = await reconcileRefundedAccess({

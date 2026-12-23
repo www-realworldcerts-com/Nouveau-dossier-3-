@@ -251,7 +251,7 @@ test('transaction search splits the date window when it reaches the page cap', a
     clearPayPalTokenCache();
     const start = '2026-12-01T00:00:00.000Z';
     const end = '2026-12-31T00:00:00.000Z';
-    const splitCalls = [];
+    const splitWindows = [];
     let fullWindowCalls = 0;
     const restore = installFetch(async (url) => {
         const parsed = new URL(String(url));
@@ -260,20 +260,19 @@ test('transaction search splits the date window when it reaches the page cap', a
         }
         const from = parsed.searchParams.get('start_date');
         const to = parsed.searchParams.get('end_date');
-        const page = Number(parsed.searchParams.get('page'));
         if (from === start && to === end) {
             fullWindowCalls += 1;
             return response({
                 ok: true,
                 status: 200,
                 body: {
-                    transaction_details: [{ transaction_info: { transaction_id: `TX-FULL-${page}` } }],
+                    transaction_details: [{ transaction_info: { transaction_id: 'TX-FULL' } }],
                     total_pages: 101
                 },
                 headers: { 'content-type': 'application/json' }
             });
         }
-        splitCalls.push({ from, to, page });
+        splitWindows.push({ from, to });
         return response({
             ok: true,
             status: 200,
@@ -287,9 +286,9 @@ test('transaction search splits the date window when it reaches the page cap', a
     try {
         const transactions = await searchTransactions({ startDate: start, endDate: end });
         assert.equal(fullWindowCalls, 100);
-        assert.deepEqual(splitCalls, [
-            { from: start, to: '2026-12-16T00:00:00.000Z', page: 1 },
-            { from: '2026-12-16T00:00:00.001Z', to: end, page: 1 }
+        assert.deepEqual(splitWindows, [
+            { from: start, to: '2026-12-16T00:00:00.000Z' },
+            { from: '2026-12-16T00:00:00.001Z', to: end }
         ]);
         assert.deepEqual(
             transactions.transaction_details.map((row) => row.transaction_info.transaction_id),

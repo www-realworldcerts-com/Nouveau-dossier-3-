@@ -333,17 +333,14 @@ async function fetchTransactionWindow({ token, startDate, endDate, transactionId
     if (!first) first = result;
     const rows = Array.isArray(result?.transaction_details) ? result.transaction_details : [];
     details.push(...rows);
-    if (rows.length === 0) break;
+    if (rows.length === 0) return { first, details, capped: false };
     const totalPages = Number(result?.total_pages);
     const hasMore = Number.isFinite(totalPages) && totalPages > 0
       ? page < totalPages
       : rows.length >= pageSize;
     if (!hasMore) return { first, details, capped: false };
-    if (page === MAX_TRANSACTION_SEARCH_PAGES) {
-      return { first, details, capped: true };
-    }
   }
-  return { first, details, capped: false };
+  return { first, details, capped: true };
 }
 
 export async function searchTransactions({ startDate, endDate, transactionId, fields, pageSize = 100 } = {}) {
@@ -374,16 +371,16 @@ export async function searchTransactions({ startDate, endDate, transactionId, fi
     if (!result.capped) return result;
     const fromMs = Date.parse(from);
     const toMs = Date.parse(to);
-    const midMs = Math.floor((fromMs + toMs) / 2);
-    if (!Number.isFinite(fromMs) || !Number.isFinite(toMs) || midMs <= fromMs || midMs >= toMs) {
+    if (!Number.isFinite(fromMs) || !Number.isFinite(toMs) || toMs - fromMs < 2) {
       throw new Error(
         `PayPal transaction search has more than ${MAX_TRANSACTION_SEARCH_PAGES} pages ` +
-        `(${MAX_TRANSACTION_SEARCH_PAGES * pageSize} records) in this window; shorten the date range`
+        `(${MAX_TRANSACTION_SEARCH_PAGES * pageSize} records) in a window that cannot be split further`
       );
     }
+    const midMs = Math.floor((fromMs + toMs) / 2);
     const left = await collect(from, new Date(midMs).toISOString());
     const right = await collect(new Date(midMs + 1).toISOString(), to);
-    return { first: left.first ?? right.first, details: [...left.details, ...right.details], capped: false };
+    return { first: left.first, details: [...left.details, ...right.details] };
   };
   const { first, details } = await collect(startDate, endDate);
   return { ...first, transaction_details: details };

@@ -316,28 +316,13 @@ export async function getPayPalOrderDetails(orderId) {
 const MAX_TRANSACTION_SEARCH_PAGES = 100;
 const MAX_DISPUTE_LIST_PAGES = 50;
 
-export async function searchTransactions({ startDate, endDate, transactionId, fields, pageSize = 100 } = {}) {
-  const token = await getPayPalAccessToken();
+async function fetchTransactionWindow({ token, startDate, endDate, transactionId, fields, pageSize }) {
   const base = new URLSearchParams();
-  // Default to last 30 days if not provided (required by API usually, but let's see)
-  // Format: YYYY-MM-DDTHH:mm:ss.SSSZ
-  if (!startDate) {
-     const d = new Date();
-     d.setDate(d.getDate() - 30);
-     startDate = d.toISOString();
-  }
-  if (!endDate) {
-     endDate = new Date().toISOString();
-  }
-
   base.append('start_date', startDate);
   base.append('end_date', endDate);
-  
   if (transactionId) base.append('transaction_id', transactionId);
   if (fields) base.append('fields', fields);
 
-  // The API returns one page at a time. Read every page so a busy window
-  // cannot drop rows past the first page.
   const details = [];
   let first = null;
   for (let page = 1; page <= MAX_TRANSACTION_SEARCH_PAGES; page += 1) {
@@ -353,14 +338,54 @@ export async function searchTransactions({ startDate, endDate, transactionId, fi
     const hasMore = Number.isFinite(totalPages) && totalPages > 0
       ? page < totalPages
       : rows.length >= pageSize;
-    if (!hasMore) break;
+    if (!hasMore) return { first, details, capped: false };
     if (page === MAX_TRANSACTION_SEARCH_PAGES) {
+      return { first, details, capped: true };
+    }
+  }
+  return { first, details, capped: false };
+}
+
+export async function searchTransactions({ startDate, endDate, transactionId, fields, pageSize = 100 } = {}) {
+  const token = await getPayPalAccessToken();
+  // Default to last 30 days if not provided (required by API usually, but let's see)
+  // Format: YYYY-MM-DDTHH:mm:ss.SSSZ
+  if (!startDate) {
+     const d = new Date();
+     d.setDate(d.getDate() - 30);
+     startDate = d.toISOString();
+  }
+  if (!endDate) {
+     endDate = new Date().toISOString();
+  }
+
+  // The API returns one page at a time. Read every page so a busy window
+  // cannot drop rows past the first page. If a window still reaches the page
+  // cap, split it in half and fetch both halves instead of failing.
+  const collect = async (from, to) => {
+    const result = await fetchTransactionWindow({
+      token,
+      startDate: from,
+      endDate: to,
+      transactionId,
+      fields,
+      pageSize
+    });
+    if (!result.capped) return result;
+    const fromMs = Date.parse(from);
+    const toMs = Date.parse(to);
+    const midMs = Math.floor((fromMs + toMs) / 2);
+    if (!Number.isFinite(fromMs) || !Number.isFinite(toMs) || midMs <= fromMs || midMs >= toMs) {
       throw new Error(
         `PayPal transaction search has more than ${MAX_TRANSACTION_SEARCH_PAGES} pages ` +
         `(${MAX_TRANSACTION_SEARCH_PAGES * pageSize} records) in this window; shorten the date range`
       );
     }
-  }
+    const left = await collect(from, new Date(midMs).toISOString());
+    const right = await collect(new Date(midMs + 1).toISOString(), to);
+    return { first: left.first ?? right.first, details: [...left.details, ...right.details], capped: false };
+  };
+  const { first, details } = await collect(startDate, endDate);
   return { ...first, transaction_details: details };
 }
 

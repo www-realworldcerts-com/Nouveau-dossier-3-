@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -25,6 +26,58 @@ export function fulfillmentQueueFile(env = process.env) {
 export function usesPostgresFulfillmentQueue(env = process.env) {
   if (detectServerlessRuntime(env)) return true;
   return Boolean(postgresUrlFromEnv(env)) && !String(env?.FULFILLMENT_QUEUE_FILE || '').trim();
+}
+
+export const REFUNDED_STATUS = 'REFUNDED';
+
+export function isRefundedStatus(status) {
+  return String(status ?? '').trim().toUpperCase() === REFUNDED_STATUS;
+}
+
+function readQueueFile(queueFile) {
+  let content;
+  try {
+    content = fs.readFileSync(queueFile, 'utf8');
+  } catch {
+    return [];
+  }
+  const entries = [];
+  for (const line of content.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    try {
+      entries.push(JSON.parse(trimmed));
+    } catch {
+      // Skip a damaged line; the remaining rows are still readable.
+    }
+  }
+  return entries;
+}
+
+function queueEntryOrderId(entry) {
+  return String(entry?.order_id ?? entry?.id ?? '').trim();
+}
+
+/** True when any line for the order in the queue file is REFUNDED. */
+export function isFileQueueOrderRefunded(queueFile, orderId) {
+  const id = String(orderId ?? '').trim();
+  if (!id) return false;
+  return readQueueFile(queueFile)
+    .some((entry) => queueEntryOrderId(entry) === id && isRefundedStatus(entry?.status));
+}
+
+/**
+ * Append one line to the file queue. REFUNDED is terminal, so a non-REFUNDED
+ * write for an order that already has a REFUNDED line is ignored.
+ */
+export function appendFulfillmentQueueEntry(queueFile, entry) {
+  const id = queueEntryOrderId(entry);
+  if (id && !isRefundedStatus(entry?.status) && isFileQueueOrderRefunded(queueFile, id)) {
+    return false;
+  }
+  fs.mkdirSync(path.dirname(queueFile), { recursive: true });
+  fs.appendFileSync(queueFile, `${JSON.stringify(entry)}\n`);
+  return true;
 }
 
 /**
@@ -154,7 +207,7 @@ export function createPostgresFulfillmentQueue({ client }) {
       const result = await query(
         `SELECT order_id, status, capture_id, payload, attempts, next_attempt_at, last_reason, created_at
            FROM fulfillment_queue
-          WHERE status NOT IN ('DELIVERED', 'DELIVERY_EXHAUSTED')
+          WHERE status NOT IN ('DELIVERED', 'DELIVERY_EXHAUSTED', '${REFUNDED_STATUS}')
           ORDER BY created_at ASC`
       );
       return (result?.rows ?? []).map((row) => {
@@ -221,7 +274,8 @@ export function createPostgresFulfillmentQueue({ client }) {
            last_attempt_at = COALESCE(EXCLUDED.last_attempt_at, fulfillment_queue.last_attempt_at),
            last_skip_at = COALESCE(EXCLUDED.last_skip_at, fulfillment_queue.last_skip_at),
            last_skip_reason = COALESCE(EXCLUDED.last_skip_reason, fulfillment_queue.last_skip_reason),
-           updated_at = now()`,
+           updated_at = now()
+         WHERE fulfillment_queue.status <> '${REFUNDED_STATUS}' OR EXCLUDED.status = '${REFUNDED_STATUS}'`,
         [
           orderId,
           entry?.capture_id ?? null,

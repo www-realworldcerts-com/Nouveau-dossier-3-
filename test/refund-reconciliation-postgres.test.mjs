@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
 
 import { PGlite } from '@electric-sql/pglite';
@@ -10,6 +12,10 @@ import {
   reconcileRefundedAccess
 } from '../src/financial/refund-reconciliation.mjs';
 import { isOrderRevoked } from '../src/financial/access-revocation.mjs';
+import {
+  appendFulfillmentQueueEntry,
+  createPostgresFulfillmentQueue
+} from '../src/real/fulfillment/PostgresFulfillmentQueue.mjs';
 
 const MIGRATIONS_DIR = new URL('../db/migrations/', import.meta.url);
 
@@ -183,6 +189,31 @@ test('Postgres auto-revoke marks a confirmed refund REFUNDED and the read-back b
   assert.equal(row.payload.reason, 'paypal_refund');
   assert.ok(row.payload.revoked_at);
   assert.equal(await isOrderRevoked('ORD-AUTO', { env, client }), true);
+});
+
+test('REFUNDED is terminal in both queue stores', async (t) => {
+  const orderId = 'ORD-TERMINAL';
+  const { client } = await openMigratedDb(t);
+  const queue = createPostgresFulfillmentQueue({ client });
+  await queue.append({ order_id: orderId, capture_id: 'CAP-TERMINAL', status: 'DELIVERED' });
+  await queue.append({ order_id: orderId, status: 'REFUNDED', access_revoked: true });
+  await queue.append({ order_id: orderId, status: 'PENDING_EMAIL' });
+  assert.equal((await queue.latest(orderId)).status, 'REFUNDED');
+  assert.equal(await isOrderRevoked(orderId, { env, client }), true);
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'queue-terminal-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const queueFile = path.join(dir, 'fulfillment_queue.log');
+  appendFulfillmentQueueEntry(queueFile, { order_id: orderId, status: 'DELIVERED' });
+  appendFulfillmentQueueEntry(queueFile, { order_id: orderId, status: 'REFUNDED', access_revoked: true });
+  assert.equal(
+    appendFulfillmentQueueEntry(queueFile, { order_id: orderId, status: 'DELIVERED' }),
+    false,
+    'a late DELIVERED write is ignored after REFUNDED'
+  );
+  const lastLine = JSON.parse(fs.readFileSync(queueFile, 'utf8').trim().split('\n').at(-1));
+  assert.equal(lastLine.status, 'REFUNDED');
+  assert.equal(await isOrderRevoked(orderId, { env: {}, queueFile }), true);
 });
 
 test('Postgres watchdog alerts support when the reconciliation schedule is stale', async (t) => {

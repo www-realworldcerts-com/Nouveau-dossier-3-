@@ -3,8 +3,10 @@ import path from 'node:path';
 
 import { getPostgresClient } from '../data/postgres-store.mjs';
 import {
+  appendFulfillmentQueueEntry,
   createPostgresFulfillmentQueue,
   fulfillmentQueueFile,
+  isRefundedStatus,
   usesPostgresFulfillmentQueue
 } from '../real/fulfillment/PostgresFulfillmentQueue.mjs';
 import { readFulfillmentQueue } from '../real/fulfillment/paypal-reconciliation.mjs';
@@ -148,7 +150,7 @@ function fileFulfillmentQueue(file) {
     },
     async append(entry) {
       const timestamp = entry?.timestamp ? new Date(entry.timestamp).toISOString() : new Date().toISOString();
-      fs.appendFileSync(file, `${JSON.stringify({ ...entry, timestamp })}\n`);
+      appendFulfillmentQueueEntry(file, { ...entry, timestamp });
       return { status: String(entry?.status || 'PENDING_DELIVERY'), timestamp };
     }
   };
@@ -549,7 +551,7 @@ export function findRefundedOrdersWithLiveAccess({ references = [], entries = []
     }
     const orderId = String(entry.order_id ?? entry.id ?? '').trim();
     const status = String(entry.status ?? '').trim().toUpperCase() || null;
-    if (status === 'REFUNDED') {
+    if (isRefundedStatus(status)) {
       revokedOrders.add(orderId);
       continue;
     }
@@ -774,7 +776,7 @@ function persistedLiveAccessFindings({ state = {}, entries = [], current = [], f
       const orderId = String(stored.order_id || fingerprint.slice('order:'.length)).trim();
       if (!orderId) continue;
       const row = byOrder.get(orderId);
-      if (row && queueEntryStatus(row) === 'REFUNDED') {
+      if (row && isRefundedStatus(row.status)) {
         removed.push(fingerprint);
         continue;
       }
@@ -790,7 +792,7 @@ function persistedLiveAccessFindings({ state = {}, entries = [], current = [], f
       const referenceId = String(stored.reference_id || fingerprint.slice('reference:'.length)).trim();
       if (!referenceId) continue;
       const row = byCapture.get(referenceId);
-      if (row && queueEntryStatus(row) === 'REFUNDED') {
+      if (row && isRefundedStatus(row.status)) {
         removed.push(fingerprint);
         continue;
       }

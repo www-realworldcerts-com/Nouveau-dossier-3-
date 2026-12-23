@@ -1,13 +1,14 @@
 import fs from 'node:fs';
-import path from 'node:path';
 
 import { getPayPalOrderDetails } from '../../paypal-api.mjs';
 import { fulfillPaidOrder } from '../../financial/fulfillment-service.mjs';
 import { DEFAULT_QUEUE_FILE, isPaidOrder, readFulfillmentQueue } from './paypal-reconciliation.mjs';
 import { getPostgresClient } from '../../data/postgres-store.mjs';
 import {
+    appendFulfillmentQueueEntry,
     createPostgresFulfillmentQueue,
     fulfillmentQueueFile,
+    REFUNDED_STATUS,
     usesPostgresFulfillmentQueue
 } from './PostgresFulfillmentQueue.mjs';
 
@@ -56,11 +57,6 @@ export const SKIP_HEARTBEAT_MS = 60 * 60 * 1000;
 
 const DEFAULT_LIMIT = 25;
 
-function appendEntry(queueFile, entry) {
-    fs.mkdirSync(path.dirname(queueFile), { recursive: true });
-    fs.appendFileSync(queueFile, JSON.stringify(entry) + '\n');
-}
-
 function statusOf(entry) {
     return String(entry?.status || '').toUpperCase();
 }
@@ -100,7 +96,7 @@ function recordSkip(queueFile, entry, reason, at, nowMs) {
     const latest = latestQueueEntries(queueFile).get(entry.order_id) || {};
     const previous = Date.parse(latest.drain?.last_skip_at || '');
     if (Number.isFinite(previous) && nowMs - previous < SKIP_HEARTBEAT_MS) return false;
-    appendEntry(queueFile, {
+    appendFulfillmentQueueEntry(queueFile, {
         ...latest,
         // Ageing reads `timestamp`; a skip is not a delivery state change, so
         // the order must not look fresher than its last real queue line.
@@ -130,12 +126,12 @@ export function backoffDelayMs(attempts, {
 /**
  * Queue entries whose latest state still owes the buyer delivery.
  *
- * `DELIVERED` is done and `DELIVERY_EXHAUSTED` is a recorded terminal failure,
- * so neither is retried. Oldest first.
+ * `DELIVERED` is done, `DELIVERY_EXHAUSTED` is a recorded terminal failure, and
+ * `REFUNDED` is terminal, so none is retried. Oldest first.
  */
 export function undeliveredQueueEntries(queueFile = DEFAULT_QUEUE_FILE) {
     return [...latestQueueEntries(queueFile).values()]
-        .filter(entry => ![DELIVERED_STATUS, EXHAUSTED_STATUS].includes(statusOf(entry)))
+        .filter(entry => ![DELIVERED_STATUS, EXHAUSTED_STATUS, REFUNDED_STATUS].includes(statusOf(entry)))
         .map(entry => {
             const state = drainState(entry);
             return {
@@ -213,7 +209,7 @@ export async function drainFulfillmentQueue({
             latest: async (orderId) => latestQueueEntries(resolvedQueueFile).get(orderId) || null,
             undelivered: async () => undeliveredQueueEntries(resolvedQueueFile),
             exhausted: async () => exhaustedQueueEntries(resolvedQueueFile),
-            append: async (entry) => appendEntry(resolvedQueueFile, entry),
+            append: async (entry) => appendFulfillmentQueueEntry(resolvedQueueFile, entry),
             recordSkip: async (entry, reason, skipAt, skipNowMs) => recordSkip(resolvedQueueFile, entry, reason, skipAt, skipNowMs)
         };
         queueName = resolvedQueueFile;

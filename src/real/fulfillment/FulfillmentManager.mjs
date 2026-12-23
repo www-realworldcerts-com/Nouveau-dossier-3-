@@ -1,7 +1,6 @@
-import fs from 'fs';
-import path from 'path';
 import { getPostgresClient } from '../../data/postgres-store.mjs';
 import {
+    appendFulfillmentQueueEntry,
     createPostgresFulfillmentQueue,
     fulfillmentQueueFile,
     usesPostgresFulfillmentQueue
@@ -49,8 +48,7 @@ export class FulfillmentManager {
         }
 
         const logFile = fulfillmentQueueFile();
-        fs.mkdirSync(path.dirname(logFile), { recursive: true });
-        fs.appendFileSync(logFile, JSON.stringify(entry) + '\n');
+        appendFulfillmentQueueEntry(logFile, entry);
 
         console.log(`✅ FULFILLMENT QUEUED: Saved to ${logFile}`);
         return { status: 'QUEUED', timestamp: entry.timestamp, file: logFile };

@@ -1,4 +1,5 @@
 import { capturedOrderDetails, DEFAULT_SUPPORT_EMAIL, escapeHtml, sendResendEmail } from './fulfillment-service.mjs';
+import { isRefundedStatus } from '../real/fulfillment/PostgresFulfillmentQueue.mjs';
 
 function asDate(value) {
   if (value instanceof Date) return value;
@@ -45,10 +46,6 @@ async function callLedgerRefund(ledger, details, refundResult) {
       return;
     }
   }
-}
-
-function isRevokedEntry(entry) {
-  return String(entry?.status ?? '').trim().toUpperCase() === 'REFUNDED';
 }
 
 /**
@@ -202,7 +199,7 @@ export async function refundPaidOrder({
 
   // A second run must stop before it touches PayPal again. The queue row is
   // the revocation record and carries who ran the first refund, when and why.
-  if (isRevokedEntry(existingEntry)) {
+  if (isRefundedStatus(existingEntry?.status)) {
     return duplicateRefundResult({ orderId: details.orderId, details, existingEntry });
   }
 
@@ -375,7 +372,7 @@ export async function refundAdminOrder({ orderId, queue, getOrder, refundImpl, .
   } catch (error) {
     return { ok: false, refunded: false, reason: 'QUEUE_READ_FAILED', orderId: id, error: error?.message ?? String(error) };
   }
-  if (isRevokedEntry(existingEntry)) {
+  if (isRefundedStatus(existingEntry?.status)) {
     return duplicateRefundResult({ orderId: id, existingEntry });
   }
 

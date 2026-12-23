@@ -1,14 +1,17 @@
-import fs from 'node:fs';
 import path from 'node:path';
 
 import { getPostgresClient } from '../data/postgres-store.mjs';
 import { DEFAULT_SUPPORT_EMAIL, sendResendEmail } from './fulfillment-service.mjs';
 import { revocationFailureAlert } from './refund-service.mjs';
 import {
+  appendFulfillmentQueueEntry,
   createPostgresFulfillmentQueue,
   fulfillmentQueueFile,
+  isFileQueueOrderRefunded,
+  isRefundedStatus,
   usesPostgresFulfillmentQueue
 } from '../real/fulfillment/PostgresFulfillmentQueue.mjs';
+import { readFulfillmentQueue } from '../real/fulfillment/paypal-reconciliation.mjs';
 import { mapPayPalWebhookToRevenueReversals } from '../paypal-event-mapper.mjs';
 
 /**
@@ -27,7 +30,7 @@ const REVOCATION_EVENT_TYPES = new Set([
 ]);
 
 export function isRevokedRecord(entry) {
-  return String(entry?.status || '').trim().toUpperCase() === 'REFUNDED';
+  return isRefundedStatus(entry?.status);
 }
 
 function selectedStore(env, explicitFile) {
@@ -37,7 +40,7 @@ function selectedStore(env, explicitFile) {
 
 function latestFileEntry(orderId, file) {
   let latest = null;
-  for (const entry of fileEntries(file)) {
+  for (const entry of readFulfillmentQueue(file)) {
     if (entryOrderId(entry) === orderId) latest = entry;
   }
   return latest;
@@ -47,29 +50,9 @@ function entryOrderId(entry) {
   return String(entry?.order_id ?? entry?.id ?? '').trim();
 }
 
-function fileEntries(file) {
-  let content;
-  try {
-    content = fs.readFileSync(file, 'utf8');
-  } catch {
-    return [];
-  }
-  const entries = [];
-  for (const line of content.split('\n')) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    try {
-      entries.push(JSON.parse(trimmed));
-    } catch {
-      // Skip a damaged line; the remaining rows are still readable.
-    }
-  }
-  return entries;
-}
-
 function orderIdForCaptureInFile(captureId, file) {
   let found = null;
-  for (const entry of fileEntries(file)) {
+  for (const entry of readFulfillmentQueue(file)) {
     if (String(entry?.capture_id ?? '') === captureId) found = entryOrderId(entry) || found;
   }
   return found;
@@ -163,8 +146,7 @@ export async function revokeAccessForPayPalEvent(evt, {
           ...revocation
         };
         if (useFile) {
-          fs.mkdirSync(path.dirname(file), { recursive: true });
-          fs.appendFileSync(file, `${JSON.stringify({ ...record, timestamp: revokedAt })}\n`);
+          appendFulfillmentQueueEntry(file, { ...record, timestamp: revokedAt });
         } else {
           await pgQueue.append(record);
         }
@@ -251,5 +233,5 @@ export async function isOrderRevoked(orderId, { env = process.env, client = null
     const queue = createPostgresFulfillmentQueue({ client: pg });
     return isRevokedRecord(await queue.latest(id));
   }
-  return isRevokedRecord(latestFileEntry(id, file));
+  return isFileQueueOrderRefunded(file, id);
 }

@@ -217,6 +217,9 @@ test('the checkout gate finds the three sellable courses from a bundled deploy',
         const probe = String.raw`
 import handler from './api/index.mjs';
 import { createAccessToken } from './src/financial/fulfillment-service.mjs';
+import { setPostgresPoolFactory } from './src/data/postgres-store.mjs';
+
+setPostgresPoolFactory(async () => ({ query: async () => ({ rows: [] }) }));
 
 function call(url, method = 'GET') {
   return new Promise(resolve => {
@@ -267,7 +270,7 @@ process.stdout.write(JSON.stringify({ discovery, quote, blocked, access }) + '\n
                 CHECKOUT_PRICE_ORIGIN_URL: '',
                 PAYPAL_RETURN_URL: '',
                 PAYPAL_CANCEL_URL: '',
-                DATABASE_URL: ''
+                DATABASE_URL: 'postgres://bundle/test'
             }
         });
         assert.equal(run.status, 0, run.stderr);

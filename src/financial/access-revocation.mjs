@@ -242,7 +242,7 @@ export async function isOrderRevoked(orderId, { env = process.env, client = null
   const { useFile, file } = selectedStore(env, queueFile);
   if (!useFile) {
     const pg = client || await getPostgresClient(env);
-    if (!pg) return false;
+    if (!pg) throw new Error('Revocation lookup is not available: set DATABASE_URL.');
     const queue = createPostgresFulfillmentQueue({ client: pg });
     return isRevokedRecord(await queue.latest(id));
   }

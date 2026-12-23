@@ -25,6 +25,26 @@ test.after(() => {
   for (const dir of tempDirs) fs.rmSync(dir, { recursive: true, force: true });
 });
 
+async function callAccess(handler, token) {
+  const req = {
+    method: 'GET',
+    url: '/access/' + encodeURIComponent(token),
+    headers: { host: 'localhost', 'user-agent': 'test', accept: '*/*' },
+    socket: { remoteAddress: '127.0.0.1' },
+    readableEnded: true,
+    rawBody: ''
+  };
+  const res = {
+    statusCode: 200,
+    body: '',
+    setHeader() {},
+    writeHead(status) { this.statusCode = status; return this; },
+    end(body) { this.body = String(body ?? ''); }
+  };
+  await handler(req, res);
+  return res;
+}
+
 function transactionsResponse() {
   return {
     transaction_details: [
@@ -526,26 +546,6 @@ test('refund reconciliation auto-revocation makes the real /access route return 
   process.env.FULFILLMENT_QUEUE_FILE = queueFile;
   delete process.env.VERCEL;
 
-  const callAccess = async (handler, token) => {
-    const req = {
-      method: 'GET',
-      url: '/access/' + encodeURIComponent(token),
-      headers: { host: 'localhost', 'user-agent': 'test', accept: '*/*' },
-      socket: { remoteAddress: '127.0.0.1' },
-      readableEnded: true,
-      rawBody: ''
-    };
-    const res = {
-      statusCode: 200,
-      body: '',
-      setHeader() {},
-      writeHead(status) { this.statusCode = status; return this; },
-      end(body) { this.body = String(body ?? ''); }
-    };
-    await handler(req, res);
-    return res;
-  };
-
   try {
     const { createAccessToken } = await import('../src/financial/fulfillment-service.mjs');
     const { default: handler } = await import('../api/index.mjs');
@@ -567,6 +567,39 @@ test('refund reconciliation auto-revocation makes the real /access route return 
     const after = await callAccess(handler, token);
     assert.equal(after.statusCode, 410);
     assert.match(after.body, /Access link revoked/);
+  } finally {
+    for (const name of envNames) {
+      if (previous[name] === undefined) delete process.env[name];
+      else process.env[name] = previous[name];
+    }
+  }
+});
+
+test('the /access route fails closed when the revocation lookup cannot read the queue', async () => {
+  const orderId = 'ORD-ROUTE-NO-STORE';
+  const queueFile = path.join(tempDir(), 'fulfillment_queue.log');
+  fs.writeFileSync(queueFile, JSON.stringify({
+    order_id: orderId,
+    capture_id: 'CAP-ROUTE-NO-STORE',
+    status: 'DELIVERED'
+  }) + '\n');
+  const envNames = ['FULFILLMENT_ACCESS_SECRET', 'FULFILLMENT_QUEUE_FILE', 'VERCEL', 'DATABASE_URL'];
+  const previous = Object.fromEntries(envNames.map((name) => [name, process.env[name]]));
+  process.env.FULFILLMENT_ACCESS_SECRET = 'route-no-store-test-secret';
+  process.env.FULFILLMENT_QUEUE_FILE = queueFile;
+  process.env.VERCEL = '1';
+  delete process.env.DATABASE_URL;
+
+  try {
+    const { createAccessToken } = await import('../src/financial/fulfillment-service.mjs');
+    const { default: handler } = await import('../api/index.mjs');
+    const token = createAccessToken(
+      { orderId, productId: 'solidworks-certification-preptest' },
+      process.env.FULFILLMENT_ACCESS_SECRET
+    );
+    const res = await callAccess(handler, token);
+    assert.equal(res.statusCode, 503, 'a missing Postgres client does not show the access page');
+    assert.match(res.body, /Access check unavailable/);
   } finally {
     for (const name of envNames) {
       if (previous[name] === undefined) delete process.env[name];

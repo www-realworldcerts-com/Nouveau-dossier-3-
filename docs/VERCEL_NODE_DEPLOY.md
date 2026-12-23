@@ -284,6 +284,10 @@ development. A refunded or disputed order whose latest queue row is not
 because `/access/<token>` may still answer `200`. One order, or one unmatched
 reference, is reported once even when PayPal shows several refunds for it.
 
+`/access/<token>` fails closed. It answers `503` when it cannot read the queue
+to check revocation, for example when Postgres is selected but `DATABASE_URL`
+is missing or the query fails. It does not show the access page.
+
 A confirmed refund (`kind: refund`) that matches a fulfillment queue row is
 revoked automatically: the job appends a row with status `REFUNDED`,
 `access_revoked: true`, `revoked_by: refund_reconciliation`, `refund_id` and

@@ -1857,7 +1857,15 @@ if (args.check === true || args["config-check"] === true) {
           html(res, verified.reason === 'EXPIRED_TOKEN' ? 410 : 401, "<!doctype html><html><body style='font-family:system-ui;background:#0b0c10;color:#eaeef2;padding:40px'><h1>Access link unavailable</h1><p>This link is invalid or has expired. Email billing@realworldcerts.com for help.</p></body></html>");
           return;
         }
-        if (await isOrderRevoked(verified.orderId)) {
+        let revoked;
+        try {
+          revoked = await isOrderRevoked(verified.orderId);
+        } catch {
+          // Fail closed: if the revocation row cannot be read, do not show access.
+          html(res, 503, "<!doctype html><html><body style='font-family:system-ui;background:#0b0c10;color:#eaeef2;padding:40px'><h1>Access check unavailable</h1><p>Please try again in a moment. Email billing@realworldcerts.com for help.</p></body></html>");
+          return;
+        }
+        if (revoked) {
           html(res, 410, "<!doctype html><html><body style='font-family:system-ui;background:#0b0c10;color:#eaeef2;padding:40px'><h1>Access link revoked</h1><p>This order was refunded, so this access link is no longer valid. Email billing@realworldcerts.com for help.</p></body></html>");
           return;
         }

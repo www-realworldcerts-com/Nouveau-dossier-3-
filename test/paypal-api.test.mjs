@@ -10,6 +10,7 @@ const {
     getPayPalAccessToken,
     paypalRequest,
     clearPayPalTokenCache,
+    searchTransactions,
     listPayPalDisputes,
     getPayPalDisputeDetails
 } = await import('../src/paypal-api.mjs');
@@ -186,9 +187,112 @@ test('listPayPalDisputes asks for the dispute window and page size', async () =>
         const url = new URL(call.url);
         assert.equal(url.pathname, '/v1/customer/disputes');
         assert.equal(url.searchParams.get('start_time'), '2026-12-01T00:00:00.000Z');
-        assert.equal(url.searchParams.get('page_size'), '100');
+        assert.equal(url.searchParams.get('page_size'), '50');
+        assert.equal(url.searchParams.get('page'), '1');
         assert.equal(call.options.method, 'GET');
         assert.equal(call.options.headers.Authorization, 'Bearer token');
+    } finally {
+        restore();
+    }
+});
+
+test('transaction search and dispute list follow every page', async () => {
+    clearPayPalTokenCache();
+    const seen = { transactions: [], disputes: [] };
+    const restore = installFetch(async (url) => {
+        const parsed = new URL(String(url));
+        if (parsed.pathname === '/v1/oauth2/token') {
+            return response({ ok: true, status: 200, body: { access_token: 'token', expires_in: 3600 } });
+        }
+        const page = Number(parsed.searchParams.get('page'));
+        if (parsed.pathname === '/v1/reporting/transactions') {
+            seen.transactions.push(page);
+            const id = page === 1 ? 'TX-1' : 'TX-2';
+            return response({
+                ok: true,
+                status: 200,
+                body: { transaction_details: [{ transaction_info: { transaction_id: id } }], total_pages: 2 },
+                headers: { 'content-type': 'application/json' }
+            });
+        }
+        if (parsed.pathname === '/v1/customer/disputes') {
+            seen.disputes.push(page);
+            const id = page === 1 ? 'PP-D-1' : 'PP-D-2';
+            return response({
+                ok: true,
+                status: 200,
+                body: {
+                    items: [{ dispute_id: id }],
+                    links: page === 1 ? [{ rel: 'next', href: '/v1/customer/disputes?page=2' }] : []
+                },
+                headers: { 'content-type': 'application/json' }
+            });
+        }
+        throw new Error(`unexpected fetch: ${url}`);
+    });
+    try {
+        const transactions = await searchTransactions({
+            startDate: '2026-12-01T00:00:00.000Z',
+            endDate: '2026-12-20T00:00:00.000Z'
+        });
+        assert.deepEqual(
+            transactions.transaction_details.map((row) => row.transaction_info.transaction_id),
+            ['TX-1', 'TX-2']
+        );
+        const disputes = await listPayPalDisputes({ startTime: '2026-12-01T00:00:00.000Z' });
+        assert.deepEqual(disputes.items.map((item) => item.dispute_id), ['PP-D-1', 'PP-D-2']);
+        assert.deepEqual(seen, { transactions: [1, 2], disputes: [1, 2] });
+    } finally {
+        restore();
+    }
+});
+
+test('a page cap reached with more pages left is an error, not a partial result', async () => {
+    clearPayPalTokenCache();
+    let transactionCalls = 0;
+    let disputeCalls = 0;
+    const restore = installFetch(async (url) => {
+        const parsed = new URL(String(url));
+        if (parsed.pathname === '/v1/oauth2/token') {
+            return response({ ok: true, status: 200, body: { access_token: 'token', expires_in: 3600 } });
+        }
+        if (parsed.pathname === '/v1/reporting/transactions') {
+            transactionCalls += 1;
+            return response({
+                ok: true,
+                status: 200,
+                body: {
+                    transaction_details: [{ transaction_info: { transaction_id: `TX-${transactionCalls}` } }],
+                    total_pages: 101
+                },
+                headers: { 'content-type': 'application/json' }
+            });
+        }
+        if (parsed.pathname === '/v1/customer/disputes') {
+            disputeCalls += 1;
+            return response({
+                ok: true,
+                status: 200,
+                body: {
+                    items: [{ dispute_id: `PP-D-${disputeCalls}` }],
+                    links: [{ rel: 'next', href: '/v1/customer/disputes?page=2' }]
+                },
+                headers: { 'content-type': 'application/json' }
+            });
+        }
+        throw new Error(`unexpected fetch: ${url}`);
+    });
+    try {
+        await assert.rejects(
+            () => searchTransactions({ startDate: '2026-12-01T00:00:00.000Z', endDate: '2026-12-31T23:59:59.000Z' }),
+            /transaction search has more than 100 pages.*shorten the date range/
+        );
+        assert.equal(transactionCalls, 100);
+        await assert.rejects(
+            () => listPayPalDisputes({ startTime: '2026-12-01T00:00:00.000Z' }),
+            /dispute list has more than 50 pages/
+        );
+        assert.equal(disputeCalls, 50);
     } finally {
         restore();
     }

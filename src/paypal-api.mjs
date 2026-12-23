@@ -313,9 +313,12 @@ export async function getPayPalOrderDetails(orderId) {
   return paypalRequest(`/v2/checkout/orders/${encodeURIComponent(id)}`, { token });
 }
 
-export async function searchTransactions({ startDate, endDate, transactionId, fields } = {}) {
+const MAX_TRANSACTION_SEARCH_PAGES = 100;
+const MAX_DISPUTE_LIST_PAGES = 50;
+
+export async function searchTransactions({ startDate, endDate, transactionId, fields, pageSize = 100 } = {}) {
   const token = await getPayPalAccessToken();
-  const params = new URLSearchParams();
+  const base = new URLSearchParams();
   // Default to last 30 days if not provided (required by API usually, but let's see)
   // Format: YYYY-MM-DDTHH:mm:ss.SSSZ
   if (!startDate) {
@@ -327,22 +330,64 @@ export async function searchTransactions({ startDate, endDate, transactionId, fi
      endDate = new Date().toISOString();
   }
 
-  params.append('start_date', startDate);
-  params.append('end_date', endDate);
+  base.append('start_date', startDate);
+  base.append('end_date', endDate);
   
-  if (transactionId) params.append('transaction_id', transactionId);
-  if (fields) params.append('fields', fields);
+  if (transactionId) base.append('transaction_id', transactionId);
+  if (fields) base.append('fields', fields);
 
-  return paypalRequest(`/v1/reporting/transactions?${params.toString()}`, { token });
+  // The API returns one page at a time. Read every page so a busy window
+  // cannot drop rows past the first page.
+  const details = [];
+  let first = null;
+  for (let page = 1; page <= MAX_TRANSACTION_SEARCH_PAGES; page += 1) {
+    const params = new URLSearchParams(base);
+    params.append('page_size', String(pageSize));
+    params.append('page', String(page));
+    const result = await paypalRequest(`/v1/reporting/transactions?${params.toString()}`, { token });
+    if (!first) first = result;
+    const rows = Array.isArray(result?.transaction_details) ? result.transaction_details : [];
+    details.push(...rows);
+    if (rows.length === 0) break;
+    const totalPages = Number(result?.total_pages);
+    const hasMore = Number.isFinite(totalPages) && totalPages > 0
+      ? page < totalPages
+      : rows.length >= pageSize;
+    if (!hasMore) break;
+    if (page === MAX_TRANSACTION_SEARCH_PAGES) {
+      throw new Error(
+        `PayPal transaction search has more than ${MAX_TRANSACTION_SEARCH_PAGES} pages ` +
+        `(${MAX_TRANSACTION_SEARCH_PAGES * pageSize} records) in this window; shorten the date range`
+      );
+    }
+  }
+  return { ...first, transaction_details: details };
 }
 
-export async function listPayPalDisputes({ startTime, pageSize = 100 } = {}) {
+export async function listPayPalDisputes({ startTime, pageSize = 50 } = {}) {
   const token = await getPayPalAccessToken();
-  const params = new URLSearchParams();
-  if (startTime) params.append('start_time', startTime);
-  if (pageSize) params.append('page_size', String(pageSize));
-  const query = params.toString();
-  return paypalRequest(`/v1/customer/disputes${query ? `?${query}` : ''}`, { token });
+  // The list returns one page at a time (page_size max 50). Follow the
+  // "next" link so a busy window cannot drop disputes past the first page.
+  const items = [];
+  let first = null;
+  for (let page = 1; page <= MAX_DISPUTE_LIST_PAGES; page += 1) {
+    const params = new URLSearchParams();
+    if (startTime) params.append('start_time', startTime);
+    if (pageSize) params.append('page_size', String(pageSize));
+    params.append('page', String(page));
+    const result = await paypalRequest(`/v1/customer/disputes?${params.toString()}`, { token });
+    if (!first) first = result;
+    const rows = Array.isArray(result?.items) ? result.items : [];
+    items.push(...rows);
+    if (rows.length === 0) break;
+    const links = Array.isArray(result?.links) ? result.links : [];
+    const hasNext = links.some((link) => String(link?.rel ?? '').toLowerCase() === 'next');
+    if (!hasNext) break;
+    if (page === MAX_DISPUTE_LIST_PAGES) {
+      throw new Error(`PayPal dispute list has more than ${MAX_DISPUTE_LIST_PAGES} pages; narrow the start time`);
+    }
+  }
+  return { ...first, items };
 }
 
 export async function getPayPalDisputeDetails(disputeId) {

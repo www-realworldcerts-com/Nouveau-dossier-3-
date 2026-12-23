@@ -155,6 +155,7 @@ function fileFulfillmentQueue(file) {
 }
 
 const FILE_RUN_STATE_KEY = '__last_success_at';
+const FILE_WATCHDOG_ALERT_KEY = '__watchdog_alert_at';
 
 function findingDetails(finding) {
   return {
@@ -191,7 +192,7 @@ function fileAlertStateStore(file) {
       const raw = read();
       const entries = {};
       for (const [fingerprint, value] of Object.entries(raw)) {
-        if (fingerprint === FILE_RUN_STATE_KEY) continue;
+        if (fingerprint === FILE_RUN_STATE_KEY || fingerprint === FILE_WATCHDOG_ALERT_KEY) continue;
         if (typeof value === 'string') {
           entries[fingerprint] = { last_event_at: value, updated_at: value, resolved_at: null };
         } else if (value && typeof value === 'object') {
@@ -204,12 +205,14 @@ function fileAlertStateStore(file) {
         }
       }
       const lastSuccessAt = typeof raw[FILE_RUN_STATE_KEY] === 'string' ? raw[FILE_RUN_STATE_KEY] : null;
-      return { entries, now: at.toISOString(), lastSuccessAt };
+      const lastAlertAt = typeof raw[FILE_WATCHDOG_ALERT_KEY] === 'string' ? raw[FILE_WATCHDOG_ALERT_KEY] : null;
+      return { entries, now: at.toISOString(), lastSuccessAt, lastAlertAt };
     },
     async loadRunState(at = new Date()) {
       const raw = read();
       const lastSuccessAt = typeof raw[FILE_RUN_STATE_KEY] === 'string' ? raw[FILE_RUN_STATE_KEY] : null;
-      return { lastSuccessAt, now: at.toISOString() };
+      const lastAlertAt = typeof raw[FILE_WATCHDOG_ALERT_KEY] === 'string' ? raw[FILE_WATCHDOG_ALERT_KEY] : null;
+      return { lastSuccessAt, lastAlertAt, now: at.toISOString() };
     },
     async save(findings, at = new Date()) {
       const raw = read();
@@ -240,8 +243,15 @@ function fileAlertStateStore(file) {
     async saveRun(at = new Date()) {
       const raw = read();
       raw[FILE_RUN_STATE_KEY] = at.toISOString();
+      delete raw[FILE_WATCHDOG_ALERT_KEY];
       write(raw);
       return raw[FILE_RUN_STATE_KEY];
+    },
+    async saveWatchdogAlert(at = new Date()) {
+      const raw = read();
+      raw[FILE_WATCHDOG_ALERT_KEY] = at.toISOString();
+      write(raw);
+      return raw[FILE_WATCHDOG_ALERT_KEY];
     },
     async markResolved(fingerprint, at = new Date()) {
       const raw = read();
@@ -279,6 +289,10 @@ const CREATE_RUN_STATE_TABLE = `CREATE TABLE IF NOT EXISTS refund_reconciliation
   last_success_at timestamptz NOT NULL,
   updated_at timestamptz NOT NULL DEFAULT now()
 )`;
+const CREATE_WATCHDOG_ALERT_TABLE = `CREATE TABLE IF NOT EXISTS refund_reconciliation_watchdog (
+  job text PRIMARY KEY,
+  last_alert_at timestamptz NOT NULL
+)`;
 const RUN_JOB = 'refund_reconciliation';
 
 function postgresAlertStateStore(pg) {
@@ -290,6 +304,7 @@ function postgresAlertStateStore(pg) {
         await pg.query(ADD_ALERT_STATE_RESOLVED_COLUMN);
         await pg.query(ADD_ALERT_STATE_FINDING_COLUMNS);
         await pg.query(CREATE_RUN_STATE_TABLE);
+        await pg.query(CREATE_WATCHDOG_ALERT_TABLE);
       })().catch((error) => {
         ready = null;
         throw new Error(`could not create or update refund_reconciliation_state table (${error?.message ?? error}). Run npm run db:migrate with a database owner.`);
@@ -321,7 +336,14 @@ function postgresAlertStateStore(pg) {
       const lastSuccessAt = runResult?.rows?.[0]?.last_success_at
         ? new Date(runResult.rows[0].last_success_at).toISOString()
         : null;
-      return { entries, now: stateNow || at.toISOString(), lastSuccessAt };
+      const alertResult = await pg.query(
+        'SELECT last_alert_at FROM refund_reconciliation_watchdog WHERE job = $1',
+        [RUN_JOB]
+      );
+      const lastAlertAt = alertResult?.rows?.[0]?.last_alert_at
+        ? new Date(alertResult.rows[0].last_alert_at).toISOString()
+        : null;
+      return { entries, now: stateNow || at.toISOString(), lastSuccessAt, lastAlertAt };
     },
     async loadRunState(at = new Date()) {
       await ensureTable();
@@ -330,9 +352,16 @@ function postgresAlertStateStore(pg) {
         [RUN_JOB]
       );
       const row = result?.rows?.[0];
+      const alertResult = await pg.query(
+        'SELECT last_alert_at, now() AS state_now FROM refund_reconciliation_watchdog WHERE job = $1',
+        [RUN_JOB]
+      );
+      const alertRow = alertResult?.rows?.[0];
+      const stateNow = alertRow?.state_now || row?.state_now;
       return {
         lastSuccessAt: row?.last_success_at ? new Date(row.last_success_at).toISOString() : null,
-        now: row?.state_now ? new Date(row.state_now).toISOString() : at.toISOString()
+        lastAlertAt: alertRow?.last_alert_at ? new Date(alertRow.last_alert_at).toISOString() : null,
+        now: stateNow ? new Date(stateNow).toISOString() : at.toISOString()
       };
     },
     async save(findings) {
@@ -387,7 +416,21 @@ function postgresAlertStateStore(pg) {
            updated_at = now()`,
         [RUN_JOB, stamp]
       );
+      await pg.query('DELETE FROM refund_reconciliation_watchdog WHERE job = $1', [RUN_JOB]);
       return stamp;
+    },
+    async saveWatchdogAlert() {
+      await ensureTable();
+      // The database clock matches the now() returned by loadRunState.
+      const result = await pg.query(
+        `INSERT INTO refund_reconciliation_watchdog (job, last_alert_at)
+         VALUES ($1, now())
+         ON CONFLICT (job) DO UPDATE SET last_alert_at = now()
+         RETURNING last_alert_at`,
+        [RUN_JOB]
+      );
+      const stamp = result?.rows?.[0]?.last_alert_at;
+      return stamp ? new Date(stamp).toISOString() : null;
     },
     async markResolved(fingerprint) {
       await ensureTable();
@@ -796,6 +839,17 @@ export async function checkRefundReconciliationWatchdog({
     return { stale: false, last_success_at: loaded.lastSuccessAt, gap_ms: gapMs, alert: null };
   }
 
+  // One outage gets one email per cooldown, not one every 30 minutes.
+  const lastAlertMs = Date.parse(loaded?.lastAlertAt || '');
+  if (Number.isFinite(lastAlertMs) && nowMs - lastAlertMs < alertCooldownMs(env)) {
+    return {
+      stale: true,
+      last_success_at: loaded.lastSuccessAt,
+      gap_ms: gapMs,
+      alert: { ok: true, skipped: 'THROTTLED' }
+    };
+  }
+
   const reason = Number.isFinite(lastMs)
     ? `The last successful scan was ${formatGap(gapMs)} ago (${loaded.lastSuccessAt}), longer than the ${formatGap(limitMs)} limit.`
     : 'No successful scan is recorded.';
@@ -815,6 +869,7 @@ export async function checkRefundReconciliationWatchdog({
       from: env.FULFILLMENT_FROM_EMAIL || 'billing@realworldcerts.com'
     }
   );
+  if (result.ok === true) await store.saveWatchdogAlert(at);
   return {
     stale: true,
     last_success_at: loaded.lastSuccessAt,
@@ -934,9 +989,16 @@ export async function reconcileRefundedAccess({
   if (alertSupport && alertStateStore && !loaded.errors.length) {
     const gapProblem = runHealth.missed_run || runHealth.gap_exceeds_lookback;
     if (gapProblem) {
-      const runAlert = await sendRunHealthAlert(runHealth, { env, fetchImpl });
-      runHealth.alert = runAlert;
-      if (runAlert.ok === true) await alertStateStore.saveRun(at);
+      if (alertState?.lastAlertAt) {
+        // The watchdog already emailed support about this outage. A successful
+        // scan clears its alert time, so a set value belongs to this gap.
+        runHealth.alert = { ok: true, skipped: 'ALREADY_ALERTED' };
+        await alertStateStore.saveRun(at);
+      } else {
+        const runAlert = await sendRunHealthAlert(runHealth, { env, fetchImpl });
+        runHealth.alert = runAlert;
+        if (runAlert.ok === true) await alertStateStore.saveRun(at);
+      }
     } else {
       await alertStateStore.saveRun(at);
     }

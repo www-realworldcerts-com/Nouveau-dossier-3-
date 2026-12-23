@@ -326,9 +326,17 @@ on its own schedule. It runs `node scripts/check-refund-reconciliation.mjs`
 (also `npm run reconcile:refunds:watchdog`), reads the stored `last_success_at`
 from `refund_reconciliation_runs` in Postgres or `<queue file>.alerts.json`,
 and emails support when no successful scan is recorded or the last scan is
-older than `REFUND_RECONCILIATION_MISSED_RUN_MS` (default 90 minutes). The
-subject starts with `ACTION REQUIRED: scheduled refund reconciliation is not
-running`. The CLI prints `FINDING REFUND_RECONCILIATION_STOPPED [critical]`
+older than `REFUND_RECONCILIATION_MISSED_RUN_MS` (default 90 minutes). One
+outage sends at most one watchdog email per
+`REFUND_RECONCILIATION_ALERT_COOLDOWN_MS` (default 24 hours). The alert time is
+stored in `refund_reconciliation_watchdog` in Postgres (migration 006) or under
+`__watchdog_alert_at` in `<queue file>.alerts.json`. While the cooldown holds,
+the report has `alert.skipped: 'THROTTLED'` and the CLI prints `cooldown`. A
+successful scan clears the watchdog alert state. When the watchdog already
+emailed about the outage, the next successful scan does not send its own gap
+alert: `run_health.alert` has `skipped: 'ALREADY_ALERTED'` and the CLI prints
+`schedule alert: skipped (watchdog already alerted)`. The subject starts with
+`ACTION REQUIRED: scheduled refund reconciliation is not running`. The CLI prints `FINDING REFUND_RECONCILIATION_STOPPED [critical]`
 when the scan is stale. Exit codes are `0` fresh, `2` stale with the alert
 sent, and `1` error or the alert failed; a stale exit makes the watchdog run
 fail too, so the schedule cannot stay silent. `--queue <file>` checks a local

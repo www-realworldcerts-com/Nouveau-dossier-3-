@@ -188,8 +188,9 @@ test('Postgres auto-revoke marks a confirmed refund REFUNDED and the read-back b
 test('Postgres watchdog alerts support when the reconciliation schedule is stale', async (t) => {
   const { db, client } = await openMigratedDb(t);
   const { sent, fetchImpl } = emailCapture();
+  const watchdogEnv = { ...env, REFUND_RECONCILIATION_ALERT_COOLDOWN_MS: '0' };
 
-  const missing = await checkRefundReconciliationWatchdog({ env, client, fetchImpl });
+  const missing = await checkRefundReconciliationWatchdog({ env: watchdogEnv, client, fetchImpl });
   assert.equal(missing.stale, true);
   assert.equal(missing.last_success_at, null);
   assert.equal(missing.alert.ok, true);
@@ -200,14 +201,14 @@ test('Postgres watchdog alerts support when the reconciliation schedule is stale
     `INSERT INTO refund_reconciliation_runs (job, last_success_at)
      VALUES ('refund_reconciliation', now() - interval '2 hours')`
   );
-  const stale = await checkRefundReconciliationWatchdog({ env, client, fetchImpl });
+  const stale = await checkRefundReconciliationWatchdog({ env: watchdogEnv, client, fetchImpl });
   assert.equal(stale.stale, true);
   assert.equal(stale.alert.ok, true);
   assert.equal(sent.length, 2);
   assert.match(sent[1].text, /last successful scan was 2 hours ago/);
 
   await db.query(`UPDATE refund_reconciliation_runs SET last_success_at = now() WHERE job = 'refund_reconciliation'`);
-  const fresh = await checkRefundReconciliationWatchdog({ env, client, fetchImpl });
+  const fresh = await checkRefundReconciliationWatchdog({ env: watchdogEnv, client, fetchImpl });
   assert.equal(fresh.stale, false);
   assert.equal(fresh.alert, null);
   assert.equal(sent.length, 2, 'a fresh scan sends no alert');

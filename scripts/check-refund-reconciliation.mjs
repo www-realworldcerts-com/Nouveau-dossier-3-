@@ -54,9 +54,11 @@ async function main() {
   } else if (!report.stale) {
     console.log(`Refund reconciliation schedule is running (last success: ${report.last_success_at}).`);
   } else {
-    const status = report.alert?.ok
-      ? 'sent'
-      : `failed (${report.alert?.reason || 'unknown'})`;
+    const status = report.alert?.skipped === 'THROTTLED'
+      ? 'cooldown (already sent within the cooldown)'
+      : report.alert?.ok
+        ? 'sent'
+        : `failed (${report.alert?.reason || 'unknown'})`;
     console.log(
       `FINDING REFUND_RECONCILIATION_STOPPED [critical] Last successful scan: ` +
       `${report.last_success_at || 'none'}. Support alert: ${status}.`

@@ -109,7 +109,9 @@ async function main() {
       console.log(`  RUN GAP: ${reasons.join('; ')}`);
       const status = !runHealth.alert
         ? 'disabled'
-        : runHealth.alert.ok ? 'sent' : `failed (${runHealth.alert.reason || 'unknown'})`;
+        : runHealth.alert.skipped === 'ALREADY_ALERTED'
+          ? 'skipped (watchdog already alerted)'
+          : runHealth.alert.ok ? 'sent' : `failed (${runHealth.alert.reason || 'unknown'})`;
       console.log(`  schedule alert: ${status}`);
     }
     if (report.auto_revoked_count) {

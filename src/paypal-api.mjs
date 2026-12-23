@@ -386,29 +386,62 @@ export async function searchTransactions({ startDate, endDate, transactionId, fi
   return { ...first, transaction_details: details };
 }
 
-export async function listPayPalDisputes({ startTime, pageSize = 50 } = {}) {
-  const token = await getPayPalAccessToken();
-  // The list returns one page at a time (page_size max 50). Follow the
-  // "next" link so a busy window cannot drop disputes past the first page.
+async function fetchDisputeWindow({ token, startTime, updateTimeAfter, updateTimeBefore, pageSize }) {
+  const base = new URLSearchParams();
+  if (startTime) base.append('start_time', startTime);
+  if (updateTimeAfter) base.append('update_time_after', updateTimeAfter);
+  if (updateTimeBefore) base.append('update_time_before', updateTimeBefore);
+  if (pageSize) base.append('page_size', String(pageSize));
+
   const items = [];
   let first = null;
   for (let page = 1; page <= MAX_DISPUTE_LIST_PAGES; page += 1) {
-    const params = new URLSearchParams();
-    if (startTime) params.append('start_time', startTime);
-    if (pageSize) params.append('page_size', String(pageSize));
+    const params = new URLSearchParams(base);
     params.append('page', String(page));
     const result = await paypalRequest(`/v1/customer/disputes?${params.toString()}`, { token });
     if (!first) first = result;
     const rows = Array.isArray(result?.items) ? result.items : [];
     items.push(...rows);
-    if (rows.length === 0) break;
+    if (rows.length === 0) return { first, items, capped: false };
     const links = Array.isArray(result?.links) ? result.links : [];
     const hasNext = links.some((link) => String(link?.rel ?? '').toLowerCase() === 'next');
-    if (!hasNext) break;
-    if (page === MAX_DISPUTE_LIST_PAGES) {
-      throw new Error(`PayPal dispute list has more than ${MAX_DISPUTE_LIST_PAGES} pages; narrow the start time`);
-    }
+    if (!hasNext) return { first, items, capped: false };
   }
+  return { first, items, capped: true };
+}
+
+export async function listPayPalDisputes({ startTime, endTime, pageSize = 50 } = {}) {
+  const token = await getPayPalAccessToken();
+  // The list returns one page at a time (page_size max 50). Follow the
+  // "next" link so a busy window cannot drop disputes past the first page.
+  // If a window still reaches the page cap, split it in half by update time
+  // and fetch both halves instead of failing. start_time is creation time;
+  // update_time_after/before bound the same field on both sides of the split.
+  const fromMs = startTime ? Date.parse(startTime) : NaN;
+  const toMs = endTime ? Date.parse(endTime) : Date.now();
+  const bounded = Number.isFinite(fromMs) && Number.isFinite(toMs);
+
+  const collect = async (updateFromMs, updateToMs) => {
+    const result = await fetchDisputeWindow({
+      token,
+      startTime,
+      updateTimeAfter: bounded ? new Date(updateFromMs).toISOString() : undefined,
+      updateTimeBefore: bounded ? new Date(updateToMs).toISOString() : undefined,
+      pageSize
+    });
+    if (!result.capped) return result;
+    if (!bounded || updateToMs - updateFromMs < 2) {
+      throw new Error(
+        `PayPal dispute list has more than ${MAX_DISPUTE_LIST_PAGES} pages ` +
+        `(${MAX_DISPUTE_LIST_PAGES * pageSize} disputes) in a window that cannot be split further`
+      );
+    }
+    const midMs = Math.floor((updateFromMs + updateToMs) / 2);
+    const left = await collect(updateFromMs, midMs);
+    const right = await collect(midMs + 1, updateToMs);
+    return { first: left.first, items: [...left.items, ...right.items] };
+  };
+  const { first, items } = await collect(fromMs, toMs);
   return { ...first, items };
 }
 

@@ -299,7 +299,54 @@ test('transaction search splits the date window when it reaches the page cap', a
     }
 });
 
-test('a dispute page cap reached with more pages left is an error, not a partial result', async () => {
+test('dispute list splits the update-time window when it reaches the page cap', async () => {
+    clearPayPalTokenCache();
+    const start = '2026-12-01T00:00:00.000Z';
+    const end = '2026-12-31T00:00:00.000Z';
+    const splitWindows = [];
+    let fullWindowCalls = 0;
+    const restore = installFetch(async (url) => {
+        const parsed = new URL(String(url));
+        if (parsed.pathname === '/v1/oauth2/token') {
+            return response({ ok: true, status: 200, body: { access_token: 'token', expires_in: 3600 } });
+        }
+        const after = parsed.searchParams.get('update_time_after');
+        const before = parsed.searchParams.get('update_time_before');
+        const nextLink = [{ rel: 'next', href: '/v1/customer/disputes?page=2' }];
+        if (after === start && before === end) {
+            fullWindowCalls += 1;
+            return response({
+                ok: true,
+                status: 200,
+                body: { items: [{ dispute_id: 'PP-D-FULL' }], links: nextLink },
+                headers: { 'content-type': 'application/json' }
+            });
+        }
+        splitWindows.push({ after, before });
+        return response({
+            ok: true,
+            status: 200,
+            body: { items: [{ dispute_id: `PP-D-${after}` }] },
+            headers: { 'content-type': 'application/json' }
+        });
+    });
+    try {
+        const disputes = await listPayPalDisputes({ startTime: start, endTime: end });
+        assert.equal(fullWindowCalls, 50);
+        assert.deepEqual(splitWindows, [
+            { after: start, before: '2026-12-16T00:00:00.000Z' },
+            { after: '2026-12-16T00:00:00.001Z', before: end }
+        ]);
+        assert.deepEqual(
+            disputes.items.map((item) => item.dispute_id),
+            ['PP-D-2026-12-01T00:00:00.000Z', 'PP-D-2026-12-16T00:00:00.001Z']
+        );
+    } finally {
+        restore();
+    }
+});
+
+test('a dispute page cap in a window that cannot be split further is an error', async () => {
     clearPayPalTokenCache();
     let disputeCalls = 0;
     const restore = installFetch(async (url) => {
@@ -323,7 +370,10 @@ test('a dispute page cap reached with more pages left is an error, not a partial
     });
     try {
         await assert.rejects(
-            () => listPayPalDisputes({ startTime: '2026-12-01T00:00:00.000Z' }),
+            () => listPayPalDisputes({
+                startTime: '2026-12-01T00:00:00.000Z',
+                endTime: '2026-12-01T00:00:00.000Z'
+            }),
             /dispute list has more than 50 pages/
         );
         assert.equal(disputeCalls, 50);

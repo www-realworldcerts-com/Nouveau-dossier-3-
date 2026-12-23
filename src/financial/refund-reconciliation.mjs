@@ -101,7 +101,7 @@ export async function loadPayPalRefundAndDisputeReferences({ paypal, from, to } 
   }
 
   try {
-    const response = await paypal.listDisputes({ startTime: from.toISOString() });
+    const response = await paypal.listDisputes({ startTime: from.toISOString(), endTime: to.toISOString() });
     // The list endpoint returns summaries without transaction ids, so each
     // dispute is read in full.
     const items = Array.isArray(response?.items) ? response.items : [];

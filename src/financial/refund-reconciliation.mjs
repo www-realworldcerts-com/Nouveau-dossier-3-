@@ -332,11 +332,12 @@ function postgresAlertStateStore(pg) {
         if (row.state_now) stateNow = new Date(row.state_now).toISOString();
       }
       const runResult = await pg.query(
-        'SELECT last_success_at FROM refund_reconciliation_runs WHERE job = $1',
+        'SELECT last_success_at, now() AS state_now FROM refund_reconciliation_runs WHERE job = $1',
         [RUN_JOB]
       );
-      const lastSuccessAt = runResult?.rows?.[0]?.last_success_at
-        ? new Date(runResult.rows[0].last_success_at).toISOString()
+      const runRow = runResult?.rows?.[0];
+      const lastSuccessAt = runRow?.last_success_at
+        ? new Date(runRow.last_success_at).toISOString()
         : null;
       const alertResult = await pg.query(
         'SELECT last_alert_at FROM refund_reconciliation_watchdog WHERE job = $1',
@@ -345,7 +346,13 @@ function postgresAlertStateStore(pg) {
       const lastAlertAt = alertResult?.rows?.[0]?.last_alert_at
         ? new Date(alertResult.rows[0].last_alert_at).toISOString()
         : null;
-      return { entries, now: stateNow || at.toISOString(), lastSuccessAt, lastAlertAt };
+      const clockNow = runRow?.state_now || stateNow;
+      return {
+        entries,
+        now: clockNow ? new Date(clockNow).toISOString() : at.toISOString(),
+        lastSuccessAt,
+        lastAlertAt
+      };
     },
     async loadRunState(at = new Date()) {
       await ensureTable();
@@ -407,19 +414,21 @@ function postgresAlertStateStore(pg) {
         await pg.query('DELETE FROM refund_reconciliation_state WHERE fingerprint = $1', [fingerprint]);
       }
     },
-    async saveRun(at = new Date()) {
+    async saveRun() {
       await ensureTable();
-      const stamp = at.toISOString();
-      await pg.query(
+      // The database clock matches the now() returned by load and loadRunState.
+      const result = await pg.query(
         `INSERT INTO refund_reconciliation_runs (job, last_success_at)
-         VALUES ($1, $2::timestamptz)
+         VALUES ($1, now())
          ON CONFLICT (job) DO UPDATE SET
-           last_success_at = EXCLUDED.last_success_at,
-           updated_at = now()`,
-        [RUN_JOB, stamp]
+           last_success_at = now(),
+           updated_at = now()
+         RETURNING last_success_at`,
+        [RUN_JOB]
       );
       await pg.query('DELETE FROM refund_reconciliation_watchdog WHERE job = $1', [RUN_JOB]);
-      return stamp;
+      const stamp = result?.rows?.[0]?.last_success_at;
+      return stamp ? new Date(stamp).toISOString() : null;
     },
     async saveWatchdogAlert() {
       await ensureTable();
@@ -914,20 +923,24 @@ export async function reconcileRefundedAccess({
     queue = loadedQueue.queue;
   }
   const alertState = alertStateStore ? await alertStateStore.load(at) : null;
+  // Postgres run state uses the database clock for last_success_at, the gap
+  // check and the watchdog, so compare all of them on that one clock.
+  const clockMs = Date.parse(alertState?.now || '') || at.getTime();
+  const clockAt = new Date(clockMs);
 
   // Scan from before the last successful run when it is older than the
   // lookback window, so refunds in the gap are not missed. Add one day of
   // overlap because PayPal can record a refund with a delay. The scan is
   // capped at catchUpMaxDays days so a very long gap cannot make one run huge.
   const lastSuccessMs = alertState?.lastSuccessAt ? Date.parse(alertState.lastSuccessAt) : NaN;
-  const gapDays = Number.isFinite(lastSuccessMs) ? (at.getTime() - lastSuccessMs) / 86400000 : 0;
+  const gapDays = Number.isFinite(lastSuccessMs) ? (clockMs - lastSuccessMs) / 86400000 : 0;
   const effectiveLookbackDays = Math.max(
     Number(lookbackDays),
     Math.min(safeCatchUpMaxDays, gapDays + 1)
   );
-  const from = new Date(at.getTime() - effectiveLookbackDays * 86400000);
+  const from = new Date(clockMs - effectiveLookbackDays * 86400000);
 
-  const loaded = await loadPayPalRefundAndDisputeReferences({ paypal, from, to: at });
+  const loaded = await loadPayPalRefundAndDisputeReferences({ paypal, from, to: clockAt });
 
   const found = findRefundedOrdersWithLiveAccess({
     references: [...loaded.refunds, ...loaded.disputes],
@@ -941,7 +954,7 @@ export async function reconcileRefundedAccess({
     ? found.live_access.filter((order) => order.kind === 'refund' && order.order_id)
     : [];
   for (const order of revocable) {
-    const result = await revokeConfirmedRefund(order, { queue, at });
+    const result = await revokeConfirmedRefund(order, { queue, at: clockAt });
     if (result.revoked) {
       revokedFindings.add(alertFingerprint(order));
       autoRevoked.push({
@@ -976,14 +989,14 @@ export async function reconcileRefundedAccess({
       env,
       fetchImpl,
       store: alertStateStore,
-      at,
+      at: clockAt,
       loadedState: alertState
     })
     : null;
 
   const runHealth = assessRunHealth({
     lastSuccessAt: alertState?.lastSuccessAt || null,
-    at,
+    at: clockAt,
     scanWindowDays: effectiveLookbackDays,
     env
   });
@@ -995,20 +1008,20 @@ export async function reconcileRefundedAccess({
         // The watchdog already emailed support about this outage. A successful
         // scan clears its alert time, so a set value belongs to this gap.
         runHealth.alert = { ok: true, skipped: 'ALREADY_ALERTED' };
-        await alertStateStore.saveRun(at);
+        await alertStateStore.saveRun(clockAt);
       } else {
         const runAlert = await sendRunHealthAlert(runHealth, { env, fetchImpl });
         runHealth.alert = runAlert;
-        if (runAlert.ok === true) await alertStateStore.saveRun(at);
+        if (runAlert.ok === true) await alertStateStore.saveRun(clockAt);
       }
     } else {
-      await alertStateStore.saveRun(at);
+      await alertStateStore.saveRun(clockAt);
     }
   }
 
   return {
-    at: at.toISOString(),
-    window: { from: from.toISOString(), to: at.toISOString() },
+    at: clockAt.toISOString(),
+    window: { from: from.toISOString(), to: clockAt.toISOString() },
     queue: queueSource,
     scanned_refunds: loaded.refunds.length,
     scanned_disputes: loaded.disputes.length,

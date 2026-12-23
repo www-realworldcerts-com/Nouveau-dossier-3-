@@ -649,7 +649,7 @@ test('reconciliation revokes a confirmed refund in Postgres and confirms the row
       if (sql.startsWith('CREATE TABLE IF NOT EXISTS refund_reconciliation_watchdog')) return { rows: [] };
       if (sql.startsWith('SELECT last_alert_at FROM refund_reconciliation_watchdog')) return { rows: [] };
       if (sql.startsWith('SELECT fingerprint, last_event_at')) return { rows: [] };
-      if (sql.startsWith('SELECT last_success_at FROM refund_reconciliation_runs')) return { rows: [] };
+      if (sql.startsWith('SELECT last_success_at, now() AS state_now FROM refund_reconciliation_runs')) return { rows: [] };
       throw new Error(`unexpected query: ${sql}`);
     }
   };
@@ -688,7 +688,7 @@ test('a confirmed refund with an unconfirmed queue write stays a live-access fin
       if (sql.startsWith('CREATE TABLE IF NOT EXISTS refund_reconciliation_watchdog')) return { rows: [] };
       if (sql.startsWith('SELECT last_alert_at FROM refund_reconciliation_watchdog')) return { rows: [] };
       if (sql.startsWith('SELECT fingerprint, last_event_at')) return { rows: [] };
-      if (sql.startsWith('SELECT last_success_at FROM refund_reconciliation_runs')) return { rows: [] };
+      if (sql.startsWith('SELECT last_success_at, now() AS state_now FROM refund_reconciliation_runs')) return { rows: [] };
       throw new Error(`unexpected query: ${sql}`);
     }
   };
@@ -763,7 +763,7 @@ test('reconciliation creates a missing alert state table and throttles on the ne
       if (sql.startsWith('CREATE TABLE IF NOT EXISTS refund_reconciliation_runs')) return { rows: [] };
       if (sql.startsWith('CREATE TABLE IF NOT EXISTS refund_reconciliation_watchdog')) return { rows: [] };
       if (sql.startsWith('SELECT last_alert_at FROM refund_reconciliation_watchdog')) return { rows: [] };
-      if (sql.startsWith('SELECT last_success_at FROM refund_reconciliation_runs')) return { rows: [] };
+      if (sql.startsWith('SELECT last_success_at, now() AS state_now FROM refund_reconciliation_runs')) return { rows: [] };
       if (sql.startsWith('INSERT INTO refund_reconciliation_runs')) return { rows: [] };
       if (sql.startsWith('DELETE FROM refund_reconciliation_watchdog')) return { rows: [] };
       throw new Error(`unexpected query: ${sql}`);
@@ -891,7 +891,7 @@ test('Postgres reminders use database time and stop when a finding is resolved',
       if (sql.startsWith('CREATE TABLE IF NOT EXISTS refund_reconciliation_runs')) return { rows: [] };
       if (sql.startsWith('CREATE TABLE IF NOT EXISTS refund_reconciliation_watchdog')) return { rows: [] };
       if (sql.startsWith('SELECT last_alert_at FROM refund_reconciliation_watchdog')) return { rows: [] };
-      if (sql.startsWith('SELECT last_success_at FROM refund_reconciliation_runs')) return { rows: [] };
+      if (sql.startsWith('SELECT last_success_at, now() AS state_now FROM refund_reconciliation_runs')) return { rows: [] };
       if (sql.startsWith('INSERT INTO refund_reconciliation_runs')) return { rows: [] };
       if (sql.startsWith('DELETE FROM refund_reconciliation_watchdog')) return { rows: [] };
       throw new Error(`unexpected query: ${sql}`);
@@ -960,7 +960,7 @@ test('an unresolved Postgres finding reminds after it leaves the PayPal lookback
       if (sql.startsWith('CREATE TABLE IF NOT EXISTS refund_reconciliation_runs')) return { rows: [] };
       if (sql.startsWith('CREATE TABLE IF NOT EXISTS refund_reconciliation_watchdog')) return { rows: [] };
       if (sql.startsWith('SELECT last_alert_at FROM refund_reconciliation_watchdog')) return { rows: [] };
-      if (sql.startsWith('SELECT last_success_at FROM refund_reconciliation_runs')) return { rows: [] };
+      if (sql.startsWith('SELECT last_success_at, now() AS state_now FROM refund_reconciliation_runs')) return { rows: [] };
       if (sql.startsWith('INSERT INTO refund_reconciliation_runs')) return { rows: [] };
       if (sql.startsWith('DELETE FROM refund_reconciliation_watchdog')) return { rows: [] };
       if (sql.startsWith('SELECT fingerprint, last_event_at, updated_at, resolved_at, order_id')) {

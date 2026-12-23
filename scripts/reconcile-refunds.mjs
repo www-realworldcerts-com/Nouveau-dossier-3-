@@ -105,7 +105,7 @@ async function main() {
     if (runProblem) {
       const reasons = [];
       if (runHealth.missed_run) reasons.push(`missed scheduled run (gap ${Math.round(runHealth.gap_ms / 60000)} minute(s), last success ${runHealth.last_success_at})`);
-      if (runHealth.gap_exceeds_lookback) reasons.push('gap exceeds lookback window');
+      if (runHealth.gap_exceeds_lookback) reasons.push(`gap exceeds ${runHealth.scan_window_days}-day scan window`);
       console.log(`  RUN GAP: ${reasons.join('; ')}`);
       const status = !runHealth.alert
         ? 'disabled'

@@ -317,7 +317,7 @@ test('an unresolved live-access finding reminds after the cooldown until marked 
   assert.equal(sent.length, 2, 'a resolved finding does not remind again');
 });
 
-test('alerts support when a scheduled run is missed or the scan gap exceeds the lookback window', async () => {
+test('alerts support when a scheduled run is missed or the scan gap exceeds the scan window', async () => {
   const queueFile = path.join(tempDir(), 'fulfillment_queue.log');
   fs.writeFileSync(queueFile, '');
   const sent = [];
@@ -354,13 +354,92 @@ test('alerts support when a scheduled run is missed or the scan gap exceeds the 
   assert.equal(sent.length, 1);
 
   const gapAt = new Date(t0.getTime() + 2 * 60 * 60 * 1000 + 15 * 60 * 1000 + 31 * 86400000);
-  const gap = await reconcileRefundedAccess({ ...base, now: gapAt });
-  assert.equal(gap.run_health.missed_run, true);
-  assert.equal(gap.run_health.gap_exceeds_lookback, true);
-  assert.equal(gap.run_health.alert.ok, true);
+  const caughtUp = await reconcileRefundedAccess({ ...base, now: gapAt });
+  assert.equal(caughtUp.run_health.missed_run, true);
+  assert.equal(caughtUp.run_health.gap_exceeds_lookback, false, 'catch-up scans a 31-day gap');
+  assert.equal(caughtUp.run_health.alert.ok, true);
   assert.equal(sent.length, 2);
-  assert.match(sent[1].subject, /lookback window/);
-  assert.match(sent[1].text, /30-day lookback window/);
+  assert.match(sent[1].subject, /missed scheduled runs/);
+  assert.doesNotMatch(sent[1].text, /not scanned/);
+
+  const tooLong = await reconcileRefundedAccess({ ...base, now: new Date(gapAt.getTime() + 91 * 86400000) });
+  assert.equal(tooLong.run_health.missed_run, true);
+  assert.equal(tooLong.run_health.gap_exceeds_lookback, true);
+  assert.equal(tooLong.run_health.scan_window_days, 90);
+  assert.equal(tooLong.run_health.alert.ok, true);
+  assert.equal(sent.length, 3);
+  assert.match(sent[2].subject, /scan window/);
+  assert.match(sent[2].text, /90-day scan window, so some refunds or disputes were not scanned/);
+});
+
+test('the catch-up scan starts one day before the last success and is capped at 90 days', async () => {
+  const runWithGap = async (gapDays) => {
+    const queueFile = path.join(tempDir(), 'fulfillment_queue.log');
+    fs.writeFileSync(queueFile, '');
+    const now = new Date('2026-12-23T00:00:00Z');
+    const lastSuccessAt = new Date(now.getTime() - gapDays * 86400000);
+    fs.writeFileSync(`${queueFile}.alerts.json`, JSON.stringify({
+      __last_success_at: lastSuccessAt.toISOString()
+    }));
+    const calls = [];
+    const paypal = fakePaypal({});
+    paypal.searchTransactions = async (args) => {
+      calls.push(args);
+      return { transaction_details: [] };
+    };
+    const report = await reconcileRefundedAccess({ paypal, queueFile, now, alertSupport: false });
+    return { report, calls, now };
+  };
+
+  const beyondLookback = await runWithGap(45);
+  assert.equal(
+    beyondLookback.report.window.from,
+    new Date(beyondLookback.now.getTime() - 46 * 86400000).toISOString(),
+    'the scan starts one day before the last success, not 30 days back'
+  );
+  assert.equal(beyondLookback.calls[0].startDate, beyondLookback.report.window.from);
+
+  const capped = await runWithGap(200);
+  assert.equal(
+    capped.report.window.from,
+    new Date(capped.now.getTime() - 90 * 86400000).toISOString(),
+    'a 200-day gap is scanned 90 days back'
+  );
+});
+
+test('PayPal refund search is split into 31-day chunks and merged without duplicates', async () => {
+  const from = new Date('2026-09-01T00:00:00Z');
+  const to = new Date('2026-12-01T00:00:00Z');
+  const calls = [];
+  const refund = (refundId, referenceId) => ({
+    transaction_info: {
+      transaction_id: refundId,
+      transaction_status: 'S',
+      transaction_event_code: 'T1107',
+      paypal_reference_id: referenceId,
+      transaction_initiation_date: '2026-10-01T00:00:00Z'
+    }
+  });
+  const paypal = {
+    searchTransactions: async ({ startDate, endDate }) => {
+      calls.push({ startDate, endDate });
+      const details = [refund('REFUND-A', 'CAP-A')];
+      if (calls.length === 2) details.push(refund('REFUND-B', 'CAP-B'), refund('REFUND-A', 'CAP-A'));
+      return { transaction_details: details };
+    },
+    listDisputes: async () => ({ items: [] }),
+    getDispute: async () => ({})
+  };
+  const loaded = await loadPayPalRefundAndDisputeReferences({ paypal, from, to });
+  assert.equal(loaded.errors.length, 0);
+  assert.equal(calls.length, 3, '91 days are split into 31-day chunks');
+  for (const call of calls) {
+    const spanMs = Date.parse(call.endDate) - Date.parse(call.startDate);
+    assert.ok(spanMs <= 31 * 86400000, `chunk is at most 31 days: ${call.startDate} to ${call.endDate}`);
+  }
+  assert.equal(calls[0].startDate, from.toISOString());
+  assert.equal(calls.at(-1).endDate, to.toISOString());
+  assert.deepEqual(loaded.refunds.map((row) => row.refund_id), ['REFUND-A', 'REFUND-B']);
 });
 
 test('the alert throttle ignores a skewed workflow runner clock', async () => {

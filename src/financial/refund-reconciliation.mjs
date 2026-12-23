@@ -590,15 +590,17 @@ function missedRunMs(env) {
   return Number.isFinite(ms) && ms >= 0 ? ms : DEFAULT_MISSED_RUN_MS;
 }
 
-function assessRunHealth({ lastSuccessAt, at, lookbackDays, env }) {
+function assessRunHealth({ lastSuccessAt, at, scanWindowDays, env }) {
   const previousMs = Date.parse(lastSuccessAt || '');
   const gapMs = Number.isFinite(previousMs) ? at.getTime() - previousMs : null;
-  const lookbackMs = Number(lookbackDays) * 86400000;
+  const windowDays = Math.ceil(Number(scanWindowDays));
+  const windowMs = windowDays * 86400000;
   return {
     last_success_at: lastSuccessAt || null,
     gap_ms: gapMs,
+    scan_window_days: Number.isFinite(windowDays) ? windowDays : null,
     missed_run: gapMs !== null && gapMs > missedRunMs(env),
-    gap_exceeds_lookback: gapMs !== null && Number.isFinite(lookbackMs) && lookbackMs >= 0 && gapMs > lookbackMs
+    gap_exceeds_lookback: gapMs !== null && Number.isFinite(windowMs) && windowMs >= 0 && gapMs > windowMs
   };
 }
 
@@ -610,19 +612,19 @@ function formatGap(ms) {
   return `${Math.round(hours / 24)} days`;
 }
 
-async function sendRunHealthAlert(runHealth, { env = process.env, fetchImpl = globalThis.fetch, lookbackDays = 30 } = {}) {
+async function sendRunHealthAlert(runHealth, { env = process.env, fetchImpl = globalThis.fetch } = {}) {
   const reasons = [];
   if (runHealth.missed_run) {
     reasons.push(`No scheduled refund reconciliation run succeeded for ${formatGap(runHealth.gap_ms)} (last success: ${runHealth.last_success_at}).`);
   }
   if (runHealth.gap_exceeds_lookback) {
-    reasons.push(`The gap is longer than the ${lookbackDays}-day lookback window, so some refunds or disputes were not scanned.`);
+    reasons.push(`The gap is longer than the ${runHealth.scan_window_days}-day scan window, so some refunds or disputes were not scanned.`);
   }
-  const subject = `ACTION REQUIRED: refund reconciliation ${runHealth.gap_exceeds_lookback ? 'scan gap exceeds lookback window' : 'missed scheduled runs'}`;
+  const subject = `ACTION REQUIRED: refund reconciliation ${runHealth.gap_exceeds_lookback ? 'scan gap exceeds scan window' : 'missed scheduled runs'}`;
   const text = [
     'The scheduled PayPal refund reconciliation detected a coverage gap.',
     ...reasons,
-    'Check the Swarm Tick schedule and recent workflow runs. For a gap longer than the lookback window, run the reconciliation with a larger --lookback-days value to cover the missing period.'
+    'Check the Swarm Tick schedule and recent workflow runs. For a gap longer than the scan window, run the reconciliation with a larger --lookback-days value to cover the missing period.'
   ].join('\n\n');
   const to = supportAddress(env);
   const result = await sendResendEmail(
@@ -856,14 +858,15 @@ export async function reconcileRefundedAccess({
   }
   const alertState = alertStateStore ? await alertStateStore.load(at) : null;
 
-  // Scan from the last successful run when it is older than the lookback
-  // window, so refunds in the gap are not missed. The scan is capped at
-  // catchUpMaxDays days so a very long gap cannot make one run huge.
+  // Scan from before the last successful run when it is older than the
+  // lookback window, so refunds in the gap are not missed. Add one day of
+  // overlap because PayPal can record a refund with a delay. The scan is
+  // capped at catchUpMaxDays days so a very long gap cannot make one run huge.
   const lastSuccessMs = alertState?.lastSuccessAt ? Date.parse(alertState.lastSuccessAt) : NaN;
   const gapDays = Number.isFinite(lastSuccessMs) ? (at.getTime() - lastSuccessMs) / 86400000 : 0;
-  const effectiveLookbackDays = Math.min(
-    safeCatchUpMaxDays,
-    Math.max(Number(lookbackDays), gapDays)
+  const effectiveLookbackDays = Math.max(
+    Number(lookbackDays),
+    Math.min(safeCatchUpMaxDays, gapDays + 1)
   );
   const from = new Date(at.getTime() - effectiveLookbackDays * 86400000);
 
@@ -924,14 +927,14 @@ export async function reconcileRefundedAccess({
   const runHealth = assessRunHealth({
     lastSuccessAt: alertState?.lastSuccessAt || null,
     at,
-    lookbackDays,
+    scanWindowDays: effectiveLookbackDays,
     env
   });
   runHealth.alert = null;
   if (alertSupport && alertStateStore && !loaded.errors.length) {
     const gapProblem = runHealth.missed_run || runHealth.gap_exceeds_lookback;
     if (gapProblem) {
-      const runAlert = await sendRunHealthAlert(runHealth, { env, fetchImpl, lookbackDays });
+      const runAlert = await sendRunHealthAlert(runHealth, { env, fetchImpl });
       runHealth.alert = runAlert;
       if (runAlert.ok === true) await alertStateStore.saveRun(at);
     } else {

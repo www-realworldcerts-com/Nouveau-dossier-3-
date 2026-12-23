@@ -793,6 +793,10 @@ function buyCancelPage() {
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Checkout cancelled · RealWorldCerts</title><style>body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#0b0c10;color:#eaeef2}main{max-width:640px;margin:0 auto;padding:28px 20px}.card{border:1px solid #1e2532;border-radius:12px;padding:20px;background:#0e1118}a{color:#8ab4ff}h1{font-size:24px;margin:0 0 8px}p{line-height:1.55;color:#b8c1cf}</style></head><body><main><div class="card"><h1>Checkout cancelled</h1><p>Nothing was charged. You can return to the catalog and start again whenever you are ready.</p><p><a href="/catalog/index.html">Back to catalog</a></p></div></main></body></html>`;
 }
 
+function accessErrorPage(title, message) {
+  return `<!doctype html><html><body style='font-family:system-ui;background:#0b0c10;color:#eaeef2;padding:40px'><h1>${title}</h1><p>${message}</p></body></html>`;
+}
+
 function shouldWriteToBase44() {
   return (process.env.BASE44_ENABLE_PAYPAL_WEBHOOK_WRITE ?? "false").toLowerCase() === "true";
 }
@@ -1854,7 +1858,8 @@ if (args.check === true || args["config-check"] === true) {
       try {
         const verified = verifyAccessToken(token, process.env.FULFILLMENT_ACCESS_SECRET || '');
         if (!verified.ok) {
-          html(res, verified.reason === 'EXPIRED_TOKEN' ? 410 : 401, "<!doctype html><html><body style='font-family:system-ui;background:#0b0c10;color:#eaeef2;padding:40px'><h1>Access link unavailable</h1><p>This link is invalid or has expired. Email billing@realworldcerts.com for help.</p></body></html>");
+          const status = verified.reason === 'EXPIRED_TOKEN' ? 410 : 401;
+          html(res, status, accessErrorPage('Access link unavailable', 'This link is invalid or has expired. Email billing@realworldcerts.com for help.'));
           return;
         }
         let revoked;
@@ -1862,16 +1867,16 @@ if (args.check === true || args["config-check"] === true) {
           revoked = await isOrderRevoked(verified.orderId);
         } catch {
           // Fail closed: if the revocation row cannot be read, do not show access.
-          html(res, 503, "<!doctype html><html><body style='font-family:system-ui;background:#0b0c10;color:#eaeef2;padding:40px'><h1>Access check unavailable</h1><p>Please try again in a moment. Email billing@realworldcerts.com for help.</p></body></html>");
+          html(res, 503, accessErrorPage('Access check unavailable', 'Please try again in a moment. Email billing@realworldcerts.com for help.'));
           return;
         }
         if (revoked) {
-          html(res, 410, "<!doctype html><html><body style='font-family:system-ui;background:#0b0c10;color:#eaeef2;padding:40px'><h1>Access link revoked</h1><p>This order was refunded, so this access link is no longer valid. Email billing@realworldcerts.com for help.</p></body></html>");
+          html(res, 410, accessErrorPage('Access link revoked', 'This order was refunded, so this access link is no longer valid. Email billing@realworldcerts.com for help.'));
           return;
         }
         html(res, 200, accessPage({ orderId: verified.orderId, material: courseMaterialFor(verified.productId) }));
       } catch {
-        html(res, 401, "<!doctype html><html><body style='font-family:system-ui;background:#0b0c10;color:#eaeef2;padding:40px'><h1>Access link unavailable</h1><p>Email billing@realworldcerts.com for help.</p></body></html>");
+        html(res, 401, accessErrorPage('Access link unavailable', 'Email billing@realworldcerts.com for help.'));
       }
       return;
     }

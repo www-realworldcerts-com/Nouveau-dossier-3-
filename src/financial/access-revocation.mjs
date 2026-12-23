@@ -235,6 +235,11 @@ export async function alertRevocationFailure(evt, revocation, {
   return { to, ...result };
 }
 
+/**
+ * True when the latest queue row for the order is REFUNDED. Throws when
+ * Postgres is selected but no client is available, so callers fail closed
+ * instead of showing access.
+ */
 export async function isOrderRevoked(orderId, { env = process.env, client = null, queueFile = null } = {}) {
   const id = String(orderId ?? '').trim();
   if (!id) return false;

@@ -112,8 +112,8 @@ test('dispute extraction covers every transaction a dispute names', () => {
 });
 
 function mockLockQuery(sql) {
-  if (sql === 'BEGIN' || sql === 'COMMIT' || sql === 'ROLLBACK') return { rows: [] };
-  if (sql.startsWith('SELECT pg_try_advisory_xact_lock')) return { rows: [{ locked: true }] };
+  if (sql.startsWith('SELECT pg_try_advisory_lock')) return { rows: [{ locked: true }] };
+  if (sql.startsWith('SELECT pg_advisory_unlock')) return { rows: [{ pg_advisory_unlock: true }] };
   return null;
 }
 
@@ -1244,6 +1244,67 @@ test('a failed PayPal source is reported as an error, not a clean result', async
   assert.equal(loaded.errors.length, 1);
   assert.equal(loaded.errors[0].source, 'refunds');
   assert.match(loaded.errors[0].error, /reporting down/);
+});
+
+test('PayPal scan calls PayPal once and does not retry a code TypeError', async () => {
+  let refundCalls = 0;
+  let detailCalls = 0;
+  const failed = await loadPayPalRefundAndDisputeReferences({
+    paypal: {
+      searchTransactions: async () => {
+        refundCalls += 1;
+        throw Object.assign(new Error('PayPal 503'), { status: 503 });
+      },
+      listDisputes: async () => ({ items: [{ dispute_id: 'PP-D-BAD' }] }),
+      getDispute: async () => {
+        detailCalls += 1;
+        throw new TypeError('cannot read properties of undefined');
+      }
+    },
+    from: new Date('2026-11-01T00:00:00Z'),
+    to: new Date('2026-12-01T00:00:00Z')
+  });
+  assert.equal(refundCalls, 1, 'the scan does not retry again after paypalRequest');
+  assert.equal(detailCalls, 1, 'an ordinary TypeError is not retried');
+  assert.equal(failed.errors.length, 1);
+  assert.equal(failed.errors[0].source, 'refunds');
+});
+
+test('a failed dispute detail is recorded without failing the scan', async () => {
+  const queueFile = path.join(tempDir(), 'fulfillment_queue.log');
+  fs.writeFileSync(queueFile, '');
+  const stateFile = `${queueFile}.alerts.json`;
+  fs.writeFileSync(stateFile, JSON.stringify({ __last_success_at: '2026-12-22T10:00:00.000Z' }));
+  const sent = [];
+  const fetchImpl = async (url, init) => {
+    sent.push(JSON.parse(init.body));
+    return new Response(JSON.stringify({ id: `email-${sent.length}` }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' }
+    });
+  };
+
+  const report = await reconcileRefundedAccess({
+    paypal: {
+      searchTransactions: async () => ({ transaction_details: [] }),
+      listDisputes: async () => ({ items: [{ dispute_id: 'PP-D-BAD' }] }),
+      getDispute: async () => { throw Object.assign(new Error('not found'), { status: 404 }); }
+    },
+    queueFile,
+    env: { RESEND_API_KEY: 're_test' },
+    fetchImpl,
+    now: new Date('2026-12-22T10:05:00Z')
+  });
+
+  assert.equal(report.errors.length, 0);
+  assert.equal(report.skipped_disputes.length, 1);
+  assert.equal(report.skipped_disputes[0].dispute_id, 'PP-D-BAD');
+  assert.equal(report.scan_error_alert, null);
+  assert.equal(sent.length, 0);
+  assert.equal(
+    JSON.parse(fs.readFileSync(stateFile, 'utf8')).__last_success_at,
+    '2026-12-22T10:05:00.000Z'
+  );
 });
 
 test('a failed PayPal scan source alerts support once per cooldown', async () => {

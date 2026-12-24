@@ -309,7 +309,7 @@ test('reconcile-refunds exits 1 when the queue file is missing instead of report
   assert.doesNotMatch(run.stdout, /no refunded order with live access/);
 });
 
-test('reconcile-refunds exits 1 and prints the PayPal source error', async (t) => {
+test('reconcile-refunds exits 1, prints the PayPal source error, and emails the scan-failure alert', async (t) => {
   const stub = await startStub({
     refundError: { status: 400, name: 'INVALID_REQUEST' }
   });
@@ -326,5 +326,8 @@ test('reconcile-refunds exits 1 and prints the PayPal source error', async (t) =
   assert.match(run.stdout, /no refunded order with live access\./);
   assert.match(run.stdout, /ERROR refunds: PayPal request failed \(400\) GET \/v1\/reporting\/transactions/);
   assert.match(run.stdout, /INVALID_REQUEST/);
-  assert.equal(stub.requests.some((request) => request.path === '/resend/emails'), false);
+  const emails = stub.requests.filter((request) => request.path === '/resend/emails');
+  assert.equal(emails.length, 1);
+  assert.match(emails[0].body.subject, /ACTION REQUIRED: refund reconciliation scan failed \(refunds\)/);
+  assert.match(emails[0].body.text, /refunds: PayPal request failed \(400\)/);
 });

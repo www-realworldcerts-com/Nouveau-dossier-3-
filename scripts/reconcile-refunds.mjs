@@ -147,8 +147,11 @@ async function main() {
         console.log('  support alert: disabled');
       }
     }
+    for (const skipped of report.skipped_disputes) {
+      console.log(`  SKIPPED DISPUTE ${skipped.dispute_id}: ${skipped.error}`);
+    }
     for (const error of report.errors) {
-      console.log(`  ERROR ${error.source}: ${error.error}${error.dispute_id ? ` (${error.dispute_id})` : ''}`);
+      console.log(`  ERROR ${error.source}: ${error.error}`);
     }
   }
 

@@ -363,16 +363,33 @@ already alerted by the watchdog and does not suppress the stale-run watchdog
 email. A successful scan clears the scan-failure alert time, so a new failure
 can email again.
 
-With Postgres, one reconciliation run or watchdog check holds an advisory lock
-for its full work. The scan uses the lock key `refund_reconciliation_run`. The
-watchdog uses `refund_reconciliation_watchdog`, so a scan does not block a
-watchdog check. The job tries the lock with `pg_try_advisory_xact_lock` in a
-transaction. If another job holds the same lock, the work stops at once. The
-report has `skipped: 'LOCKED'`. It sends no email and writes no run or alert
-state. The scan report has zero counts and `null` window, alert and `run_health`
-fields. The CLI prints `skipped: another refund reconciliation run is active.`
-for the scan, or `Refund reconciliation watchdog check skipped: another check is
-active.` for the watchdog. A skipped job exits `0`.
+The scan uses the shared retry policy in `paypalRequest` and adds no second
+retry. That policy retries an HTTP `429`, `500`, `502`, `503`, or `504`
+response, and it retries a `fetch` call that fails with a network error or a
+timeout. It does not retry other 4xx responses or an ordinary code `TypeError`.
+It tries a request up to `PAYPAL_HTTP_RETRY_ATTEMPTS` times (default `3`,
+minimum `1`), with a `PAYPAL_HTTP_TIMEOUT_MS` timeout per try (default `10`
+seconds, minimum `1` second). After a failed try, the wait is the number of
+seconds in a numeric `Retry-After` header when PayPal sends one. Otherwise the
+wait starts at `PAYPAL_HTTP_RETRY_BASE_DELAY_MS` (default `400` ms, minimum
+`50` ms), doubles on each try, and adds up to `200` ms at random. A `401`
+response refreshes the cached token once and repeats the call without using a
+try. If one dispute detail still fails after those tries, the job records it in
+`skipped_disputes`, prints it, keeps the scan successful, and updates
+`last_success_at`.
+
+With Postgres, one reconciliation run or watchdog check holds a session
+advisory lock on one connection for its full work. The scan uses the lock key
+`refund_reconciliation_run`. The watchdog uses `refund_reconciliation_watchdog`,
+so a scan does not block a watchdog check. The job tries the lock with
+`pg_try_advisory_lock` and releases it with `pg_advisory_unlock`. No transaction
+stays open during PayPal and email calls, so a long scan does not hit an
+idle-in-transaction timeout. If another job holds the same lock, the work stops
+at once. The report has `skipped: 'LOCKED'`. It sends no email and writes no
+run or alert state. The scan report has zero counts and `null` window, alert and
+`run_health` fields. The CLI prints `skipped: another refund reconciliation run
+is active.` for the scan, or `Refund reconciliation watchdog check skipped:
+another check is active.` for the watchdog. A skipped job exits `0`.
 
 Inside the lock, all database queries use the same connection that holds the
 lock. This includes the alert state, run state and fulfillment queue queries.

@@ -2,7 +2,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import fs from 'node:fs';
 import path from 'node:path';
 
-import { getPostgresClient, withPostgresTransaction } from '../data/postgres-store.mjs';
+import { getPostgresClient } from '../data/postgres-store.mjs';
 import {
   appendFulfillmentQueueEntry,
   createPostgresFulfillmentQueue,
@@ -70,9 +70,11 @@ export function extractPayPalDisputes(disputes) {
   return rows;
 }
 
+// paypalRequest owns the retry policy, so the scan calls each function once.
 export async function loadPayPalRefundAndDisputeReferences({ paypal, from, to } = {}) {
   if (!paypal) throw new Error('PayPal API functions are required to load refunds and disputes');
   const errors = [];
+  const skippedDisputes = [];
   let refunds = [];
   let disputes = [];
 
@@ -112,8 +114,7 @@ export async function loadPayPalRefundAndDisputeReferences({ paypal, from, to } 
       try {
         detailed.push(await paypal.getDispute(dispute.dispute_id));
       } catch (error) {
-        errors.push({
-          source: 'dispute',
+        skippedDisputes.push({
           dispute_id: dispute.dispute_id,
           error: error?.message ?? String(error)
         });
@@ -124,7 +125,7 @@ export async function loadPayPalRefundAndDisputeReferences({ paypal, from, to } 
     errors.push({ source: 'disputes', error: error?.message ?? String(error) });
   }
 
-  return { refunds, disputes, errors };
+  return { refunds, disputes, errors, skippedDisputes };
 }
 
 function latestFileEntries(file) {
@@ -315,13 +316,13 @@ const RUN_SCAN_FAILURE_JOB = 'refund_reconciliation_scan_failure';
 const RUN_LOCK_KEY = 'refund_reconciliation_run';
 const RUN_WATCHDOG_LOCK_KEY = 'refund_reconciliation_watchdog';
 
-// Queries inside a run lock use the connection that holds the lock, so the
-// pool can have any size, including one connection.
-const postgresTransactionContext = new AsyncLocalStorage();
+// Queries inside a run lock use the connection that holds the advisory lock,
+// so the pool can have any size, including one connection.
+const postgresLockContext = new AsyncLocalStorage();
 
 function connectionScopedClient(pg) {
   return {
-    query: (text, params) => (postgresTransactionContext.getStore() || pg).query(text, params)
+    query: (text, params) => (postgresLockContext.getStore() || pg).query(text, params)
   };
 }
 
@@ -499,16 +500,23 @@ function postgresAlertStateStore(pg) {
         resolved_at: new Date(row.resolved_at).toISOString()
       };
     },
-    /** Hold a short Postgres advisory lock for one scan or watchdog check. */
+    /** Hold a session advisory lock on one connection for one scan or watchdog check. */
     async withRunLock(work, key = RUN_LOCK_KEY) {
-      return withPostgresTransaction(pg, async (connection) => {
+      const connection = typeof pg.connect === 'function' ? await pg.connect() : pg;
+      try {
         const result = await connection.query(
-          'SELECT pg_try_advisory_xact_lock(hashtext($1)) AS locked',
+          'SELECT pg_try_advisory_lock(hashtext($1)) AS locked',
           [key]
         );
         if (!result?.rows?.[0]?.locked) return { locked: false };
-        return { locked: true, value: await postgresTransactionContext.run(connection, work) };
-      });
+        try {
+          return { locked: true, value: await postgresLockContext.run(connection, work) };
+        } finally {
+          await connection.query('SELECT pg_advisory_unlock(hashtext($1))', [key]);
+        }
+      } finally {
+        if (connection !== pg) connection.release?.();
+      }
     }
   };
 }
@@ -1129,6 +1137,7 @@ export async function reconcileRefundedAccess({
       queue: queueSource,
       scanned_refunds: loaded.refunds.length,
       scanned_disputes: loaded.disputes.length,
+      skipped_disputes: loaded.skippedDisputes,
       live_access_count: liveAccess.length,
       live_access: liveAccess,
       already_revoked_count: found.already_revoked_count,
@@ -1153,6 +1162,7 @@ export async function reconcileRefundedAccess({
         skipped: 'LOCKED',
         scanned_refunds: 0,
         scanned_disputes: 0,
+        skipped_disputes: [],
         live_access_count: 0,
         live_access: [],
         already_revoked_count: 0,

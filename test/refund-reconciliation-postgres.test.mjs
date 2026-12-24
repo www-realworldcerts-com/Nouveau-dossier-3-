@@ -60,24 +60,28 @@ function fakePaypal({ refunds = [], disputes = [] } = {}) {
 function busyLockClient(client) {
   return {
     query: (text, params = []) => {
-      if (/pg_try_advisory_xact_lock/.test(text)) return Promise.resolve({ rows: [{ locked: false }] });
+      if (/pg_try_advisory_lock/.test(text)) return Promise.resolve({ rows: [{ locked: false }] });
       return client.query(text, params);
     }
   };
 }
 
-function singleConnectionPool(client) {
+function singleConnectionPool(client, onQuery = () => {}) {
   let held = false;
+  const query = (text, params = []) => {
+    onQuery(String(text).trim());
+    return client.query(text, params);
+  };
   return {
     async query(text, params = []) {
       if (held) throw new Error('pool exhausted while the lock connection is held');
-      return client.query(text, params);
+      return query(text, params);
     },
     async connect() {
       if (held) throw new Error('pool exhausted');
       held = true;
       return {
-        query: (text, params = []) => client.query(text, params),
+        query,
         release: () => { held = false; }
       };
     }
@@ -261,6 +265,38 @@ test('the Postgres run lock works with a connection pool of size one', async (t)
   assert.equal(report.auto_revoked_count, 1);
   assert.equal(report.live_access_count, 0);
   assert.equal(sent.length, 0);
+});
+
+test('the Postgres run lock holds a session lock without a transaction during a long scan', async (t) => {
+  const { client } = await openMigratedDb(t);
+  const statements = [];
+  let statementsAtPaypal = 0;
+  const pool = singleConnectionPool(client, (sql) => {
+    if (/^(BEGIN|COMMIT|ROLLBACK)$/.test(sql)) {
+      throw new Error(`unexpected transaction statement: ${sql}`);
+    }
+    statements.push(sql);
+  });
+  const { fetchImpl } = emailCapture();
+
+  const report = await reconcileRefundedAccess({
+    paypal: {
+      searchTransactions: async () => {
+        statementsAtPaypal = statements.length;
+        return { transaction_details: [] };
+      },
+      listDisputes: async () => ({ items: [] })
+    },
+    env,
+    client: pool,
+    fetchImpl
+  });
+
+  assert.equal(report.skipped, undefined);
+  const lockIndex = statements.findIndex((sql) => sql.startsWith('SELECT pg_try_advisory_lock'));
+  const unlockIndex = statements.findIndex((sql) => sql.startsWith('SELECT pg_advisory_unlock'));
+  assert.ok(lockIndex >= 0 && lockIndex < statementsAtPaypal, 'the session lock is held before the PayPal call');
+  assert.ok(unlockIndex > statementsAtPaypal, 'the session lock is released after the scan work');
 });
 
 test('a second Postgres run skips while another run holds the lock', async (t) => {

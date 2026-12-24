@@ -159,6 +159,10 @@ function fileFulfillmentQueue(file) {
 
 const FILE_RUN_STATE_KEY = '__last_success_at';
 const FILE_WATCHDOG_ALERT_KEY = '__watchdog_alert_at';
+const FILE_SCAN_FAILURE_ALERT_KEY = '__scan_failure_alert_at';
+const FILE_STATE_KEYS = new Set([FILE_RUN_STATE_KEY, FILE_WATCHDOG_ALERT_KEY, FILE_SCAN_FAILURE_ALERT_KEY]);
+
+const fileStamp = (raw, key) => (typeof raw[key] === 'string' ? raw[key] : null);
 
 function findingDetails(finding) {
   return {
@@ -190,12 +194,18 @@ function fileAlertStateStore(file) {
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, `${JSON.stringify(state, null, 2)}\n`);
   };
+  const saveAlertAt = (key, at) => {
+    const raw = read();
+    raw[key] = at.toISOString();
+    write(raw);
+    return raw[key];
+  };
   return {
     async load(at = new Date()) {
       const raw = read();
       const entries = {};
       for (const [fingerprint, value] of Object.entries(raw)) {
-        if (fingerprint === FILE_RUN_STATE_KEY || fingerprint === FILE_WATCHDOG_ALERT_KEY) continue;
+        if (FILE_STATE_KEYS.has(fingerprint)) continue;
         if (typeof value === 'string') {
           entries[fingerprint] = { last_event_at: value, updated_at: value, resolved_at: null };
         } else if (value && typeof value === 'object') {
@@ -207,15 +217,18 @@ function fileAlertStateStore(file) {
           };
         }
       }
-      const lastSuccessAt = typeof raw[FILE_RUN_STATE_KEY] === 'string' ? raw[FILE_RUN_STATE_KEY] : null;
-      const lastAlertAt = typeof raw[FILE_WATCHDOG_ALERT_KEY] === 'string' ? raw[FILE_WATCHDOG_ALERT_KEY] : null;
-      return { entries, now: at.toISOString(), lastSuccessAt, lastAlertAt };
+      const lastSuccessAt = fileStamp(raw, FILE_RUN_STATE_KEY);
+      const lastAlertAt = fileStamp(raw, FILE_WATCHDOG_ALERT_KEY);
+      const lastScanFailureAlertAt = fileStamp(raw, FILE_SCAN_FAILURE_ALERT_KEY);
+      return { entries, now: at.toISOString(), lastSuccessAt, lastAlertAt, lastScanFailureAlertAt };
     },
     async loadRunState(at = new Date()) {
       const raw = read();
-      const lastSuccessAt = typeof raw[FILE_RUN_STATE_KEY] === 'string' ? raw[FILE_RUN_STATE_KEY] : null;
-      const lastAlertAt = typeof raw[FILE_WATCHDOG_ALERT_KEY] === 'string' ? raw[FILE_WATCHDOG_ALERT_KEY] : null;
-      return { lastSuccessAt, lastAlertAt, now: at.toISOString() };
+      return {
+        lastSuccessAt: fileStamp(raw, FILE_RUN_STATE_KEY),
+        lastAlertAt: fileStamp(raw, FILE_WATCHDOG_ALERT_KEY),
+        now: at.toISOString()
+      };
     },
     async save(findings, at = new Date()) {
       const raw = read();
@@ -247,14 +260,15 @@ function fileAlertStateStore(file) {
       const raw = read();
       raw[FILE_RUN_STATE_KEY] = at.toISOString();
       delete raw[FILE_WATCHDOG_ALERT_KEY];
+      delete raw[FILE_SCAN_FAILURE_ALERT_KEY];
       write(raw);
       return raw[FILE_RUN_STATE_KEY];
     },
     async saveWatchdogAlert(at = new Date()) {
-      const raw = read();
-      raw[FILE_WATCHDOG_ALERT_KEY] = at.toISOString();
-      write(raw);
-      return raw[FILE_WATCHDOG_ALERT_KEY];
+      return saveAlertAt(FILE_WATCHDOG_ALERT_KEY, at);
+    },
+    async saveScanFailureAlert(at = new Date()) {
+      return saveAlertAt(FILE_SCAN_FAILURE_ALERT_KEY, at);
     },
     async markResolved(fingerprint, at = new Date()) {
       const raw = read();
@@ -297,6 +311,7 @@ const CREATE_WATCHDOG_ALERT_TABLE = `CREATE TABLE IF NOT EXISTS refund_reconcili
   last_alert_at timestamptz NOT NULL
 )`;
 const RUN_JOB = 'refund_reconciliation';
+const RUN_SCAN_FAILURE_JOB = 'refund_reconciliation_scan_failure';
 const RUN_LOCK_KEY = 'refund_reconciliation_run';
 const RUN_WATCHDOG_LOCK_KEY = 'refund_reconciliation_watchdog';
 
@@ -311,7 +326,7 @@ function connectionScopedClient(pg) {
 }
 
 function postgresAlertStateStore(pg) {
-  const query = (text, params) => (postgresTransactionContext.getStore() || pg).query(text, params);
+  const query = connectionScopedClient(pg).query;
   let ready = null;
   const ensureTable = () => {
     if (!ready) {
@@ -327,6 +342,27 @@ function postgresAlertStateStore(pg) {
       });
     }
     return ready;
+  };
+  const loadAlertTime = async (job) => {
+    const result = await query(
+      'SELECT last_alert_at FROM refund_reconciliation_watchdog WHERE job = $1',
+      [job]
+    );
+    const stamp = result?.rows?.[0]?.last_alert_at;
+    return stamp ? new Date(stamp).toISOString() : null;
+  };
+  const saveAlertTime = async (job) => {
+    await ensureTable();
+    // The database clock matches the now() returned by load and loadRunState.
+    const result = await query(
+      `INSERT INTO refund_reconciliation_watchdog (job, last_alert_at)
+       VALUES ($1, now())
+       ON CONFLICT (job) DO UPDATE SET last_alert_at = now()
+       RETURNING last_alert_at`,
+      [job]
+    );
+    const stamp = result?.rows?.[0]?.last_alert_at;
+    return stamp ? new Date(stamp).toISOString() : null;
   };
   return {
     async load(at = new Date()) {
@@ -353,19 +389,13 @@ function postgresAlertStateStore(pg) {
       const lastSuccessAt = runRow?.last_success_at
         ? new Date(runRow.last_success_at).toISOString()
         : null;
-      const alertResult = await query(
-        'SELECT last_alert_at FROM refund_reconciliation_watchdog WHERE job = $1',
-        [RUN_JOB]
-      );
-      const lastAlertAt = alertResult?.rows?.[0]?.last_alert_at
-        ? new Date(alertResult.rows[0].last_alert_at).toISOString()
-        : null;
       const clockNow = runRow?.state_now || stateNow;
       return {
         entries,
         now: clockNow ? new Date(clockNow).toISOString() : at.toISOString(),
         lastSuccessAt,
-        lastAlertAt
+        lastAlertAt: await loadAlertTime(RUN_JOB),
+        lastScanFailureAlertAt: await loadAlertTime(RUN_SCAN_FAILURE_JOB)
       };
     },
     async loadRunState(at = new Date()) {
@@ -440,22 +470,18 @@ function postgresAlertStateStore(pg) {
          RETURNING last_success_at`,
         [RUN_JOB]
       );
-      await query('DELETE FROM refund_reconciliation_watchdog WHERE job = $1', [RUN_JOB]);
+      await query(
+        'DELETE FROM refund_reconciliation_watchdog WHERE job IN ($1, $2)',
+        [RUN_JOB, RUN_SCAN_FAILURE_JOB]
+      );
       const stamp = result?.rows?.[0]?.last_success_at;
       return stamp ? new Date(stamp).toISOString() : null;
     },
     async saveWatchdogAlert() {
-      await ensureTable();
-      // The database clock matches the now() returned by loadRunState.
-      const result = await query(
-        `INSERT INTO refund_reconciliation_watchdog (job, last_alert_at)
-         VALUES ($1, now())
-         ON CONFLICT (job) DO UPDATE SET last_alert_at = now()
-         RETURNING last_alert_at`,
-        [RUN_JOB]
-      );
-      const stamp = result?.rows?.[0]?.last_alert_at;
-      return stamp ? new Date(stamp).toISOString() : null;
+      return saveAlertTime(RUN_JOB);
+    },
+    async saveScanFailureAlert() {
+      return saveAlertTime(RUN_SCAN_FAILURE_JOB);
     },
     async markResolved(fingerprint) {
       await ensureTable();
@@ -738,17 +764,14 @@ async function sendScanFailureAlert(errors, { env = process.env, fetchImpl = glo
   return { to, ...result };
 }
 
-async function maybeSendScanFailureAlert(errors, { env, fetchImpl, store, at, loadedState = null }) {
-  if (store) {
-    const loaded = loadedState || await store.load(at);
-    const nowMs = Date.parse(loaded?.now || '') || at.getTime();
-    const lastAlertMs = Date.parse(loaded?.lastAlertAt || '');
-    if (Number.isFinite(lastAlertMs) && nowMs - lastAlertMs < alertCooldownMs(env)) {
-      return { ok: true, skipped: 'THROTTLED' };
-    }
+async function maybeSendScanFailureAlert(errors, { env, fetchImpl, store, at, loadedState }) {
+  const nowMs = Date.parse(loadedState?.now || '') || at.getTime();
+  const lastAlertMs = Date.parse(loadedState?.lastScanFailureAlertAt || '');
+  if (store && Number.isFinite(lastAlertMs) && nowMs - lastAlertMs < alertCooldownMs(env)) {
+    return { ok: true, skipped: 'THROTTLED' };
   }
   const result = await sendScanFailureAlert(errors, { env, fetchImpl });
-  if (result.ok === true && store) await store.saveWatchdogAlert(at);
+  if (result.ok === true && store) await store.saveScanFailureAlert(at);
   return result;
 }
 

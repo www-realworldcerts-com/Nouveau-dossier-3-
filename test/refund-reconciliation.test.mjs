@@ -1296,3 +1296,60 @@ test('a failed PayPal scan source alerts support once per cooldown', async () =>
   assert.equal(nextDay.scan_error_alert.ok, true);
   assert.equal(sent.length, 2, 'a new scan failure emails again after the cooldown');
 });
+
+test('a recovered scan clears the scan-failure alert without touching the watchdog alert', async () => {
+  const queueFile = path.join(tempDir(), 'fulfillment_queue.log');
+  fs.writeFileSync(queueFile, '');
+  fs.writeFileSync(`${queueFile}.alerts.json`, JSON.stringify({ __last_success_at: '2026-12-22T10:00:00.000Z' }));
+  const sent = [];
+  const fetchImpl = async (url, init) => {
+    sent.push(JSON.parse(init.body));
+    return new Response(JSON.stringify({ id: `email-${sent.length}` }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' }
+    });
+  };
+  const env = { RESEND_API_KEY: 're_test', REFUND_RECONCILIATION_MISSED_RUN_MS: '3600000' };
+  const failedPaypal = {
+    searchTransactions: async () => { throw new Error('reporting down'); },
+    listDisputes: async () => ({ items: [] })
+  };
+
+  const failed = await reconcileRefundedAccess({
+    paypal: failedPaypal,
+    queueFile,
+    env,
+    fetchImpl,
+    now: new Date('2026-12-22T10:05:00Z')
+  });
+  assert.equal(failed.scan_error_alert.ok, true);
+  assert.equal(sent.length, 1);
+
+  const stale = await checkRefundReconciliationWatchdog({
+    queueFile,
+    env,
+    fetchImpl,
+    now: new Date('2026-12-22T11:05:01Z')
+  });
+  assert.equal(stale.alert.ok, true);
+  assert.equal(sent.length, 2, 'the watchdog still emails after a scan failure');
+
+  await reconcileRefundedAccess({
+    paypal: fakePaypal({}),
+    queueFile,
+    env,
+    fetchImpl,
+    now: new Date('2026-12-22T11:10:00Z')
+  });
+  assert.equal(sent.length, 2);
+
+  const newFailure = await reconcileRefundedAccess({
+    paypal: failedPaypal,
+    queueFile,
+    env,
+    fetchImpl,
+    now: new Date('2026-12-22T11:15:00Z')
+  });
+  assert.equal(newFailure.scan_error_alert.ok, true);
+  assert.equal(sent.length, 3, 'a new failure after recovery emails within the old cooldown');
+});

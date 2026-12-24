@@ -348,6 +348,21 @@ state file, and `--json` prints the full report. It uses these secrets:
 `DATABASE_URL`, `RESEND_API_KEY`, `FULFILLMENT_FROM_EMAIL`, and
 `FULFILLMENT_SUPPORT_EMAIL`.
 
+A failed PayPal scan source (refunds or disputes) emails support at once with
+subject `ACTION REQUIRED: refund reconciliation scan failed (<sources>)`. The
+report has `scan_error_alert`, and a failed alert exits `1` with
+`FINDING REFUND_RECONCILIATION_SCAN_ALERT_NOT_SENT [critical]`. A failed scan
+does not update `last_success_at`. Repeat failures within
+`REFUND_RECONCILIATION_ALERT_COOLDOWN_MS` (default 24 hours) do not send email;
+`scan_error_alert.skipped` is `'THROTTLED'`. The scan-failure alert time is
+stored separately from the watchdog alert time: in Postgres it is the
+`refund_reconciliation_scan_failure` row in `refund_reconciliation_watchdog`
+(migration 006), and in `<queue file>.alerts.json` it is
+`__scan_failure_alert_at`. A scan failure therefore does not mark the run as
+already alerted by the watchdog and does not suppress the stale-run watchdog
+email. A successful scan clears the scan-failure alert time, so a new failure
+can email again.
+
 The workflow step reads these secrets: `DATABASE_URL`, `PAYPAL_CLIENT_ID`,
 `PAYPAL_CLIENT_SECRET`, `PAYPAL_MODE`, `RESEND_API_KEY`,
 `FULFILLMENT_FROM_EMAIL`, and `FULFILLMENT_SUPPORT_EMAIL`.

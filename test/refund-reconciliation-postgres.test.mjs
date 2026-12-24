@@ -327,3 +327,31 @@ test('Postgres watchdog alerts support when the reconciliation schedule is stale
   assert.equal(sent.length, 2, 'a fresh scan sends no alert');
 });
 
+test('Postgres throttles a repeat scan failure and clears the alert after a successful scan', async (t) => {
+  const { db, client } = await openMigratedDb(t);
+  const { sent, fetchImpl } = emailCapture();
+  await db.query(
+    `INSERT INTO refund_reconciliation_runs (job, last_success_at)
+     VALUES ('refund_reconciliation', now())`
+  );
+  const failedPaypal = {
+    searchTransactions: async () => { throw new Error('reporting down'); },
+    listDisputes: async () => ({ items: [] })
+  };
+
+  const first = await reconcileRefundedAccess({ paypal: failedPaypal, env, client, fetchImpl });
+  assert.equal(first.scan_error_alert.ok, true);
+  assert.equal(sent.length, 1);
+
+  const repeat = await reconcileRefundedAccess({ paypal: failedPaypal, env, client, fetchImpl });
+  assert.equal(repeat.scan_error_alert.skipped, 'THROTTLED');
+  assert.equal(sent.length, 1, 'no second scan-failure email within the cooldown');
+
+  const recovered = await reconcileRefundedAccess({ paypal: fakePaypal({}), env, client, fetchImpl });
+  assert.equal(recovered.errors.length, 0);
+  const cleared = await db.query(
+    `SELECT count(*)::int AS n FROM refund_reconciliation_watchdog WHERE job = 'refund_reconciliation_scan_failure'`
+  );
+  assert.equal(cleared.rows[0].n, 0);
+});
+

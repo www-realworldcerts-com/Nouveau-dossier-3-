@@ -111,6 +111,12 @@ test('dispute extraction covers every transaction a dispute names', () => {
   assert.ok(disputes.every((row) => row.kind === 'dispute'));
 });
 
+function mockLockQuery(sql) {
+  if (sql === 'BEGIN' || sql === 'COMMIT' || sql === 'ROLLBACK') return { rows: [] };
+  if (sql.startsWith('SELECT pg_try_advisory_xact_lock')) return { rows: [{ locked: true }] };
+  return null;
+}
+
 function fakePaypal({ refunds = [], disputes = [] } = {}) {
   return {
     searchTransactions: async () => ({
@@ -630,6 +636,8 @@ test('reconciliation revokes a confirmed refund in Postgres and confirms the row
   const client = {
     async query(text, params = []) {
       const sql = String(text).replace(/\s+/g, ' ').trim();
+      const lockResult = mockLockQuery(sql);
+      if (lockResult) return lockResult;
       if (sql === 'SELECT * FROM fulfillment_queue ORDER BY created_at ASC') return { rows: [row] };
       if (sql === 'SELECT * FROM fulfillment_queue WHERE order_id = $1') {
         return { rows: params[0] === row.order_id ? [row] : [] };
@@ -680,6 +688,8 @@ test('a confirmed refund with an unconfirmed queue write stays a live-access fin
   const client = {
     async query(text) {
       const sql = String(text).replace(/\s+/g, ' ').trim();
+      const lockResult = mockLockQuery(sql);
+      if (lockResult) return lockResult;
       if (sql.startsWith('SELECT * FROM fulfillment_queue')) return { rows: [row] };
       if (sql.startsWith('INSERT INTO fulfillment_queue')) return { rows: [] };
       if (sql.startsWith('CREATE TABLE IF NOT EXISTS refund_reconciliation_state')) return { rows: [] };
@@ -714,6 +724,8 @@ test('reconciliation creates a missing alert state table and throttles on the ne
   const client = {
     async query(text, params = []) {
       const sql = String(text).replace(/\s+/g, ' ').trim();
+      const lockResult = mockLockQuery(sql);
+      if (lockResult) return lockResult;
       queries.push(sql);
       if (sql === 'SELECT * FROM fulfillment_queue ORDER BY created_at ASC') {
         return {
@@ -814,6 +826,8 @@ test('Postgres alert throttling requires the refund_reconciliation_state migrati
   const client = {
     async query(text) {
       const sql = String(text).replace(/\s+/g, ' ').trim();
+      const lockResult = mockLockQuery(sql);
+      if (lockResult) return lockResult;
       if (sql.startsWith('SELECT * FROM fulfillment_queue')) {
         return {
           rows: [{
@@ -853,6 +867,8 @@ test('Postgres reminders use database time and stop when a finding is resolved',
   const client = {
     async query(text, params = []) {
       const sql = String(text).replace(/\s+/g, ' ').trim();
+      const lockResult = mockLockQuery(sql);
+      if (lockResult) return lockResult;
       if (sql.startsWith('SELECT * FROM fulfillment_queue')) {
         return {
           rows: [{
@@ -940,6 +956,8 @@ test('an unresolved Postgres finding reminds after it leaves the PayPal lookback
   const client = {
     async query(text, params = []) {
       const sql = String(text).replace(/\s+/g, ' ').trim();
+      const lockResult = mockLockQuery(sql);
+      if (lockResult) return lockResult;
       if (sql.startsWith('SELECT * FROM fulfillment_queue')) {
         return {
           rows: [{
@@ -1226,4 +1244,48 @@ test('a failed PayPal source is reported as an error, not a clean result', async
   assert.equal(loaded.errors.length, 1);
   assert.equal(loaded.errors[0].source, 'refunds');
   assert.match(loaded.errors[0].error, /reporting down/);
+});
+
+test('a failed PayPal scan source emails support immediately', async () => {
+  const queueFile = path.join(tempDir(), 'fulfillment_queue.log');
+  fs.writeFileSync(queueFile, '');
+  const sent = [];
+  const fetchImpl = async (url, init) => {
+    sent.push(JSON.parse(init.body));
+    return new Response(JSON.stringify({ id: `email-${sent.length}` }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' }
+    });
+  };
+  const base = {
+    queueFile,
+    env: { RESEND_API_KEY: 're_test' },
+    fetchImpl,
+    now: new Date('2026-12-22T10:05:00Z')
+  };
+
+  const refundsFailed = await reconcileRefundedAccess({
+    ...base,
+    paypal: {
+      searchTransactions: async () => { throw new Error('reporting down'); },
+      listDisputes: async () => ({ items: [] })
+    }
+  });
+  assert.equal(refundsFailed.errors[0].source, 'refunds');
+  assert.equal(refundsFailed.scan_error_alert.ok, true);
+  assert.equal(sent.length, 1);
+  assert.match(sent[0].subject, /ACTION REQUIRED: refund reconciliation scan failed \(refunds\)/);
+  assert.match(sent[0].text, /reporting down/);
+
+  const disputesFailed = await reconcileRefundedAccess({
+    ...base,
+    paypal: {
+      searchTransactions: async () => ({ transaction_details: [] }),
+      listDisputes: async () => { throw new Error('disputes down'); }
+    }
+  });
+  assert.equal(disputesFailed.errors[0].source, 'disputes');
+  assert.equal(sent.length, 2);
+  assert.match(sent[1].subject, /scan failed \(disputes\)/);
+  assert.match(sent[1].text, /disputes down/);
 });

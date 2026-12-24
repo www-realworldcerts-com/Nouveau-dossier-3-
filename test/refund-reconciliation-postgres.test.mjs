@@ -57,6 +57,15 @@ function fakePaypal({ refunds = [], disputes = [] } = {}) {
   };
 }
 
+function busyLockClient(client) {
+  return {
+    query: (text, params = []) => {
+      if (/pg_try_advisory_xact_lock/.test(text)) return Promise.resolve({ rows: [{ locked: false }] });
+      return client.query(text, params);
+    }
+  };
+}
+
 function emailCapture() {
   const sent = [];
   return {
@@ -214,6 +223,41 @@ test('REFUNDED is terminal in both queue stores', async (t) => {
   const lastLine = JSON.parse(fs.readFileSync(queueFile, 'utf8').trim().split('\n').at(-1));
   assert.equal(lastLine.status, 'REFUNDED');
   assert.equal(await isOrderRevoked(orderId, { env: {}, queueFile }), true);
+});
+
+test('a second Postgres run skips while another run holds the lock', async (t) => {
+  const { db, client } = await openMigratedDb(t);
+  await insertQueueRow(db, { orderId: 'ORD-LOCK', captureId: 'CAP-LOCK' });
+  const { sent, fetchImpl } = emailCapture();
+
+  const report = await reconcileRefundedAccess({
+    paypal: fakePaypal({
+      disputes: [{ dispute_id: 'PP-D-LOCK', reference_id: 'CAP-LOCK' }]
+    }),
+    env,
+    client: busyLockClient(client),
+    fetchImpl
+  });
+
+  assert.equal(report.skipped, 'LOCKED');
+  assert.equal(sent.length, 0, 'the locked-out run sends no email');
+  assert.equal((await db.query('SELECT count(*)::int AS n FROM refund_reconciliation_state')).rows[0].n, 0);
+  assert.equal((await db.query('SELECT count(*)::int AS n FROM refund_reconciliation_runs')).rows[0].n, 0);
+});
+
+test('a second Postgres watchdog check skips while another check holds the lock', async (t) => {
+  const { db, client } = await openMigratedDb(t);
+  const { sent, fetchImpl } = emailCapture();
+
+  const report = await checkRefundReconciliationWatchdog({
+    env: { ...env, REFUND_RECONCILIATION_ALERT_COOLDOWN_MS: '0' },
+    client: busyLockClient(client),
+    fetchImpl
+  });
+
+  assert.equal(report.skipped, 'LOCKED');
+  assert.equal(sent.length, 0, 'the locked-out watchdog sends no stale-run email');
+  assert.equal((await db.query('SELECT count(*)::int AS n FROM refund_reconciliation_watchdog')).rows[0].n, 0);
 });
 
 test('Postgres watchdog alerts support when the reconciliation schedule is stale', async (t) => {

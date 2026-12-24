@@ -86,6 +86,13 @@ async function main() {
       `${report.live_access_count} refunded order(s) with live access (${report.alert.reason ?? 'unknown'}).\n`
     );
   }
+  const scanAlertFailed = Boolean(report.scan_error_alert && report.scan_error_alert.ok !== true);
+  if (scanAlertFailed) {
+    process.stderr.write(
+      `FINDING REFUND_RECONCILIATION_SCAN_ALERT_NOT_SENT [critical] Support was not emailed that ` +
+      `a PayPal scan source failed (${report.scan_error_alert.reason ?? 'unknown'}).\n`
+    );
+  }
   const runHealth = report.run_health;
   const runProblem = Boolean(runHealth && (runHealth.missed_run || runHealth.gap_exceeds_lookback));
   const runAlertFailed = Boolean(runHealth?.alert && runHealth.alert.ok !== true);
@@ -101,6 +108,9 @@ async function main() {
   } else {
     console.log(`Refund reconciliation — ${report.at}`);
     console.log(`  queue: ${report.queue}`);
+    if (report.skipped === 'LOCKED') {
+      console.log('  skipped: another refund reconciliation run is active.');
+    }
     console.log(`  scanned ${report.scanned_refunds} refund(s) and ${report.scanned_disputes} dispute transaction(s)`);
     if (runProblem) {
       const reasons = [];
@@ -142,7 +152,7 @@ async function main() {
     }
   }
 
-  if (report.errors.length || alertFailed || runAlertFailed) process.exitCode = 1;
+  if (report.errors.length || alertFailed || runAlertFailed || scanAlertFailed) process.exitCode = 1;
   else if (report.live_access_count || runProblem) process.exitCode = 2;
 }
 

@@ -51,6 +51,8 @@ async function main() {
 
   if (flags.json) {
     console.log(JSON.stringify(report, null, 2));
+  } else if (report.skipped === 'LOCKED') {
+    console.log('Refund reconciliation watchdog check skipped: another check is active.');
   } else if (!report.stale) {
     console.log(`Refund reconciliation schedule is running (last success: ${report.last_success_at}).`);
   } else {

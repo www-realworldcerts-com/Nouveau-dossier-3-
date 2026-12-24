@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-import { getPostgresClient } from '../data/postgres-store.mjs';
+import { getPostgresClient, withPostgresTransaction } from '../data/postgres-store.mjs';
 import {
   appendFulfillmentQueueEntry,
   createPostgresFulfillmentQueue,
@@ -296,6 +296,8 @@ const CREATE_WATCHDOG_ALERT_TABLE = `CREATE TABLE IF NOT EXISTS refund_reconcili
   last_alert_at timestamptz NOT NULL
 )`;
 const RUN_JOB = 'refund_reconciliation';
+const RUN_LOCK_KEY = 'refund_reconciliation_run';
+const RUN_WATCHDOG_LOCK_KEY = 'refund_reconciliation_watchdog';
 
 function postgresAlertStateStore(pg) {
   let ready = null;
@@ -458,6 +460,17 @@ function postgresAlertStateStore(pg) {
         fingerprint: row.fingerprint,
         resolved_at: new Date(row.resolved_at).toISOString()
       };
+    },
+    /** Hold a short Postgres advisory lock for one scan or watchdog check. */
+    async withRunLock(work, key = RUN_LOCK_KEY) {
+      return withPostgresTransaction(pg, async (connection) => {
+        const result = await connection.query(
+          'SELECT pg_try_advisory_xact_lock(hashtext($1)) AS locked',
+          [key]
+        );
+        if (!result?.rows?.[0]?.locked) return { locked: false };
+        return { locked: true, value: await work() };
+      });
     }
   };
 }
@@ -692,6 +705,27 @@ async function sendRunHealthAlert(runHealth, { env = process.env, fetchImpl = gl
   return { to, ...result };
 }
 
+async function sendScanFailureAlert(errors, { env = process.env, fetchImpl = globalThis.fetch } = {}) {
+  const sources = errors.map((item) => item.source).join(', ');
+  const subject = `ACTION REQUIRED: refund reconciliation scan failed (${sources})`;
+  const lines = errors.map((item) => `${item.source}: ${item.error}`);
+  const text = [
+    'The PayPal refund reconciliation scan failed for one or more sources. Refunds or disputes may be unchecked, so a refunded order can still answer /access/<token>.',
+    ...lines,
+    'Check the PayPal API credentials and status, then run the reconciliation again.'
+  ].join('\n\n');
+  const to = supportAddress(env);
+  const result = await sendResendEmail(
+    { to, subject, text },
+    {
+      fetchImpl,
+      apiKey: env.RESEND_API_KEY || '',
+      from: env.FULFILLMENT_FROM_EMAIL || 'billing@realworldcerts.com'
+    }
+  );
+  return { to, ...result };
+}
+
 async function sendLiveAccessAlert(orders, { env = process.env, fetchImpl = globalThis.fetch, reminder = false } = {}) {
   const count = orders.length;
   const prefix = reminder ? 'ACTION REQUIRED (REMINDER)' : 'ACTION REQUIRED';
@@ -840,53 +874,64 @@ export async function checkRefundReconciliationWatchdog({
 } = {}) {
   const at = now instanceof Date ? now : new Date(now);
   const store = await openAlertStateStore({ env, queueFile, client });
-  const loaded = await store.loadRunState(at);
-  const nowMs = Date.parse(loaded?.now || '') || at.getTime();
-  const lastMs = Date.parse(loaded?.lastSuccessAt || '');
-  const limitMs = missedRunMs(env);
-  const gapMs = Number.isFinite(lastMs) ? nowMs - lastMs : null;
-  const stale = !Number.isFinite(lastMs) || gapMs > limitMs;
-  if (!stale) {
-    return { stale: false, last_success_at: loaded.lastSuccessAt, gap_ms: gapMs, alert: null };
-  }
+  const runCheck = async () => {
+    const loaded = await store.loadRunState(at);
+    const nowMs = Date.parse(loaded?.now || '') || at.getTime();
+    const lastMs = Date.parse(loaded?.lastSuccessAt || '');
+    const limitMs = missedRunMs(env);
+    const gapMs = Number.isFinite(lastMs) ? nowMs - lastMs : null;
+    const stale = !Number.isFinite(lastMs) || gapMs > limitMs;
+    if (!stale) {
+      return { stale: false, last_success_at: loaded.lastSuccessAt, gap_ms: gapMs, alert: null };
+    }
 
-  // One outage gets one email per cooldown, not one every 30 minutes.
-  const lastAlertMs = Date.parse(loaded?.lastAlertAt || '');
-  if (Number.isFinite(lastAlertMs) && nowMs - lastAlertMs < alertCooldownMs(env)) {
+    // One outage gets one email per cooldown, not one every 30 minutes.
+    const lastAlertMs = Date.parse(loaded?.lastAlertAt || '');
+    if (Number.isFinite(lastAlertMs) && nowMs - lastAlertMs < alertCooldownMs(env)) {
+      return {
+        stale: true,
+        last_success_at: loaded.lastSuccessAt,
+        gap_ms: gapMs,
+        alert: { ok: true, skipped: 'THROTTLED' }
+      };
+    }
+
+    const reason = Number.isFinite(lastMs)
+      ? `The last successful scan was ${formatGap(gapMs)} ago (${loaded.lastSuccessAt}), longer than the ${formatGap(limitMs)} limit.`
+      : 'No successful scan is recorded.';
+    const subject = 'ACTION REQUIRED: scheduled refund reconciliation is not running';
+    const text = [
+      'The independent refund reconciliation check found that the scheduled job has stopped running.',
+      reason,
+      'Check the Swarm Tick schedule and recent workflow runs. Refunds and disputes are not being checked, so a refunded order may still answer /access/<token>.',
+      'After the schedule is fixed, run the reconciliation with a larger --lookback-days value to cover the missing period.'
+    ].join('\n\n');
+    const to = supportAddress(env);
+    const result = await sendResendEmail(
+      { to, subject, text },
+      {
+        fetchImpl,
+        apiKey: env.RESEND_API_KEY || '',
+        from: env.FULFILLMENT_FROM_EMAIL || 'billing@realworldcerts.com'
+      }
+    );
+    if (result.ok === true) await store.saveWatchdogAlert(at);
     return {
       stale: true,
       last_success_at: loaded.lastSuccessAt,
       gap_ms: gapMs,
-      alert: { ok: true, skipped: 'THROTTLED' }
+      alert: { to, ...result }
     };
-  }
-
-  const reason = Number.isFinite(lastMs)
-    ? `The last successful scan was ${formatGap(gapMs)} ago (${loaded.lastSuccessAt}), longer than the ${formatGap(limitMs)} limit.`
-    : 'No successful scan is recorded.';
-  const subject = 'ACTION REQUIRED: scheduled refund reconciliation is not running';
-  const text = [
-    'The independent refund reconciliation check found that the scheduled job has stopped running.',
-    reason,
-    'Check the Swarm Tick schedule and recent workflow runs. Refunds and disputes are not being checked, so a refunded order may still answer /access/<token>.',
-    'After the schedule is fixed, run the reconciliation with a larger --lookback-days value to cover the missing period.'
-  ].join('\n\n');
-  const to = supportAddress(env);
-  const result = await sendResendEmail(
-    { to, subject, text },
-    {
-      fetchImpl,
-      apiKey: env.RESEND_API_KEY || '',
-      from: env.FULFILLMENT_FROM_EMAIL || 'billing@realworldcerts.com'
-    }
-  );
-  if (result.ok === true) await store.saveWatchdogAlert(at);
-  return {
-    stale: true,
-    last_success_at: loaded.lastSuccessAt,
-    gap_ms: gapMs,
-    alert: { to, ...result }
   };
+
+  if (store?.withRunLock) {
+    const result = await store.withRunLock(runCheck, RUN_WATCHDOG_LOCK_KEY);
+    if (!result.locked) {
+      return { stale: false, skipped: 'LOCKED', last_success_at: null, gap_ms: null, alert: null };
+    }
+    return result.value;
+  }
+  return runCheck();
 }
 
 /**
@@ -922,120 +967,153 @@ export async function reconcileRefundedAccess({
     alertStateStore = loadedQueue.alertStateStore;
     queue = loadedQueue.queue;
   }
-  const alertState = alertStateStore ? await alertStateStore.load(at) : null;
-  // Postgres run state uses the database clock for last_success_at, the gap
-  // check and the watchdog, so compare all of them on that one clock.
-  const clockMs = Date.parse(alertState?.now || '') || at.getTime();
-  const clockAt = new Date(clockMs);
+  const runScan = async () => {
+    const alertState = alertStateStore ? await alertStateStore.load(at) : null;
+    // Postgres run state uses the database clock for last_success_at, the gap
+    // check and the watchdog, so compare all of them on that one clock.
+    const clockMs = Date.parse(alertState?.now || '') || at.getTime();
+    const clockAt = new Date(clockMs);
 
-  // Scan from before the last successful run when it is older than the
-  // lookback window, so refunds in the gap are not missed. Add one day of
-  // overlap because PayPal can record a refund with a delay. The scan is
-  // capped at catchUpMaxDays days so a very long gap cannot make one run huge.
-  const lastSuccessMs = alertState?.lastSuccessAt ? Date.parse(alertState.lastSuccessAt) : NaN;
-  const gapDays = Number.isFinite(lastSuccessMs) ? (clockMs - lastSuccessMs) / 86400000 : 0;
-  const effectiveLookbackDays = Math.max(
-    Number(lookbackDays),
-    Math.min(safeCatchUpMaxDays, gapDays + 1)
-  );
-  const from = new Date(clockMs - effectiveLookbackDays * 86400000);
+    // Scan from before the last successful run when it is older than the
+    // lookback window, so refunds in the gap are not missed. Add one day of
+    // overlap because PayPal can record a refund with a delay. The scan is
+    // capped at catchUpMaxDays days so a very long gap cannot make one run huge.
+    const lastSuccessMs = alertState?.lastSuccessAt ? Date.parse(alertState.lastSuccessAt) : NaN;
+    const gapDays = Number.isFinite(lastSuccessMs) ? (clockMs - lastSuccessMs) / 86400000 : 0;
+    const effectiveLookbackDays = Math.max(
+      Number(lookbackDays),
+      Math.min(safeCatchUpMaxDays, gapDays + 1)
+    );
+    const from = new Date(clockMs - effectiveLookbackDays * 86400000);
 
-  const loaded = await loadPayPalRefundAndDisputeReferences({ paypal, from, to: clockAt });
+    const loaded = await loadPayPalRefundAndDisputeReferences({ paypal, from, to: clockAt });
 
-  const found = findRefundedOrdersWithLiveAccess({
-    references: [...loaded.refunds, ...loaded.disputes],
-    entries: queueEntries
-  });
+    const found = findRefundedOrdersWithLiveAccess({
+      references: [...loaded.refunds, ...loaded.disputes],
+      entries: queueEntries
+    });
 
-  const autoRevoked = [];
-  const autoRevokeFailures = [];
-  const revokedFindings = new Set();
-  const revocable = queue
-    ? found.live_access.filter((order) => order.kind === 'refund' && order.order_id)
-    : [];
-  for (const order of revocable) {
-    const result = await revokeConfirmedRefund(order, { queue, at: clockAt });
-    if (result.revoked) {
-      revokedFindings.add(alertFingerprint(order));
-      autoRevoked.push({
-        order_id: order.order_id,
-        refund_id: order.refund_id || null,
-        status: 'REFUNDED',
-        access_blocked: result.access_blocked,
-        revoked_at: result.revoked_at,
-        changed: result.changed
-      });
-    } else {
-      autoRevokeFailures.push({
-        order_id: order.order_id,
-        refund_id: order.refund_id || null,
-        error: result.reason
-      });
-    }
-  }
-  const currentLive = found.live_access.filter((order) => !revokedFindings.has(alertFingerprint(order)));
-  const persisted = persistedLiveAccessFindings({
-    state: alertState?.entries ?? {},
-    entries: queueEntries,
-    current: currentLive,
-    fixed: revokedFindings
-  });
-  if (alertSupport && alertStateStore && persisted.removed.length) {
-    await alertStateStore.remove(persisted.removed);
-  }
-  const liveAccess = [...currentLive, ...persisted.kept];
-  const alert = alertSupport && liveAccess.length
-    ? await maybeSendLiveAccessAlert(liveAccess, {
-      env,
-      fetchImpl,
-      store: alertStateStore,
-      at: clockAt,
-      loadedState: alertState
-    })
-    : null;
-
-  const runHealth = assessRunHealth({
-    lastSuccessAt: alertState?.lastSuccessAt || null,
-    at: clockAt,
-    scanWindowDays: effectiveLookbackDays,
-    env
-  });
-  runHealth.alert = null;
-  if (alertSupport && alertStateStore && !loaded.errors.length) {
-    const gapProblem = runHealth.missed_run || runHealth.gap_exceeds_lookback;
-    if (gapProblem) {
-      if (alertState?.lastAlertAt) {
-        // The watchdog already emailed support about this outage. A successful
-        // scan clears its alert time, so a set value belongs to this gap.
-        runHealth.alert = { ok: true, skipped: 'ALREADY_ALERTED' };
-        await alertStateStore.saveRun(clockAt);
+    const autoRevoked = [];
+    const autoRevokeFailures = [];
+    const revokedFindings = new Set();
+    const revocable = queue
+      ? found.live_access.filter((order) => order.kind === 'refund' && order.order_id)
+      : [];
+    for (const order of revocable) {
+      const result = await revokeConfirmedRefund(order, { queue, at: clockAt });
+      if (result.revoked) {
+        revokedFindings.add(alertFingerprint(order));
+        autoRevoked.push({
+          order_id: order.order_id,
+          refund_id: order.refund_id || null,
+          status: 'REFUNDED',
+          access_blocked: result.access_blocked,
+          revoked_at: result.revoked_at,
+          changed: result.changed
+        });
       } else {
-        const runAlert = await sendRunHealthAlert(runHealth, { env, fetchImpl });
-        runHealth.alert = runAlert;
-        if (runAlert.ok === true) await alertStateStore.saveRun(clockAt);
+        autoRevokeFailures.push({
+          order_id: order.order_id,
+          refund_id: order.refund_id || null,
+          error: result.reason
+        });
       }
-    } else {
-      await alertStateStore.saveRun(clockAt);
     }
-  }
+    const currentLive = found.live_access.filter((order) => !revokedFindings.has(alertFingerprint(order)));
+    const persisted = persistedLiveAccessFindings({
+      state: alertState?.entries ?? {},
+      entries: queueEntries,
+      current: currentLive,
+      fixed: revokedFindings
+    });
+    if (alertSupport && alertStateStore && persisted.removed.length) {
+      await alertStateStore.remove(persisted.removed);
+    }
+    const liveAccess = [...currentLive, ...persisted.kept];
+    const alert = alertSupport && liveAccess.length
+      ? await maybeSendLiveAccessAlert(liveAccess, {
+        env,
+        fetchImpl,
+        store: alertStateStore,
+        at: clockAt,
+        loadedState: alertState
+      })
+      : null;
 
-  return {
-    at: clockAt.toISOString(),
-    window: { from: from.toISOString(), to: clockAt.toISOString() },
-    queue: queueSource,
-    scanned_refunds: loaded.refunds.length,
-    scanned_disputes: loaded.disputes.length,
-    live_access_count: liveAccess.length,
-    live_access: liveAccess,
-    already_revoked_count: found.already_revoked_count,
-    auto_revoked_count: autoRevoked.length,
-    auto_revoked: autoRevoked,
-    auto_revoke_failed_count: autoRevokeFailures.length,
-    auto_revoke_failures: autoRevokeFailures,
-    alert,
-    run_health: runHealth,
-    errors: loaded.errors
+    const runHealth = assessRunHealth({
+      lastSuccessAt: alertState?.lastSuccessAt || null,
+      at: clockAt,
+      scanWindowDays: effectiveLookbackDays,
+      env
+    });
+    runHealth.alert = null;
+    const scanErrorAlert = alertSupport && loaded.errors.length
+      ? await sendScanFailureAlert(loaded.errors, { env, fetchImpl })
+      : null;
+    if (alertSupport && alertStateStore && !loaded.errors.length) {
+      const gapProblem = runHealth.missed_run || runHealth.gap_exceeds_lookback;
+      if (gapProblem) {
+        if (alertState?.lastAlertAt) {
+          // The watchdog already emailed support about this outage. A successful
+          // scan clears its alert time, so a set value belongs to this gap.
+          runHealth.alert = { ok: true, skipped: 'ALREADY_ALERTED' };
+          await alertStateStore.saveRun(clockAt);
+        } else {
+          const runAlert = await sendRunHealthAlert(runHealth, { env, fetchImpl });
+          runHealth.alert = runAlert;
+          if (runAlert.ok === true) await alertStateStore.saveRun(clockAt);
+        }
+      } else {
+        await alertStateStore.saveRun(clockAt);
+      }
+    }
+
+    return {
+      at: clockAt.toISOString(),
+      window: { from: from.toISOString(), to: clockAt.toISOString() },
+      queue: queueSource,
+      scanned_refunds: loaded.refunds.length,
+      scanned_disputes: loaded.disputes.length,
+      live_access_count: liveAccess.length,
+      live_access: liveAccess,
+      already_revoked_count: found.already_revoked_count,
+      auto_revoked_count: autoRevoked.length,
+      auto_revoked: autoRevoked,
+      auto_revoke_failed_count: autoRevokeFailures.length,
+      auto_revoke_failures: autoRevokeFailures,
+      alert,
+      scan_error_alert: scanErrorAlert,
+      run_health: runHealth,
+      errors: loaded.errors
+    };
   };
+
+  if (alertStateStore?.withRunLock) {
+    const result = await alertStateStore.withRunLock(runScan);
+    if (!result.locked) {
+      return {
+        at: at.toISOString(),
+        window: null,
+        queue: queueSource,
+        skipped: 'LOCKED',
+        scanned_refunds: 0,
+        scanned_disputes: 0,
+        live_access_count: 0,
+        live_access: [],
+        already_revoked_count: 0,
+        auto_revoked_count: 0,
+        auto_revoked: [],
+        auto_revoke_failed_count: 0,
+        auto_revoke_failures: [],
+        alert: null,
+        scan_error_alert: null,
+        run_health: null,
+        errors: []
+      };
+    }
+    return result.value;
+  }
+  return runScan();
 }
 
 export default reconcileRefundedAccess;

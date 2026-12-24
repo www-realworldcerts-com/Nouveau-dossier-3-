@@ -363,6 +363,22 @@ already alerted by the watchdog and does not suppress the stale-run watchdog
 email. A successful scan clears the scan-failure alert time, so a new failure
 can email again.
 
+With Postgres, one reconciliation run or watchdog check holds an advisory lock
+for its full work. The scan uses the lock key `refund_reconciliation_run`. The
+watchdog uses `refund_reconciliation_watchdog`, so a scan does not block a
+watchdog check. The job tries the lock with `pg_try_advisory_xact_lock` in a
+transaction. If another job holds the same lock, the work stops at once. The
+report has `skipped: 'LOCKED'`. It sends no email and writes no run or alert
+state. The scan report has zero counts and `null` window, alert and `run_health`
+fields. The CLI prints `skipped: another refund reconciliation run is active.`
+for the scan, or `Refund reconciliation watchdog check skipped: another check is
+active.` for the watchdog. A skipped job exits `0`.
+
+Inside the lock, all database queries use the same connection that holds the
+lock. This includes the alert state, run state and fulfillment queue queries.
+Queries outside the lock use the pool. So a Postgres pool of size one works: the
+locked work does not wait for a second connection.
+
 The workflow step reads these secrets: `DATABASE_URL`, `PAYPAL_CLIENT_ID`,
 `PAYPAL_CLIENT_SECRET`, `PAYPAL_MODE`, `RESEND_API_KEY`,
 `FULFILLMENT_FROM_EMAIL`, and `FULFILLMENT_SUPPORT_EMAIL`.

@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -299,16 +300,27 @@ const RUN_JOB = 'refund_reconciliation';
 const RUN_LOCK_KEY = 'refund_reconciliation_run';
 const RUN_WATCHDOG_LOCK_KEY = 'refund_reconciliation_watchdog';
 
+// Queries inside a run lock use the connection that holds the lock, so the
+// pool can have any size, including one connection.
+const postgresTransactionContext = new AsyncLocalStorage();
+
+function connectionScopedClient(pg) {
+  return {
+    query: (text, params) => (postgresTransactionContext.getStore() || pg).query(text, params)
+  };
+}
+
 function postgresAlertStateStore(pg) {
+  const query = (text, params) => (postgresTransactionContext.getStore() || pg).query(text, params);
   let ready = null;
   const ensureTable = () => {
     if (!ready) {
       ready = (async () => {
-        await pg.query(CREATE_ALERT_STATE_TABLE);
-        await pg.query(ADD_ALERT_STATE_RESOLVED_COLUMN);
-        await pg.query(ADD_ALERT_STATE_FINDING_COLUMNS);
-        await pg.query(CREATE_RUN_STATE_TABLE);
-        await pg.query(CREATE_WATCHDOG_ALERT_TABLE);
+        await query(CREATE_ALERT_STATE_TABLE);
+        await query(ADD_ALERT_STATE_RESOLVED_COLUMN);
+        await query(ADD_ALERT_STATE_FINDING_COLUMNS);
+        await query(CREATE_RUN_STATE_TABLE);
+        await query(CREATE_WATCHDOG_ALERT_TABLE);
       })().catch((error) => {
         ready = null;
         throw new Error(`could not create or update refund_reconciliation_state table (${error?.message ?? error}). Run npm run db:migrate with a database owner.`);
@@ -319,7 +331,7 @@ function postgresAlertStateStore(pg) {
   return {
     async load(at = new Date()) {
       await ensureTable();
-      const result = await pg.query(
+      const result = await query(
         'SELECT fingerprint, last_event_at, updated_at, resolved_at, order_id, reference_id, capture_id, status, kind, refund_id, dispute_id, now() AS state_now FROM refund_reconciliation_state'
       );
       const entries = {};
@@ -333,7 +345,7 @@ function postgresAlertStateStore(pg) {
         };
         if (row.state_now) stateNow = new Date(row.state_now).toISOString();
       }
-      const runResult = await pg.query(
+      const runResult = await query(
         'SELECT last_success_at, now() AS state_now FROM refund_reconciliation_runs WHERE job = $1',
         [RUN_JOB]
       );
@@ -341,7 +353,7 @@ function postgresAlertStateStore(pg) {
       const lastSuccessAt = runRow?.last_success_at
         ? new Date(runRow.last_success_at).toISOString()
         : null;
-      const alertResult = await pg.query(
+      const alertResult = await query(
         'SELECT last_alert_at FROM refund_reconciliation_watchdog WHERE job = $1',
         [RUN_JOB]
       );
@@ -358,12 +370,12 @@ function postgresAlertStateStore(pg) {
     },
     async loadRunState(at = new Date()) {
       await ensureTable();
-      const result = await pg.query(
+      const result = await query(
         'SELECT last_success_at, now() AS state_now FROM refund_reconciliation_runs WHERE job = $1',
         [RUN_JOB]
       );
       const row = result?.rows?.[0];
-      const alertResult = await pg.query(
+      const alertResult = await query(
         'SELECT last_alert_at, now() AS state_now FROM refund_reconciliation_watchdog WHERE job = $1',
         [RUN_JOB]
       );
@@ -381,7 +393,7 @@ function postgresAlertStateStore(pg) {
         const eventMs = Date.parse(finding?.event_at || '');
         if (!Number.isFinite(eventMs)) continue;
         const details = findingDetails(finding);
-        await pg.query(
+        await query(
           `INSERT INTO refund_reconciliation_state
              (fingerprint, last_event_at, order_id, reference_id, capture_id, status, kind, refund_id, dispute_id)
            VALUES ($1, $2::timestamptz, $3, $4, $5, $6, $7, $8, $9)
@@ -413,13 +425,13 @@ function postgresAlertStateStore(pg) {
     async remove(fingerprints = []) {
       await ensureTable();
       for (const fingerprint of fingerprints) {
-        await pg.query('DELETE FROM refund_reconciliation_state WHERE fingerprint = $1', [fingerprint]);
+        await query('DELETE FROM refund_reconciliation_state WHERE fingerprint = $1', [fingerprint]);
       }
     },
     async saveRun() {
       await ensureTable();
       // The database clock matches the now() returned by load and loadRunState.
-      const result = await pg.query(
+      const result = await query(
         `INSERT INTO refund_reconciliation_runs (job, last_success_at)
          VALUES ($1, now())
          ON CONFLICT (job) DO UPDATE SET
@@ -428,14 +440,14 @@ function postgresAlertStateStore(pg) {
          RETURNING last_success_at`,
         [RUN_JOB]
       );
-      await pg.query('DELETE FROM refund_reconciliation_watchdog WHERE job = $1', [RUN_JOB]);
+      await query('DELETE FROM refund_reconciliation_watchdog WHERE job = $1', [RUN_JOB]);
       const stamp = result?.rows?.[0]?.last_success_at;
       return stamp ? new Date(stamp).toISOString() : null;
     },
     async saveWatchdogAlert() {
       await ensureTable();
       // The database clock matches the now() returned by loadRunState.
-      const result = await pg.query(
+      const result = await query(
         `INSERT INTO refund_reconciliation_watchdog (job, last_alert_at)
          VALUES ($1, now())
          ON CONFLICT (job) DO UPDATE SET last_alert_at = now()
@@ -447,7 +459,7 @@ function postgresAlertStateStore(pg) {
     },
     async markResolved(fingerprint) {
       await ensureTable();
-      const result = await pg.query(
+      const result = await query(
         `UPDATE refund_reconciliation_state
          SET resolved_at = now()
          WHERE fingerprint = $1
@@ -469,7 +481,7 @@ function postgresAlertStateStore(pg) {
           [key]
         );
         if (!result?.rows?.[0]?.locked) return { locked: false };
-        return { locked: true, value: await work() };
+        return { locked: true, value: await postgresTransactionContext.run(connection, work) };
       });
     }
   };
@@ -487,7 +499,7 @@ export async function loadFulfillmentQueueEntries({ env = process.env, queueFile
   if (usesPostgresFulfillmentQueue(env)) {
     const pg = client || await getPostgresClient(env);
     if (!pg) throw new Error('Postgres fulfillment queue is not available: set DATABASE_URL.');
-    const queue = createPostgresFulfillmentQueue({ client: pg });
+    const queue = createPostgresFulfillmentQueue({ client: connectionScopedClient(pg) });
     return {
       entries: await queue.all(),
       source: 'postgres:fulfillment_queue',
@@ -724,6 +736,20 @@ async function sendScanFailureAlert(errors, { env = process.env, fetchImpl = glo
     }
   );
   return { to, ...result };
+}
+
+async function maybeSendScanFailureAlert(errors, { env, fetchImpl, store, at, loadedState = null }) {
+  if (store) {
+    const loaded = loadedState || await store.load(at);
+    const nowMs = Date.parse(loaded?.now || '') || at.getTime();
+    const lastAlertMs = Date.parse(loaded?.lastAlertAt || '');
+    if (Number.isFinite(lastAlertMs) && nowMs - lastAlertMs < alertCooldownMs(env)) {
+      return { ok: true, skipped: 'THROTTLED' };
+    }
+  }
+  const result = await sendScanFailureAlert(errors, { env, fetchImpl });
+  if (result.ok === true && store) await store.saveWatchdogAlert(at);
+  return result;
 }
 
 async function sendLiveAccessAlert(orders, { env = process.env, fetchImpl = globalThis.fetch, reminder = false } = {}) {
@@ -1048,7 +1074,13 @@ export async function reconcileRefundedAccess({
     });
     runHealth.alert = null;
     const scanErrorAlert = alertSupport && loaded.errors.length
-      ? await sendScanFailureAlert(loaded.errors, { env, fetchImpl })
+      ? await maybeSendScanFailureAlert(loaded.errors, {
+        env,
+        fetchImpl,
+        store: alertStateStore,
+        at: clockAt,
+        loadedState: alertState
+      })
       : null;
     if (alertSupport && alertStateStore && !loaded.errors.length) {
       const gapProblem = runHealth.missed_run || runHealth.gap_exceeds_lookback;

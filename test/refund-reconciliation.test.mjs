@@ -1246,7 +1246,7 @@ test('a failed PayPal source is reported as an error, not a clean result', async
   assert.match(loaded.errors[0].error, /reporting down/);
 });
 
-test('a failed PayPal scan source emails support immediately', async () => {
+test('a failed PayPal scan source alerts support once per cooldown', async () => {
   const queueFile = path.join(tempDir(), 'fulfillment_queue.log');
   fs.writeFileSync(queueFile, '');
   const sent = [];
@@ -1257,35 +1257,42 @@ test('a failed PayPal scan source emails support immediately', async () => {
       headers: { 'content-type': 'application/json' }
     });
   };
-  const base = {
-    queueFile,
-    env: { RESEND_API_KEY: 're_test' },
-    fetchImpl,
-    now: new Date('2026-12-22T10:05:00Z')
+  const env = { RESEND_API_KEY: 're_test' };
+  const failedPaypal = {
+    searchTransactions: async () => { throw new Error('reporting down'); },
+    listDisputes: async () => ({ items: [] })
   };
 
-  const refundsFailed = await reconcileRefundedAccess({
-    ...base,
-    paypal: {
-      searchTransactions: async () => { throw new Error('reporting down'); },
-      listDisputes: async () => ({ items: [] })
-    }
+  const first = await reconcileRefundedAccess({
+    paypal: failedPaypal,
+    queueFile,
+    env,
+    fetchImpl,
+    now: new Date('2026-12-22T10:05:00Z')
   });
-  assert.equal(refundsFailed.errors[0].source, 'refunds');
-  assert.equal(refundsFailed.scan_error_alert.ok, true);
+  assert.equal(first.errors[0].source, 'refunds');
+  assert.equal(first.scan_error_alert.ok, true);
   assert.equal(sent.length, 1);
   assert.match(sent[0].subject, /ACTION REQUIRED: refund reconciliation scan failed \(refunds\)/);
   assert.match(sent[0].text, /reporting down/);
 
-  const disputesFailed = await reconcileRefundedAccess({
-    ...base,
-    paypal: {
-      searchTransactions: async () => ({ transaction_details: [] }),
-      listDisputes: async () => { throw new Error('disputes down'); }
-    }
+  const repeat = await reconcileRefundedAccess({
+    paypal: failedPaypal,
+    queueFile,
+    env,
+    fetchImpl,
+    now: new Date('2026-12-22T11:05:00Z')
   });
-  assert.equal(disputesFailed.errors[0].source, 'disputes');
-  assert.equal(sent.length, 2);
-  assert.match(sent[1].subject, /scan failed \(disputes\)/);
-  assert.match(sent[1].text, /disputes down/);
+  assert.equal(repeat.scan_error_alert.skipped, 'THROTTLED');
+  assert.equal(sent.length, 1, 'no second scan-failure email within the cooldown');
+
+  const nextDay = await reconcileRefundedAccess({
+    paypal: failedPaypal,
+    queueFile,
+    env,
+    fetchImpl,
+    now: new Date('2026-12-23T11:05:00Z')
+  });
+  assert.equal(nextDay.scan_error_alert.ok, true);
+  assert.equal(sent.length, 2, 'a new scan failure emails again after the cooldown');
 });

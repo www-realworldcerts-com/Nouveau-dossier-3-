@@ -66,6 +66,24 @@ function busyLockClient(client) {
   };
 }
 
+function singleConnectionPool(client) {
+  let held = false;
+  return {
+    async query(text, params = []) {
+      if (held) throw new Error('pool exhausted while the lock connection is held');
+      return client.query(text, params);
+    },
+    async connect() {
+      if (held) throw new Error('pool exhausted');
+      held = true;
+      return {
+        query: (text, params = []) => client.query(text, params),
+        release: () => { held = false; }
+      };
+    }
+  };
+}
+
 function emailCapture() {
   const sent = [];
   return {
@@ -223,6 +241,26 @@ test('REFUNDED is terminal in both queue stores', async (t) => {
   const lastLine = JSON.parse(fs.readFileSync(queueFile, 'utf8').trim().split('\n').at(-1));
   assert.equal(lastLine.status, 'REFUNDED');
   assert.equal(await isOrderRevoked(orderId, { env: {}, queueFile }), true);
+});
+
+test('the Postgres run lock works with a connection pool of size one', async (t) => {
+  const { db, client } = await openMigratedDb(t);
+  await insertQueueRow(db, { orderId: 'ORD-POOL1', captureId: 'CAP-POOL1' });
+  const { sent, fetchImpl } = emailCapture();
+
+  const report = await reconcileRefundedAccess({
+    paypal: fakePaypal({
+      refunds: [{ refund_id: 'REF-POOL1', reference_id: 'CAP-POOL1' }]
+    }),
+    env,
+    client: singleConnectionPool(client),
+    fetchImpl
+  });
+
+  assert.equal(report.skipped, undefined);
+  assert.equal(report.auto_revoked_count, 1);
+  assert.equal(report.live_access_count, 0);
+  assert.equal(sent.length, 0);
 });
 
 test('a second Postgres run skips while another run holds the lock', async (t) => {

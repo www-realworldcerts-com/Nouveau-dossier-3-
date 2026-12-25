@@ -160,9 +160,7 @@ function fileFulfillmentQueue(file) {
 
 const FILE_RUN_STATE_KEY = '__last_success_at';
 const FILE_WATCHDOG_ALERT_KEY = '__watchdog_alert_at';
-const FILE_SCAN_FAILURE_ALERT_KEY = '__scan_failure_alert_at';
 const FILE_SCAN_FAILURE_ALERT_PREFIX = '__scan_failure_alert_at:';
-const FILE_STATE_KEYS = new Set([FILE_RUN_STATE_KEY, FILE_WATCHDOG_ALERT_KEY, FILE_SCAN_FAILURE_ALERT_KEY]);
 
 const fileStamp = (raw, key) => (typeof raw[key] === 'string' ? raw[key] : null);
 
@@ -207,7 +205,7 @@ function fileAlertStateStore(file) {
       const raw = read();
       const entries = {};
       for (const [fingerprint, value] of Object.entries(raw)) {
-        if (FILE_STATE_KEYS.has(fingerprint) || fingerprint.startsWith(FILE_SCAN_FAILURE_ALERT_PREFIX)) continue;
+        if (fingerprint.startsWith('__')) continue;
         if (typeof value === 'string') {
           entries[fingerprint] = { last_event_at: value, updated_at: value, resolved_at: null };
         } else if (value && typeof value === 'object') {
@@ -267,7 +265,6 @@ function fileAlertStateStore(file) {
       const raw = read();
       raw[FILE_RUN_STATE_KEY] = at.toISOString();
       delete raw[FILE_WATCHDOG_ALERT_KEY];
-      delete raw[FILE_SCAN_FAILURE_ALERT_KEY];
       for (const key of Object.keys(raw)) {
         if (key.startsWith(FILE_SCAN_FAILURE_ALERT_PREFIX)) delete raw[key];
       }

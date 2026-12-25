@@ -301,6 +301,55 @@ test('Postgres carries saved refunds forward across scan windows without double 
   assert.equal(row.refund_items.length, 2);
 });
 
+test('Postgres re-alerts when a new refund arrives on a saved finding inside the cooldown', async (t) => {
+  const { db, client } = await openMigratedDb(t);
+  await insertQueueRow(db, { orderId: 'ORD-REALERT', captureId: 'CAP-REALERT', amount: 30, currency: 'USD' });
+  const { sent, fetchImpl } = emailCapture();
+
+  const first = await reconcileRefundedAccess({
+    paypal: fakePaypal({
+      refunds: [{
+        refund_id: 'REF-PG-ONE',
+        reference_id: 'CAP-REALERT',
+        amount: '-19.00',
+        currency: 'USD',
+        created_at: '2026-12-20T09:05:00.000Z'
+      }]
+    }),
+    env,
+    client,
+    fetchImpl
+  });
+  assert.equal(first.alert.ok, true);
+  assert.equal(sent.length, 1);
+
+  const second = await reconcileRefundedAccess({
+    paypal: fakePaypal({
+      refunds: [{
+        refund_id: 'REF-PG-TWO',
+        reference_id: 'CAP-REALERT',
+        amount: '-6.50',
+        currency: 'USD',
+        created_at: '2026-12-20T10:05:00.000Z'
+      }]
+    }),
+    env,
+    client,
+    fetchImpl
+  });
+  assert.equal(second.alert.ok, true);
+  assert.equal(second.alert.skipped, undefined);
+  assert.equal(sent.length, 2);
+  assert.match(sent[1].text, /refund REF-PG-TWO \(1 of 2 refunds\); total refund amount -25\.50 USD/);
+  const row = (await db.query(
+    `SELECT last_event_at, refund_amount, refund_items FROM refund_reconciliation_state
+     WHERE fingerprint = 'order:ORD-REALERT'`
+  )).rows[0];
+  assert.equal(new Date(row.last_event_at).toISOString(), '2026-12-20T10:05:00.000Z');
+  assert.equal(row.refund_amount, '-25.50');
+  assert.equal(row.refund_items.length, 2);
+});
+
 test('Postgres auto-revoke marks a confirmed refund REFUNDED and the read-back blocks access', async (t) => {
   const { db, client } = await openMigratedDb(t);
   await insertQueueRow(db, { orderId: 'ORD-AUTO', captureId: 'CAP-AUTO' });

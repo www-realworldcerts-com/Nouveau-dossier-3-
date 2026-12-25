@@ -411,6 +411,152 @@ test('a saved refund total carries forward across scan windows without double co
   assert.equal(state['reference:CAP-WINDOW'].refund_items.length, 2);
 });
 
+test('a new refund on a saved finding advances the event time and re-alerts inside the cooldown', async () => {
+  const queueFile = path.join(tempDir(), 'fulfillment_queue.log');
+  fs.writeFileSync(queueFile, JSON.stringify({
+    order_id: 'ORD-REALERT',
+    capture_id: 'CAP-REALERT',
+    status: 'DELIVERED',
+    amount: 30,
+    currency: 'USD',
+    timestamp: '2026-12-20T09:00:00.000Z'
+  }) + '\n');
+  const sent = [];
+  const base = {
+    queueFile,
+    env: {
+      RESEND_API_KEY: 're_test',
+      REFUND_RECONCILIATION_MISSED_RUN_MS: String(10 * 365 * 86400000)
+    },
+    fetchImpl: async (url, init) => {
+      sent.push(JSON.parse(init.body));
+      return new Response(JSON.stringify({ id: `email-${sent.length}` }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      });
+    }
+  };
+  const firstRefund = {
+    kind: 'refund',
+    refund_id: 'REF-ONE',
+    reference_id: 'CAP-REALERT',
+    amount: '-19.00',
+    currency: 'USD',
+    created_at: '2026-12-20T09:05:00.000Z'
+  };
+  const secondRefund = {
+    kind: 'refund',
+    refund_id: 'REF-TWO',
+    reference_id: 'CAP-REALERT',
+    amount: '-6.50',
+    currency: 'USD',
+    created_at: '2026-12-20T10:05:00.000Z'
+  };
+
+  const first = await reconcileRefundedAccess({
+    ...base,
+    paypal: fakePaypal({ refunds: [firstRefund] }),
+    now: new Date('2026-12-20T09:10:00.000Z')
+  });
+  assert.equal(first.alert.ok, true);
+  assert.equal(sent.length, 1);
+
+  const second = await reconcileRefundedAccess({
+    ...base,
+    paypal: fakePaypal({ refunds: [secondRefund] }),
+    now: new Date('2026-12-20T10:10:00.000Z')
+  });
+  assert.equal(second.alert.ok, true);
+  assert.equal(second.alert.skipped, undefined, 'a new refund alerts inside the 24-hour cooldown');
+  assert.equal(sent.length, 2);
+  assert.match(sent[1].text, /refund REF-TWO \(1 of 2 refunds\); total refund amount -25\.50 USD/);
+  const state = JSON.parse(fs.readFileSync(`${queueFile}.alerts.json`, 'utf8'));
+  assert.equal(state['order:ORD-REALERT'].last_event_at, '2026-12-20T10:05:00.000Z');
+  assert.equal(state['order:ORD-REALERT'].refund_amount, '-25.50');
+  assert.equal(state['order:ORD-REALERT'].refund_items.length, 2);
+
+  const third = await reconcileRefundedAccess({
+    ...base,
+    paypal: fakePaypal({ refunds: [secondRefund] }),
+    now: new Date('2026-12-20T10:25:00.000Z')
+  });
+  assert.equal(third.alert.skipped, 'THROTTLED');
+  assert.equal(sent.length, 2, 'an already alerted refund does not alert again');
+});
+
+test('a failed alert for a new refund keeps the old saved details so the next run retries', async () => {
+  const queueFile = path.join(tempDir(), 'fulfillment_queue.log');
+  fs.writeFileSync(queueFile, JSON.stringify({
+    order_id: 'ORD-RETRY',
+    capture_id: 'CAP-RETRY',
+    status: 'DELIVERED',
+    amount: 30,
+    currency: 'USD',
+    timestamp: '2026-12-20T09:00:00.000Z'
+  }) + '\n');
+  const sent = [];
+  const base = {
+    queueFile,
+    env: {
+      RESEND_API_KEY: 're_test',
+      REFUND_RECONCILIATION_MISSED_RUN_MS: String(10 * 365 * 86400000)
+    },
+    fetchImpl: async (url, init) => {
+      sent.push(JSON.parse(init.body));
+      const status = sent.length === 2 ? 500 : 200;
+      return new Response(JSON.stringify(status === 200 ? { id: `email-${sent.length}` } : { message: 'alert down' }), {
+        status,
+        headers: { 'content-type': 'application/json' }
+      });
+    }
+  };
+  const firstRefund = {
+    kind: 'refund',
+    refund_id: 'REF-RETRY-1',
+    reference_id: 'CAP-RETRY',
+    amount: '-19.00',
+    currency: 'USD',
+    created_at: '2026-12-20T09:05:00.000Z'
+  };
+  const secondRefund = {
+    kind: 'refund',
+    refund_id: 'REF-RETRY-2',
+    reference_id: 'CAP-RETRY',
+    amount: '-6.50',
+    currency: 'USD',
+    created_at: '2026-12-20T10:05:00.000Z'
+  };
+
+  await reconcileRefundedAccess({
+    ...base,
+    paypal: fakePaypal({ refunds: [firstRefund] }),
+    now: new Date('2026-12-20T09:10:00.000Z')
+  });
+
+  const failed = await reconcileRefundedAccess({
+    ...base,
+    paypal: fakePaypal({ refunds: [secondRefund] }),
+    now: new Date('2026-12-20T10:10:00.000Z')
+  });
+  assert.equal(failed.alert.ok, false);
+  let state = JSON.parse(fs.readFileSync(`${queueFile}.alerts.json`, 'utf8'));
+  assert.equal(state['order:ORD-RETRY'].last_event_at, '2026-12-20T09:00:00.000Z');
+  assert.equal(state['order:ORD-RETRY'].refund_amount, '-19.00');
+  assert.equal(state['order:ORD-RETRY'].refund_items.length, 1);
+
+  const retried = await reconcileRefundedAccess({
+    ...base,
+    paypal: fakePaypal({ refunds: [secondRefund] }),
+    now: new Date('2026-12-20T10:11:00.000Z')
+  });
+  assert.equal(retried.alert.ok, true);
+  assert.equal(sent.length, 3);
+  assert.match(sent[2].text, /refund REF-RETRY-2 \(1 of 2 refunds\); total refund amount -25\.50 USD/);
+  state = JSON.parse(fs.readFileSync(`${queueFile}.alerts.json`, 'utf8'));
+  assert.equal(state['order:ORD-RETRY'].refund_amount, '-25.50');
+  assert.equal(state['order:ORD-RETRY'].refund_items.length, 2);
+});
+
 test('a persistent live-access finding alerts once per event timestamp window', async () => {
   const queueFile = path.join(tempDir(), 'fulfillment_queue.log');
   fs.writeFileSync(queueFile, '');

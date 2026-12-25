@@ -452,9 +452,10 @@ refunds, for example `refund REF-AMOUNT (1 of 2 refunds); total refund amount
 -25.50 USD` in the email and `refund REF-AMOUNT (1 of 2 refunds) — total
 refund -25.50 USD` in the CLI, so support does not read the total as the amount
 of the single refund id shown. The saved finding keeps each counted refund
-transaction in `refund_items`, so the item count gives the number of refunds, a
-refund that leaves the scan window still counts, and a refund seen again in a
-later window is not added twice. The
+transaction in `refund_items` (key, amount in cents, currency and PayPal
+timestamp), so the item count gives the number of refunds, a refund that leaves
+the scan window still counts, and a refund seen again in a later window is not
+added twice. The
 alert labels the summed value `total refund amount` and the CLI labels it
 `total refund`. For a dispute finding,
 they include `dispute_status` and `dispute_outcome` from PayPal (for example
@@ -467,9 +468,13 @@ from the fulfillment queue (`timestamp`) when it matches a queue row, or from
 PayPal (the refund `transaction_initiation_date` or dispute `create_time`) when
 no queue row matches. The workflow runner clock is not used for new-event
 throttling. A finding is keyed as `order:<orderId>` when it matches a queue
-row, or `reference:<captureId>` when no queue row matches. The job does not
-email the same finding again until its event timestamp advances by the
-cooldown since the last alerted event timestamp. The default cooldown is 24
+row, or `reference:<captureId>` when no queue row matches. When a later scan
+finds a new refund transaction for a saved finding, the finding event time
+advances to that refund's PayPal timestamp and the job sends a new alert with
+the new total, even inside the cooldown. If that alert fails, the saved details
+are kept unchanged so the next run retries with the new total. Otherwise, the
+job does not email the same finding again until its event timestamp advances by
+the cooldown since the last alerted event timestamp. The default cooldown is 24
 hours (86400000 ms). Set `REFUND_RECONCILIATION_ALERT_COOLDOWN_MS` to override
 it in milliseconds; `0` sends the alert on every run. An invalid or negative
 value falls back to the 24-hour default.

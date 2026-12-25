@@ -730,7 +730,8 @@ function collectRefundItems(references) {
     items.set(key, {
       key,
       amount_cents: amountCents,
-      currency: String(reference?.refund_currency ?? '').trim().toUpperCase() || null
+      currency: String(reference?.refund_currency ?? '').trim().toUpperCase() || null,
+      created_at: reference?.created_at || null
     });
   }
   return [...items.values()];
@@ -740,12 +741,8 @@ function mergeRefundItems(prior, current) {
   const items = new Map();
   for (const item of [...prior, ...current]) {
     const key = String(item?.key ?? '').trim();
-    if (!key || !Number.isSafeInteger(item?.amount_cents) || items.has(key)) continue;
-    items.set(key, {
-      key,
-      amount_cents: item.amount_cents,
-      currency: String(item?.currency ?? '').trim().toUpperCase() || null
-    });
+    if (!key || items.has(key)) continue;
+    items.set(key, item);
   }
   return [...items.values()];
 }
@@ -1144,14 +1141,33 @@ function mergeStoredRefundFinding(order, stored) {
   const items = mergeRefundItems(priorItems, currentItems);
   const totals = totalRefundAmount(items);
   const priorKeys = new Set(priorItems.map((item) => item.key));
-  const changed = currentItems.some((item) => !priorKeys.has(item.key))
+  const newItems = currentItems.filter((item) => !priorKeys.has(item.key));
+  const changed = newItems.length > 0
     || totals.refund_amount !== stored.refund_amount
     || totals.refund_currency !== stored.refund_currency;
-  return { order: { ...order, refund_items: items, ...totals }, changed };
+  let eventMs = Date.parse(order.event_at || '');
+  for (const item of newItems) {
+    const createdMs = Date.parse(item?.created_at || '');
+    if (Number.isFinite(createdMs) && (!Number.isFinite(eventMs) || createdMs > eventMs)) eventMs = createdMs;
+  }
+  const eventAt = Number.isFinite(eventMs) ? new Date(eventMs).toISOString() : order.event_at;
+  return { order: { ...order, refund_items: items, ...totals, event_at: eventAt }, changed };
 }
 
 function eventTimeMs(order) {
   return Date.parse(order.event_at || '');
+}
+
+/** True when the saved finding does not yet count the current refunds. */
+function hasNewRefund(order, entry) {
+  if (!entry || (order.kind || 'refund') === 'dispute') return false;
+  const current = Array.isArray(order.refund_items) ? order.refund_items : [];
+  if (!current.length) return false;
+  if (!Array.isArray(entry.refund_items)) {
+    return Boolean(entry.refund_amount) && order.refund_amount !== entry.refund_amount;
+  }
+  const priorKeys = new Set(entry.refund_items.map((item) => item?.key));
+  return current.some((item) => !priorKeys.has(item?.key));
 }
 
 async function maybeSendLiveAccessAlert(orders, { env, fetchImpl, store, at, loadedState = null }) {
@@ -1168,7 +1184,7 @@ async function maybeSendLiveAccessAlert(orders, { env, fetchImpl, store, at, loa
       const entry = state[alertFingerprint(order)];
       const eventMs = eventTimeMs(order);
       const lastEventMs = Date.parse(entry?.last_event_at || '');
-      if (!entry || !Number.isFinite(eventMs) || !Number.isFinite(lastEventMs) || eventMs - lastEventMs >= cooldownMs) {
+      if (!entry || hasNewRefund(order, entry) || !Number.isFinite(eventMs) || !Number.isFinite(lastEventMs) || eventMs - lastEventMs >= cooldownMs) {
         newEventDue = true;
         continue;
       }
@@ -1440,9 +1456,6 @@ export async function reconcileRefundedAccess({
     const currentEntries = foundEntries.filter((entry) => !revokedFindings.has(alertFingerprint(entry.order)));
     const currentWithHistory = currentEntries.map((entry) => entry.order);
     const refundUpdates = currentEntries.filter((entry) => entry.changed).map((entry) => entry.order);
-    if (alertSupport && alertStateStore && refundUpdates.length) {
-      await alertStateStore.updateDetails(refundUpdates);
-    }
     const persisted = persistedLiveAccessFindings({
       state: alertState?.entries ?? {},
       entries: queueEntries,
@@ -1462,6 +1475,12 @@ export async function reconcileRefundedAccess({
         loadedState: alertState
       })
       : null;
+    // A sent alert already saved the merged details. A throttled alert still
+    // keeps the merged total, and a failed alert leaves the old details so the
+    // next run sees the new refund and retries with the new total.
+    if (alertSupport && alertStateStore && refundUpdates.length && alert?.skipped === 'THROTTLED') {
+      await alertStateStore.updateDetails(refundUpdates);
+    }
 
     const runHealth = assessRunHealth({
       lastSuccessAt: alertState?.lastSuccessAt || null,

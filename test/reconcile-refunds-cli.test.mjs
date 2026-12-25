@@ -151,6 +151,8 @@ test('reconcile-refunds exits 2, prints the reference, and emails support when a
     disputeDetails: {
       'PP-D-LIVE': {
         dispute_id: 'PP-D-LIVE',
+        status: 'RESOLVED',
+        dispute_outcome: { outcome_code: 'RESOLVED_SELLER_FAVOUR' },
         create_time: '2026-12-20T09:00:00.000Z',
         disputed_transactions: [{ seller_transaction_id: 'CAP-NO-ROW' }]
       }
@@ -167,7 +169,7 @@ test('reconcile-refunds exits 2, prints the reference, and emails support when a
   assert.equal(run.status, 2, run.stderr);
   assert.match(run.stdout, /scanned 0 refund\(s\) and 1 dispute transaction\(s\)/);
   assert.match(run.stdout, /LIVE ACCESS: 1/);
-  assert.ok(run.stdout.includes('reference CAP-NO-ROW — NO_QUEUE_ROW — dispute PP-D-LIVE'), run.stdout);
+  assert.ok(run.stdout.includes('reference CAP-NO-ROW — NO_QUEUE_ROW — dispute PP-D-LIVE (status RESOLVED, outcome RESOLVED_SELLER_FAVOUR)'), run.stdout);
   assert.match(run.stdout, /support alert: sent/);
 
   const emails = stub.requests.filter((request) => request.path === '/resend/emails');
@@ -175,7 +177,24 @@ test('reconcile-refunds exits 2, prints the reference, and emails support when a
   assert.deepEqual(emails[0].body.to, ['support@realworldcerts.com']);
   assert.match(emails[0].body.subject, /ACTION REQUIRED/);
   assert.match(emails[0].body.text, /CAP-NO-ROW/);
-  assert.match(emails[0].body.text, /PP-D-LIVE/);
+  assert.match(emails[0].body.text, /dispute PP-D-LIVE \(status RESOLVED, outcome RESOLVED_SELLER_FAVOUR\)/);
+});
+
+test('reconcile-refunds shows the refund amount and currency in the finding line and alert email', async (t) => {
+  const stub = await startStub({
+    refunds: [refundDetail({ id: 'REF-AMOUNT', captureId: 'CAP-NO-ROW' })]
+  });
+  t.after(() => stub.close());
+  const { dir, file } = tempQueue([]);
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const run = await runCli(['--queue', file], cliEnv(stub.baseUrl));
+
+  assert.equal(run.status, 2, run.stderr);
+  assert.ok(run.stdout.includes('reference CAP-NO-ROW — NO_QUEUE_ROW — refund REF-AMOUNT — -19.00 USD'), run.stdout);
+  const emails = stub.requests.filter((request) => request.path === '/resend/emails');
+  assert.equal(emails.length, 1);
+  assert.match(emails[0].body.text, /refund REF-AMOUNT for -19\.00 USD/);
 });
 
 test('reconcile-refunds exits 1 when the support alert cannot be sent', async (t) => {
@@ -265,6 +284,7 @@ test('reconcile-refunds auto-revokes a matched dispute and confirms the queue ro
     disputeDetails: {
       'PP-D-AUTO': {
         dispute_id: 'PP-D-AUTO',
+        status: 'OPEN',
         create_time: '2026-12-20T09:00:00.000Z',
         disputed_transactions: [{ seller_transaction_id: 'CAP-D-AUTO' }]
       }

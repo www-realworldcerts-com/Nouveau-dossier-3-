@@ -94,10 +94,11 @@ test('refund extraction keeps successful refund rows and their capture reference
   assert.equal(refunds[0].refund_currency, 'USD');
 });
 
-test('dispute extraction covers every transaction a dispute names', () => {
+test('dispute extraction covers every transaction a dispute names and marks only open disputes', () => {
   const disputes = extractPayPalDisputes([
     {
       dispute_id: 'PP-D-1',
+      status: 'OPEN',
       disputed_transactions: [
         { seller_transaction_id: 'CAP-1' },
         { seller_transaction_id: 'CAP-2' }
@@ -105,12 +106,27 @@ test('dispute extraction covers every transaction a dispute names', () => {
     },
     {
       dispute_id: 'PP-D-2',
+      status: 'WAITING_FOR_SELLER_RESPONSE',
       disputed_transactions: [{ seller_transaction_id: 'CAP-3' }]
+    },
+    {
+      dispute_id: 'PP-D-3',
+      status: 'RESOLVED',
+      dispute_outcome: { outcome_code: 'RESOLVED_SELLER_FAVOUR' },
+      disputed_transactions: [{ seller_transaction_id: 'CAP-4' }]
+    },
+    {
+      dispute_id: 'PP-D-4',
+      status: 'OTHER',
+      disputed_transactions: [{ seller_transaction_id: 'CAP-5' }]
     }
   ]);
-  assert.equal(disputes.length, 3);
-  assert.deepEqual(disputes.map((row) => row.reference_id), ['CAP-1', 'CAP-2', 'CAP-3']);
+  assert.equal(disputes.length, 5);
+  assert.deepEqual(disputes.map((row) => row.reference_id), ['CAP-1', 'CAP-2', 'CAP-3', 'CAP-4', 'CAP-5']);
   assert.ok(disputes.every((row) => row.kind === 'dispute'));
+  assert.deepEqual(disputes.map((row) => row.dispute_open), [true, true, true, false, false]);
+  assert.deepEqual(disputes.map((row) => row.dispute_status), ['OPEN', 'OPEN', 'WAITING_FOR_SELLER_RESPONSE', 'RESOLVED', 'OTHER']);
+  assert.deepEqual(disputes.map((row) => row.dispute_outcome), [null, null, null, 'RESOLVED_SELLER_FAVOUR', null]);
 });
 
 function mockLockQuery(sql) {
@@ -143,6 +159,8 @@ function fakePaypal({ refunds = [], disputes = [] } = {}) {
       return {
         dispute_id: id,
         create_time: dispute?.created_at || '2026-12-20T09:00:00.000Z',
+        status: dispute?.status || 'OPEN',
+        ...(dispute?.dispute_outcome ? { dispute_outcome: dispute.dispute_outcome } : {}),
         disputed_transactions: disputes
           .filter((item) => item.dispute_id === id)
           .map((item) => ({ seller_transaction_id: item.reference_id }))
@@ -233,8 +251,10 @@ test('reconciliation alerts support for a disputed order whose access is still l
     }
   });
   assert.equal(report.live_access_count, 1);
+  assert.equal(report.live_access[0].dispute_status, 'OPEN');
+  assert.equal(report.live_access[0].dispute_outcome, null);
   assert.match(sent[0].text, /PP-D-LIVE/);
-  assert.match(sent[0].text, /dispute/);
+  assert.match(sent[0].text, /dispute PP-D-LIVE \(status OPEN\)/);
 });
 
 test('reconciliation alerts support when a refund matches no fulfillment_queue row', async () => {
@@ -701,6 +721,67 @@ test('reconciliation reads the local queue file when no DATABASE_URL selects Pos
   assert.equal(latest.refund_id, null);
 });
 
+test('a closed or seller-won dispute is not auto-revoked and stays a support alert with its status and outcome', async () => {
+  const queueFile = path.join(tempDir(), 'fulfillment_queue.log');
+  fs.writeFileSync(queueFile, JSON.stringify({
+    order_id: 'ORD-CLOSED',
+    capture_id: 'CAP-CLOSED',
+    status: 'DELIVERED'
+  }) + '\n');
+  const sent = [];
+  const base = {
+    queueFile,
+    env: {
+      RESEND_API_KEY: 're_test',
+      REFUND_RECONCILIATION_MISSED_RUN_MS: String(10 * 365 * 86400000)
+    },
+    fetchImpl: async (url, init) => {
+      sent.push(JSON.parse(init.body));
+      return new Response(JSON.stringify({ id: `email-${sent.length}` }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      });
+    }
+  };
+  const firstAt = new Date('2026-12-22T10:05:00Z');
+  const report = await reconcileRefundedAccess({
+    ...base,
+    paypal: fakePaypal({
+      disputes: [{
+        kind: 'dispute',
+        dispute_id: 'PP-D-CLOSED',
+        reference_id: 'CAP-CLOSED',
+        status: 'RESOLVED',
+        dispute_outcome: { outcome_code: 'RESOLVED_SELLER_FAVOUR' }
+      }]
+    }),
+    now: firstAt
+  });
+  assert.equal(report.auto_revoked_count, 0);
+  assert.equal(report.auto_revoke_failed_count, 0);
+  assert.equal(report.live_access_count, 1);
+  assert.equal(report.live_access[0].order_id, 'ORD-CLOSED');
+  assert.equal(report.live_access[0].dispute_status, 'RESOLVED');
+  assert.equal(report.live_access[0].dispute_outcome, 'RESOLVED_SELLER_FAVOUR');
+  assert.equal(report.alert.ok, true);
+  assert.equal(sent.length, 1);
+  assert.match(sent[0].text, /dispute PP-D-CLOSED \(status RESOLVED, outcome RESOLVED_SELLER_FAVOUR\)/);
+  const state = JSON.parse(fs.readFileSync(`${queueFile}.alerts.json`, 'utf8'));
+  assert.equal(state['order:ORD-CLOSED'].dispute_status, 'RESOLVED');
+  assert.equal(state['order:ORD-CLOSED'].dispute_outcome, 'RESOLVED_SELLER_FAVOUR');
+  const latest = fs.readFileSync(queueFile, 'utf8').trim().split('\n').map((line) => JSON.parse(line)).at(-1);
+  assert.equal(latest.status, 'DELIVERED');
+
+  const reminder = await reconcileRefundedAccess({
+    ...base,
+    paypal: fakePaypal({}),
+    now: new Date(firstAt.getTime() + 24 * 60 * 60 * 1000)
+  });
+  assert.equal(reminder.alert.reminder, true);
+  assert.equal(sent.length, 2);
+  assert.match(sent[1].text, /dispute PP-D-CLOSED \(status RESOLVED, outcome RESOLVED_SELLER_FAVOUR\)/);
+});
+
 test('reconciliation revokes a confirmed refund in Postgres and confirms the row is REFUNDED', async () => {
   let row = {
     order_id: 'ORD-PG',
@@ -825,7 +906,7 @@ test('reconciliation creates a missing alert state table and throttles on the ne
       if (sql.startsWith('ALTER TABLE refund_reconciliation_state ADD COLUMN')) {
         return { rows: [] };
       }
-      if (sql.startsWith('SELECT fingerprint, last_event_at, updated_at, resolved_at, order_id, reference_id, capture_id, status, kind, refund_id, dispute_id, refund_amount, refund_currency, now() AS state_now FROM refund_reconciliation_state')) {
+      if (sql.startsWith('SELECT fingerprint, last_event_at, updated_at, resolved_at, order_id, reference_id, capture_id, status, kind, refund_id, dispute_id, dispute_status, dispute_outcome, refund_amount, refund_currency, now() AS state_now FROM refund_reconciliation_state')) {
         if (!created) {
           const error = new Error('relation "refund_reconciliation_state" does not exist');
           error.code = '42P01';
@@ -963,7 +1044,7 @@ test('Postgres reminders use database time and stop when a finding is resolved',
       if (sql.startsWith('INSERT INTO fulfillment_queue')) return { rows: [] };
       if (sql.startsWith('CREATE TABLE IF NOT EXISTS refund_reconciliation_state')) return { rows: [] };
       if (sql.startsWith('ALTER TABLE refund_reconciliation_state ADD COLUMN')) return { rows: [] };
-      if (sql.startsWith('SELECT fingerprint, last_event_at, updated_at, resolved_at, order_id, reference_id, capture_id, status, kind, refund_id, dispute_id, refund_amount, refund_currency, now() AS state_now FROM refund_reconciliation_state')) {
+      if (sql.startsWith('SELECT fingerprint, last_event_at, updated_at, resolved_at, order_id, reference_id, capture_id, status, kind, refund_id, dispute_id, dispute_status, dispute_outcome, refund_amount, refund_currency, now() AS state_now FROM refund_reconciliation_state')) {
         return {
           rows: [...state.entries()].map(([fingerprint, row]) => ({
             fingerprint,

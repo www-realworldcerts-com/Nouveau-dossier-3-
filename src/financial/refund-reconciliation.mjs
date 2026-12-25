@@ -50,6 +50,25 @@ export function extractPayPalRefundTransactions(response) {
   return rows;
 }
 
+const OPEN_DISPUTE_STATUSES = new Set([
+  'OPEN',
+  'WAITING_FOR_BUYER_RESPONSE',
+  'WAITING_FOR_SELLER_RESPONSE',
+  'UNDER_REVIEW'
+]);
+
+function disputeStatus(dispute) {
+  return String(dispute?.status ?? '').trim().toUpperCase() || null;
+}
+
+function disputeOutcome(dispute) {
+  return String(dispute?.dispute_outcome?.outcome_code ?? '').trim().toUpperCase() || null;
+}
+
+function isOpenDispute(dispute) {
+  return !disputeOutcome(dispute) && OPEN_DISPUTE_STATUSES.has(disputeStatus(dispute));
+}
+
 function disputeCaptureIds(dispute) {
   const listed = Array.isArray(dispute?.disputed_transactions) ? dispute.disputed_transactions : [];
   return [...new Set(listed
@@ -57,17 +76,23 @@ function disputeCaptureIds(dispute) {
     .filter(Boolean))];
 }
 
-/** One reference per transaction a dispute detail names. */
+/** One reference per transaction a dispute detail names, with its status. */
 export function extractPayPalDisputes(disputes) {
   const rows = [];
   for (const dispute of Array.isArray(disputes) ? disputes : []) {
     if (!dispute) continue;
+    const disputeOpen = isOpenDispute(dispute);
+    const status = disputeStatus(dispute);
+    const outcome = disputeOutcome(dispute);
     for (const captureId of disputeCaptureIds(dispute)) {
       rows.push({
         kind: 'dispute',
         dispute_id: dispute.dispute_id ? String(dispute.dispute_id) : null,
         reference_id: captureId,
-        created_at: dispute.create_time || null
+        created_at: dispute.create_time || null,
+        dispute_open: disputeOpen,
+        dispute_status: status,
+        dispute_outcome: outcome
       });
     }
   }
@@ -177,6 +202,8 @@ function findingDetails(finding) {
     kind: finding?.kind ?? null,
     refund_id: finding?.refund_id ?? null,
     dispute_id: finding?.dispute_id ?? null,
+    dispute_status: finding?.dispute_status ?? null,
+    dispute_outcome: finding?.dispute_outcome ?? null,
     refund_amount: finding?.refund_amount ?? null,
     refund_currency: finding?.refund_currency ?? null
   };
@@ -318,6 +345,8 @@ const ADD_ALERT_STATE_FINDING_COLUMNS = `ALTER TABLE refund_reconciliation_state
   ADD COLUMN IF NOT EXISTS kind text,
   ADD COLUMN IF NOT EXISTS refund_id text,
   ADD COLUMN IF NOT EXISTS dispute_id text,
+  ADD COLUMN IF NOT EXISTS dispute_status text,
+  ADD COLUMN IF NOT EXISTS dispute_outcome text,
   ADD COLUMN IF NOT EXISTS refund_amount text,
   ADD COLUMN IF NOT EXISTS refund_currency text`;
 const CREATE_RUN_STATE_TABLE = `CREATE TABLE IF NOT EXISTS refund_reconciliation_runs (
@@ -387,7 +416,7 @@ function postgresAlertStateStore(pg) {
     async load(at = new Date()) {
       await ensureTable();
       const result = await query(
-        'SELECT fingerprint, last_event_at, updated_at, resolved_at, order_id, reference_id, capture_id, status, kind, refund_id, dispute_id, refund_amount, refund_currency, now() AS state_now FROM refund_reconciliation_state'
+        'SELECT fingerprint, last_event_at, updated_at, resolved_at, order_id, reference_id, capture_id, status, kind, refund_id, dispute_id, dispute_status, dispute_outcome, refund_amount, refund_currency, now() AS state_now FROM refund_reconciliation_state'
       );
       const entries = {};
       let stateNow = null;
@@ -452,8 +481,8 @@ function postgresAlertStateStore(pg) {
         const details = findingDetails(finding);
         await query(
           `INSERT INTO refund_reconciliation_state
-             (fingerprint, last_event_at, order_id, reference_id, capture_id, status, kind, refund_id, dispute_id, refund_amount, refund_currency)
-           VALUES ($1, $2::timestamptz, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+             (fingerprint, last_event_at, order_id, reference_id, capture_id, status, kind, refund_id, dispute_id, dispute_status, dispute_outcome, refund_amount, refund_currency)
+           VALUES ($1, $2::timestamptz, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
            ON CONFLICT (fingerprint) DO UPDATE SET
              last_event_at = EXCLUDED.last_event_at,
              order_id = EXCLUDED.order_id,
@@ -463,6 +492,8 @@ function postgresAlertStateStore(pg) {
              kind = EXCLUDED.kind,
              refund_id = EXCLUDED.refund_id,
              dispute_id = EXCLUDED.dispute_id,
+             dispute_status = EXCLUDED.dispute_status,
+             dispute_outcome = EXCLUDED.dispute_outcome,
              refund_amount = EXCLUDED.refund_amount,
              refund_currency = EXCLUDED.refund_currency,
              resolved_at = NULL,
@@ -477,6 +508,8 @@ function postgresAlertStateStore(pg) {
             details.kind,
             details.refund_id,
             details.dispute_id,
+            details.dispute_status,
+            details.dispute_outcome,
             details.refund_amount,
             details.refund_currency
           ]
@@ -663,6 +696,8 @@ export function findRefundedOrdersWithLiveAccess({ references = [], entries = []
         kind: reference.kind || 'refund',
         refund_id: reference.refund_id || null,
         dispute_id: reference.dispute_id || null,
+        dispute_status: reference.dispute_status || null,
+        dispute_outcome: reference.dispute_outcome || null,
         refund_amount: reference.refund_amount || null,
         refund_currency: reference.refund_currency || null,
         event_at: reference.created_at || null
@@ -685,6 +720,8 @@ export function findRefundedOrdersWithLiveAccess({ references = [], entries = []
       kind: reference.kind || 'refund',
       refund_id: reference.refund_id || null,
       dispute_id: reference.dispute_id || null,
+      dispute_status: reference.dispute_status || null,
+      dispute_outcome: reference.dispute_outcome || null,
       refund_amount: reference.refund_amount || null,
       refund_currency: reference.refund_currency || null,
       event_at: entry.timestamp || reference.created_at || null
@@ -695,6 +732,13 @@ export function findRefundedOrdersWithLiveAccess({ references = [], entries = []
     live_access: liveAccess,
     already_revoked_count: revokedOrders.size
   };
+}
+
+function canAutoRevoke(order, openDisputeReferences) {
+  if (!order.order_id) return false;
+  if (order.kind !== 'dispute') return true;
+  return openDisputeReferences.has(order.order_id) ||
+    (Boolean(order.capture_id) && openDisputeReferences.has(order.capture_id));
 }
 
 async function revokeConfirmedOrder(order, { queue, at }) {
@@ -851,10 +895,16 @@ async function sendLiveAccessAlert(orders, { env = process.env, fetchImpl = glob
   const prefix = reminder ? 'ACTION REQUIRED (REMINDER)' : 'ACTION REQUIRED';
   const subject = `${prefix}: ${count} refunded or disputed order${count === 1 ? '' : 's'} still ${count === 1 ? 'has' : 'have'} live access`;
   const lines = orders.map((order) => {
+    const disputeInfo = order.kind === 'dispute'
+      ? [
+          order.dispute_status ? `status ${order.dispute_status}` : null,
+          order.dispute_outcome ? `outcome ${order.dispute_outcome}` : null
+        ].filter(Boolean).join(', ')
+      : '';
     const detail = order.kind === 'dispute'
-      ? `dispute ${order.dispute_id || '(unknown)'}`
+      ? `dispute ${order.dispute_id || '(unknown)'}${disputeInfo ? ` (${disputeInfo})` : ''}`
       : `refund ${order.refund_id || '(unknown)'}`;
-    const amount = order.kind !== 'dispute' && order.refund_amount
+    const amount = order.refund_amount
       ? ` for ${order.refund_amount}${order.refund_currency ? ` ${order.refund_currency}` : ''}`
       : '';
     const finding = alertFingerprint(order);
@@ -1130,7 +1180,12 @@ export async function reconcileRefundedAccess({
     const autoRevoked = [];
     const autoRevokeFailures = [];
     const revokedFindings = new Set();
-    const revocable = queue ? found.live_access.filter((order) => order.order_id) : [];
+    const openDisputeReferences = new Set(
+      loaded.disputes.filter((row) => row.dispute_open).map((row) => row.reference_id)
+    );
+    const revocable = queue
+      ? found.live_access.filter((order) => canAutoRevoke(order, openDisputeReferences))
+      : [];
     for (const order of revocable) {
       const result = await revokeConfirmedOrder(order, { queue, at: clockAt });
       if (result.revoked) {

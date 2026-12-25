@@ -136,10 +136,17 @@ async function main() {
       console.log(`  LIVE ACCESS: ${report.live_access_count}`);
       for (const order of report.live_access) {
         const subject = order.order_id || `reference ${order.reference_id}`;
-        const amount = order.kind !== 'dispute' && order.refund_amount
+        const amount = order.refund_amount
           ? ` — ${order.refund_amount}${order.refund_currency ? ` ${order.refund_currency}` : ''}`
           : '';
-        console.log(`    ${subject} — ${order.status || 'unknown'} — ${order.kind} ${order.refund_id || order.dispute_id || ''}${amount}`.trim());
+        const disputeInfo = order.kind === 'dispute'
+          ? [
+              order.dispute_status ? `status ${order.dispute_status}` : null,
+              order.dispute_outcome ? `outcome ${order.dispute_outcome}` : null
+            ].filter(Boolean).join(', ')
+          : '';
+        const dispute = order.kind === 'dispute' && disputeInfo ? ` (${disputeInfo})` : '';
+        console.log(`    ${subject} — ${order.status || 'unknown'} — ${order.kind} ${order.refund_id || order.dispute_id || ''}${dispute}${amount}`.trim());
       }
       if (report.alert) {
         const status = report.alert.skipped === 'THROTTLED'

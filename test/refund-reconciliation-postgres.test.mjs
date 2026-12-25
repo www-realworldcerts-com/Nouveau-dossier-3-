@@ -50,13 +50,18 @@ function fakePaypal({ refunds = [], disputes = [] } = {}) {
     listDisputes: async () => ({
       items: disputes.map((dispute) => ({ dispute_id: dispute.dispute_id }))
     }),
-    getDispute: async (id) => ({
-      dispute_id: id,
-      create_time: '2026-12-20T09:00:00.000Z',
-      disputed_transactions: disputes
-        .filter((dispute) => dispute.dispute_id === id)
-        .map((dispute) => ({ seller_transaction_id: dispute.reference_id }))
-    })
+    getDispute: async (id) => {
+      const dispute = disputes.find((item) => item.dispute_id === id);
+      return {
+        dispute_id: id,
+        create_time: '2026-12-20T09:00:00.000Z',
+        status: dispute?.status || 'OPEN',
+        ...(dispute?.dispute_outcome ? { dispute_outcome: dispute.dispute_outcome } : {}),
+        disputed_transactions: disputes
+          .filter((item) => item.dispute_id === id)
+          .map((item) => ({ seller_transaction_id: item.reference_id }))
+      };
+    }
   };
 }
 
@@ -264,7 +269,11 @@ test('Postgres auto-revoke marks a matched dispute REFUNDED and the read-back bl
 
   const report = await reconcileRefundedAccess({
     paypal: fakePaypal({
-      disputes: [{ dispute_id: 'PP-D-AUTO', reference_id: 'CAP-DISPUTE' }]
+      disputes: [{
+        dispute_id: 'PP-D-AUTO',
+        reference_id: 'CAP-DISPUTE',
+        status: 'WAITING_FOR_SELLER_RESPONSE'
+      }]
     }),
     env,
     client,
@@ -289,6 +298,45 @@ test('Postgres auto-revoke marks a matched dispute REFUNDED and the read-back bl
   assert.equal(row.payload.reason, 'paypal_dispute');
   assert.ok(row.payload.revoked_at);
   assert.equal(await isOrderRevoked('ORD-DISPUTE', { env, client }), true);
+});
+
+test('Postgres does not auto-revoke a closed or seller-won dispute', async (t) => {
+  const { db, client } = await openMigratedDb(t);
+  await insertQueueRow(db, { orderId: 'ORD-CLOSED', captureId: 'CAP-CLOSED' });
+  const { sent, fetchImpl } = emailCapture();
+
+  const report = await reconcileRefundedAccess({
+    paypal: fakePaypal({
+      disputes: [{
+        dispute_id: 'PP-D-CLOSED',
+        reference_id: 'CAP-CLOSED',
+        status: 'RESOLVED',
+        dispute_outcome: { outcome_code: 'RESOLVED_SELLER_FAVOUR' }
+      }]
+    }),
+    env,
+    client,
+    fetchImpl
+  });
+  assert.equal(report.auto_revoked_count, 0);
+  assert.equal(report.auto_revoke_failed_count, 0);
+  assert.equal(report.live_access_count, 1);
+  assert.equal(report.live_access[0].dispute_status, 'RESOLVED');
+  assert.equal(report.live_access[0].dispute_outcome, 'RESOLVED_SELLER_FAVOUR');
+  assert.equal(report.alert.ok, true);
+  assert.equal(sent.length, 1);
+  assert.match(sent[0].text, /dispute PP-D-CLOSED \(status RESOLVED, outcome RESOLVED_SELLER_FAVOUR\)/);
+  const row = (await db.query(
+    `SELECT status, payload FROM fulfillment_queue WHERE order_id = 'ORD-CLOSED'`
+  )).rows[0];
+  assert.equal(row.status, 'DELIVERED');
+  assert.equal(row.payload.access_revoked, undefined);
+  const state = (await db.query(
+    `SELECT dispute_status, dispute_outcome FROM refund_reconciliation_state
+     WHERE fingerprint = 'order:ORD-CLOSED'`
+  )).rows[0];
+  assert.equal(state.dispute_status, 'RESOLVED');
+  assert.equal(state.dispute_outcome, 'RESOLVED_SELLER_FAVOUR');
 });
 
 test('REFUNDED is terminal in both queue stores', async (t) => {

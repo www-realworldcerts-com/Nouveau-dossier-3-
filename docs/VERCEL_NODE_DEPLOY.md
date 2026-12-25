@@ -301,6 +301,13 @@ with `access_blocked: true` in the JSON report, and the CLI prints
 If the write fails, the read-back status is not `REFUNDED`, or the access check
 still reports the order as not revoked, the finding stays in `live_access`,
 appears in `auto_revoke_failures`, and still triggers the support alert.
+A dispute is auto-revoked only when PayPal says it is still open: its detail
+`status` is `OPEN`, `WAITING_FOR_BUYER_RESPONSE`,
+`WAITING_FOR_SELLER_RESPONSE`, or `UNDER_REVIEW`, and it has no
+`dispute_outcome`. A closed or seller-won dispute, such as one with `status:
+RESOLVED`, `status: OTHER`, a missing status, or a `dispute_outcome` like
+`RESOLVED_SELLER_FAVOUR`, is not auto-revoked. It stays a live-access finding
+and a support alert, and the job does not write a `REFUNDED` queue row for it.
 Refund or dispute references with no queue row are not revoked automatically;
 they remain support alerts.
 
@@ -427,11 +434,14 @@ through Resend to `FULFILLMENT_SUPPORT_EMAIL` (default
 with `ACTION REQUIRED:` and the text lists each order, its capture, the refund
 or dispute id and the status, plus the manual steps: set status `REFUNDED` and
 `access_revoked true` in the fulfillment queue, then confirm `/access` returns
-`410`. For a refund finding, the email and the `live_access` report entry
-include `refund_amount` and `refund_currency` from the PayPal transaction
-amount (PayPal shows a refund as a negative value), so support can compare it
-with the order price and tell a full refund from a partial one. `--no-alert`
-reports the findings without sending email. `--json` prints the full report.
+`410`. For a refund finding, the email and the `live_access` report entry include
+`refund_amount` and `refund_currency` from the PayPal transaction amount
+(PayPal shows a refund as a negative value), so support can compare it with the
+order price and tell a full refund from a partial one. For a dispute finding,
+they include `dispute_status` and `dispute_outcome` from PayPal (for example
+`status RESOLVED, outcome RESOLVED_SELLER_FAVOUR`), so support can see why a
+closed or seller-won dispute was not auto-revoked. `--no-alert` reports the
+findings without sending email. `--json` prints the full report.
 
 Support alerts are throttled per finding, using the finding's event timestamp
 from the fulfillment queue (`timestamp`) when it matches a queue row, or from
@@ -451,9 +461,11 @@ reminder interval is measured on the database clock (`now()`), not the workflow
 runner clock. The reminder subject starts with `ACTION REQUIRED (REMINDER):`,
 the report has `alert.reminder: true`, and the CLI prints
 `support alert: reminder sent`. The job stores the finding details (order or
-reference, capture, status, refund or dispute id, refund amount and currency)
-in `refund_reconciliation_state` (migration 005 adds the finding columns and
-migration 007 adds `refund_amount` and `refund_currency`). An unresolved
+reference, capture, status, refund or dispute id, dispute status and outcome,
+refund amount and currency) in `refund_reconciliation_state` (migration 005
+adds the finding columns, migration 007 adds `refund_amount` and
+`refund_currency`, and migration 008 adds `dispute_status` and
+`dispute_outcome`). An unresolved
 finding stays in state after its refund or dispute leaves the PayPal lookback
 window. Each run checks its current fulfillment queue row, and reminders
 continue on the cooldown until someone marks the finding resolved or the queue
@@ -478,7 +490,8 @@ stays `2`. A failed email send does not update the stored timestamp, so the
 next run retries it. Alert and resolution state is stored in Postgres table
 `refund_reconciliation_state` (created automatically on first use, or by
 `npm run db:migrate`; migration 003 adds `resolved_at`, migration 005 adds the
-finding details and migration 007 adds the refund amount and currency) or in
+finding details, migration 007 adds the refund amount and currency, and
+migration 008 adds the dispute status and outcome) or in
 `<queue file>.alerts.json` beside a local queue file.
 
 Exit codes:

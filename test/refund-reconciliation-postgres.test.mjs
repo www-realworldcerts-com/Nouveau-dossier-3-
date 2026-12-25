@@ -212,7 +212,10 @@ test('Postgres stores refund amount and currency on an unresolved finding and sh
 
   const report = await reconcileRefundedAccess({
     paypal: fakePaypal({
-      refunds: [{ refund_id: 'REF-AMOUNT', reference_id: 'CAP-AMOUNT', amount: '-7.50', currency: 'EUR' }]
+      refunds: [
+        { refund_id: 'REF-AMOUNT', reference_id: 'CAP-AMOUNT', amount: '-7.50', currency: 'EUR' },
+        { refund_id: 'REF-AMOUNT-2', reference_id: 'CAP-AMOUNT', amount: '-4.50', currency: 'EUR' }
+      ]
     }),
     env,
     client,
@@ -221,12 +224,12 @@ test('Postgres stores refund amount and currency on an unresolved finding and sh
   assert.equal(report.live_access_count, 1);
   assert.equal(report.alert.ok, true);
   assert.equal(sent.length, 1);
-  assert.match(sent[0].text, /refund REF-AMOUNT for -7\.50 EUR/);
+  assert.match(sent[0].text, /refund REF-AMOUNT for -12\.00 EUR/);
   const row = (await db.query(
     `SELECT refund_amount, refund_currency FROM refund_reconciliation_state
      WHERE fingerprint = 'reference:CAP-AMOUNT'`
   )).rows[0];
-  assert.equal(row.refund_amount, '-7.50');
+  assert.equal(row.refund_amount, '-12.00');
   assert.equal(row.refund_currency, 'EUR');
 });
 

@@ -435,9 +435,11 @@ with `ACTION REQUIRED:` and the text lists each order, its capture, the refund
 or dispute id and the status, plus the manual steps: set status `REFUNDED` and
 `access_revoked true` in the fulfillment queue, then confirm `/access` returns
 `410`. For a refund finding, the email and the `live_access` report entry include
-`refund_amount` and `refund_currency` from the PayPal transaction amount
-(PayPal shows a refund as a negative value), so support can compare it with the
-order price and tell a full refund from a partial one. For a dispute finding,
+`refund_amount` and `refund_currency` as the total of all refund transactions
+for the order (PayPal shows refunds as negative values), so support can compare
+the total with the order price and tell a full refund from a partial one. One
+finding is reported per order even when it has several refunds, and the alert
+shows the combined total. For a dispute finding,
 they include `dispute_status` and `dispute_outcome` from PayPal (for example
 `status RESOLVED, outcome RESOLVED_SELLER_FAVOUR`), so support can see why a
 closed or seller-won dispute was not auto-revoked. `--no-alert` reports the

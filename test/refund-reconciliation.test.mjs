@@ -178,12 +178,12 @@ test('refunded orders are matched by capture and order id, and only live rows ar
   ];
   const result = findRefundedOrdersWithLiveAccess({
     references: [
-      { kind: 'refund', refund_id: 'REF-1', reference_id: 'CAP-LIVE' },
-      { kind: 'refund', refund_id: 'REF-1B', reference_id: 'CAP-LIVE' },
-      { kind: 'refund', refund_id: 'REF-2', reference_id: 'CAP-REVOKED' },
+      { kind: 'refund', refund_id: 'REF-1', reference_id: 'CAP-LIVE', refund_amount: '-7.50', refund_currency: 'USD' },
+      { kind: 'refund', refund_id: 'REF-1B', reference_id: 'CAP-LIVE', refund_amount: '-4.25', refund_currency: 'USD' },
+      { kind: 'refund', refund_id: 'REF-2', reference_id: 'CAP-REVOKED', refund_amount: '-19.00', refund_currency: 'USD' },
       { kind: 'dispute', dispute_id: 'PP-D-1', reference_id: 'ORD-ORDER-REF' },
-      { kind: 'refund', refund_id: 'REF-UNKNOWN', reference_id: 'CAP-NOPE' },
-      { kind: 'refund', refund_id: 'REF-UNKNOWN-2', reference_id: 'CAP-NOPE' }
+      { kind: 'refund', refund_id: 'REF-UNKNOWN', reference_id: 'CAP-NOPE', refund_amount: '-5.00', refund_currency: 'USD' },
+      { kind: 'refund', refund_id: 'REF-UNKNOWN-2', reference_id: 'CAP-NOPE', refund_amount: '-2.50', refund_currency: 'USD' }
     ],
     entries
   });
@@ -193,6 +193,11 @@ test('refunded orders are matched by capture and order id, and only live rows ar
   assert.equal(missing.length, 1, 'a refund with no queue row is flagged once');
   assert.equal(missing[0].reference_id, 'CAP-NOPE');
   assert.equal(missing[0].status, 'NO_QUEUE_ROW');
+  const live = matched.find((row) => row.order_id === 'ORD-LIVE');
+  assert.equal(live.refund_amount, '-11.75');
+  assert.equal(live.refund_currency, 'USD');
+  assert.equal(missing[0].refund_amount, '-7.50');
+  assert.equal(missing[0].refund_currency, 'USD');
   assert.equal(result.already_revoked_count, 1);
 });
 
@@ -308,16 +313,22 @@ test('refund amount and currency stay in saved findings and reminder alerts', as
         reference_id: 'CAP-NO-ROW',
         amount: '-5.00',
         currency: 'USD'
+      }, {
+        kind: 'refund',
+        refund_id: 'REF-PARTIAL-2',
+        reference_id: 'CAP-NO-ROW',
+        amount: '-2.50',
+        currency: 'USD'
       }]
     }),
     now: firstAt
   });
   assert.equal(first.live_access_count, 1);
-  assert.equal(first.live_access[0].refund_amount, '-5.00');
+  assert.equal(first.live_access[0].refund_amount, '-7.50');
   assert.equal(first.live_access[0].refund_currency, 'USD');
-  assert.match(sent[0].text, /refund REF-PARTIAL for -5\.00 USD/);
+  assert.match(sent[0].text, /refund REF-PARTIAL for -7\.50 USD/);
   const state = JSON.parse(fs.readFileSync(`${queueFile}.alerts.json`, 'utf8'));
-  assert.equal(state['reference:CAP-NO-ROW'].refund_amount, '-5.00');
+  assert.equal(state['reference:CAP-NO-ROW'].refund_amount, '-7.50');
   assert.equal(state['reference:CAP-NO-ROW'].refund_currency, 'USD');
 
   const reminder = await reconcileRefundedAccess({
@@ -327,7 +338,7 @@ test('refund amount and currency stay in saved findings and reminder alerts', as
   });
   assert.equal(reminder.alert.reminder, true);
   assert.equal(sent.length, 2);
-  assert.match(sent[1].text, /refund REF-PARTIAL for -5\.00 USD/);
+  assert.match(sent[1].text, /refund REF-PARTIAL for -7\.50 USD/);
 });
 
 test('a persistent live-access finding alerts once per event timestamp window', async () => {

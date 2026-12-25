@@ -66,7 +66,7 @@ async function startStub({
   };
 }
 
-function refundDetail({ id, captureId }) {
+function refundDetail({ id, captureId, amount = '-19.00', currency = 'USD' }) {
   return {
     transaction_info: {
       transaction_id: id,
@@ -74,7 +74,7 @@ function refundDetail({ id, captureId }) {
       transaction_event_code: 'T1107',
       paypal_reference_id: captureId,
       transaction_initiation_date: '2026-12-20T09:00:00.000Z',
-      transaction_amount: { value: '-19.00', currency_code: 'USD' }
+      transaction_amount: { value: amount, currency_code: currency }
     }
   };
 }
@@ -180,9 +180,12 @@ test('reconcile-refunds exits 2, prints the reference, and emails support when a
   assert.match(emails[0].body.text, /dispute PP-D-LIVE \(status RESOLVED, outcome RESOLVED_SELLER_FAVOUR\)/);
 });
 
-test('reconcile-refunds shows the refund amount and currency in the finding line and alert email', async (t) => {
+test('reconcile-refunds shows the total refund amount and currency in the finding line and alert email', async (t) => {
   const stub = await startStub({
-    refunds: [refundDetail({ id: 'REF-AMOUNT', captureId: 'CAP-NO-ROW' })]
+    refunds: [
+      refundDetail({ id: 'REF-AMOUNT', captureId: 'CAP-NO-ROW', amount: '-19.00' }),
+      refundDetail({ id: 'REF-AMOUNT-2', captureId: 'CAP-NO-ROW', amount: '-6.50' })
+    ]
   });
   t.after(() => stub.close());
   const { dir, file } = tempQueue([]);
@@ -191,10 +194,10 @@ test('reconcile-refunds shows the refund amount and currency in the finding line
   const run = await runCli(['--queue', file], cliEnv(stub.baseUrl));
 
   assert.equal(run.status, 2, run.stderr);
-  assert.ok(run.stdout.includes('reference CAP-NO-ROW — NO_QUEUE_ROW — refund REF-AMOUNT — -19.00 USD'), run.stdout);
+  assert.ok(run.stdout.includes('reference CAP-NO-ROW — NO_QUEUE_ROW — refund REF-AMOUNT — -25.50 USD'), run.stdout);
   const emails = stub.requests.filter((request) => request.path === '/resend/emails');
   assert.equal(emails.length, 1);
-  assert.match(emails[0].body.text, /refund REF-AMOUNT for -19\.00 USD/);
+  assert.match(emails[0].body.text, /refund REF-AMOUNT for -25\.50 USD/);
 });
 
 test('reconcile-refunds exits 1 when the support alert cannot be sent', async (t) => {

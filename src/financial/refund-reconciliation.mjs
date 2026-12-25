@@ -665,6 +665,44 @@ export async function markRefundFindingResolved({
  * several refunds. A reference with no queue row is also reported: the access
  * route answers unless a row says REFUNDED.
  */
+function parseRefundCents(value) {
+  const text = String(value ?? '').trim();
+  if (!/^[+-]?\d+(?:\.\d{1,2})?$/.test(text)) return null;
+  const negative = text.startsWith('-');
+  const unsigned = text.replace(/^[+-]/, '');
+  const [whole, fraction = ''] = unsigned.split('.');
+  const cents = Number(whole) * 100 + Number(fraction.padEnd(2, '0'));
+  if (!Number.isFinite(cents)) return null;
+  return negative ? -cents : cents;
+}
+
+function formatRefundCents(cents) {
+  const sign = cents < 0 ? '-' : '';
+  const abs = Math.abs(cents);
+  return `${sign}${Math.floor(abs / 100)}.${String(abs % 100).padStart(2, '0')}`;
+}
+
+function totalRefundAmount(references) {
+  let cents = 0;
+  let currency = null;
+  let sawAmount = false;
+  let mixedCurrency = false;
+  for (const reference of references) {
+    if ((reference?.kind || 'refund') !== 'refund') continue;
+    const raw = reference?.refund_amount;
+    if (raw === null || raw === undefined || String(raw).trim() === '') continue;
+    const amount = parseRefundCents(raw);
+    if (amount === null) continue;
+    const refCurrency = String(reference?.refund_currency ?? '').trim().toUpperCase() || null;
+    if (currency && refCurrency && refCurrency !== currency) mixedCurrency = true;
+    if (!currency) currency = refCurrency;
+    cents += amount;
+    sawAmount = true;
+  }
+  if (!sawAmount || mixedCurrency) return { refund_amount: null, refund_currency: null };
+  return { refund_amount: formatRefundCents(cents), refund_currency: currency };
+}
+
 export function findRefundedOrdersWithLiveAccess({ references = [], entries = [] } = {}) {
   const byOrder = new Map();
   const byCapture = new Map();
@@ -675,9 +713,12 @@ export function findRefundedOrdersWithLiveAccess({ references = [], entries = []
     if (captureId) byCapture.set(captureId, entry);
   }
 
-  const liveAccess = [];
+  const groups = new Map();
   const revokedOrders = new Set();
-  const reported = new Set();
+  const addToGroup = (key, group, reference) => {
+    if (!groups.has(key)) groups.set(key, { ...group, references: [] });
+    groups.get(key).references.push(reference);
+  };
 
   for (const reference of references) {
     if (!reference) continue;
@@ -685,23 +726,7 @@ export function findRefundedOrdersWithLiveAccess({ references = [], entries = []
     if (!refId) continue;
     const entry = byOrder.get(refId) || byCapture.get(refId);
     if (!entry) {
-      const key = `ref:${refId}`;
-      if (reported.has(key)) continue;
-      reported.add(key);
-      liveAccess.push({
-        order_id: null,
-        reference_id: refId,
-        capture_id: null,
-        status: 'NO_QUEUE_ROW',
-        kind: reference.kind || 'refund',
-        refund_id: reference.refund_id || null,
-        dispute_id: reference.dispute_id || null,
-        dispute_status: reference.dispute_status || null,
-        dispute_outcome: reference.dispute_outcome || null,
-        refund_amount: reference.refund_amount || null,
-        refund_currency: reference.refund_currency || null,
-        event_at: reference.created_at || null
-      });
+      addToGroup(`ref:${refId}`, { referenceId: refId, entry: null, orderId: null, status: 'NO_QUEUE_ROW' }, reference);
       continue;
     }
     const orderId = String(entry.order_id ?? entry.id ?? '').trim();
@@ -710,21 +735,40 @@ export function findRefundedOrdersWithLiveAccess({ references = [], entries = []
       revokedOrders.add(orderId);
       continue;
     }
-    const key = `order:${orderId}`;
-    if (reported.has(key)) continue;
-    reported.add(key);
+    addToGroup(`order:${orderId}`, { referenceId: null, entry, orderId, status }, reference);
+  }
+
+  const liveAccess = [];
+  for (const group of groups.values()) {
+    const first = group.references[0];
+    const totals = totalRefundAmount(group.references);
+    if (!group.entry) {
+      liveAccess.push({
+        order_id: null,
+        reference_id: group.referenceId,
+        capture_id: null,
+        status: 'NO_QUEUE_ROW',
+        kind: first.kind || 'refund',
+        refund_id: first.refund_id || null,
+        dispute_id: first.dispute_id || null,
+        dispute_status: first.dispute_status || null,
+        dispute_outcome: first.dispute_outcome || null,
+        ...totals,
+        event_at: first.created_at || null
+      });
+      continue;
+    }
     liveAccess.push({
-      order_id: orderId,
-      capture_id: entry.capture_id || null,
-      status,
-      kind: reference.kind || 'refund',
-      refund_id: reference.refund_id || null,
-      dispute_id: reference.dispute_id || null,
-      dispute_status: reference.dispute_status || null,
-      dispute_outcome: reference.dispute_outcome || null,
-      refund_amount: reference.refund_amount || null,
-      refund_currency: reference.refund_currency || null,
-      event_at: entry.timestamp || reference.created_at || null
+      order_id: group.orderId,
+      capture_id: group.entry.capture_id || null,
+      status: group.status,
+      kind: first.kind || 'refund',
+      refund_id: first.refund_id || null,
+      dispute_id: first.dispute_id || null,
+      dispute_status: first.dispute_status || null,
+      dispute_outcome: first.dispute_outcome || null,
+      ...totals,
+      event_at: group.entry.timestamp || first.created_at || null
     });
   }
 

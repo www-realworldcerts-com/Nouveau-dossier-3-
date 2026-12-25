@@ -820,12 +820,20 @@ test('confirmed refunds are revoked automatically and the queue row is read back
     order_id: 'ORD-AUTO',
     capture_id: 'CAP-AUTO',
     status: 'DELIVERED',
+    amount: 19,
+    currency: 'USD',
     timestamp: '2026-12-22T10:00:00.000Z'
   }) + '\n');
   const sent = [];
   const report = await reconcileRefundedAccess({
     paypal: fakePaypal({
-      refunds: [{ kind: 'refund', refund_id: 'REF-AUTO', reference_id: 'CAP-AUTO' }]
+      refunds: [{
+        kind: 'refund',
+        refund_id: 'REF-AUTO',
+        reference_id: 'CAP-AUTO',
+        amount: '-19.00',
+        currency: 'USD'
+      }]
     }),
     queueFile,
     env: { RESEND_API_KEY: 're_test' },
@@ -921,6 +929,70 @@ test('a partial refund is not auto-revoked and a full refund is', async () => {
   assert.equal(readLatest(fullFile).status, 'REFUNDED');
 });
 
+test('a refund that cannot be compared with the order price stays a support alert and is not auto-revoked', async () => {
+  const cases = [
+    {
+      name: 'a refund in a different currency',
+      entry: { amount: 19, currency: 'USD' },
+      refunds: [{
+        kind: 'refund',
+        refund_id: 'REF-EUR',
+        reference_id: 'CAP-CASE',
+        amount: '-19.00',
+        currency: 'EUR'
+      }]
+    },
+    {
+      name: 'refunds in mixed currencies',
+      entry: { amount: 19, currency: 'USD' },
+      refunds: [
+        { kind: 'refund', refund_id: 'REF-MIX-1', reference_id: 'CAP-CASE', amount: '-10.00', currency: 'USD' },
+        { kind: 'refund', refund_id: 'REF-MIX-2', reference_id: 'CAP-CASE', amount: '-9.00', currency: 'EUR' }
+      ]
+    },
+    {
+      name: 'a queue row with no amount',
+      entry: {},
+      refunds: [{
+        kind: 'refund',
+        refund_id: 'REF-NO-AMOUNT',
+        reference_id: 'CAP-CASE',
+        amount: '-19.00',
+        currency: 'USD'
+      }]
+    }
+  ];
+  for (const item of cases) {
+    const queueFile = path.join(tempDir(), 'fulfillment_queue.log');
+    fs.writeFileSync(queueFile, JSON.stringify({
+      order_id: 'ORD-CASE',
+      capture_id: 'CAP-CASE',
+      status: 'DELIVERED',
+      timestamp: '2026-12-22T10:00:00.000Z',
+      ...item.entry
+    }) + '\n');
+    const sent = [];
+    const report = await reconcileRefundedAccess({
+      paypal: fakePaypal({ refunds: item.refunds }),
+      queueFile,
+      env: { RESEND_API_KEY: 're_test' },
+      fetchImpl: async (url, init) => {
+        sent.push(JSON.parse(init.body));
+        return new Response(JSON.stringify({ id: `email-${sent.length}` }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' }
+        });
+      }
+    });
+    assert.equal(report.auto_revoked_count, 0, item.name);
+    assert.equal(report.live_access_count, 1, item.name);
+    assert.equal(report.alert.ok, true, item.name);
+    assert.equal(sent.length, 1, item.name);
+    const latest = fs.readFileSync(queueFile, 'utf8').trim().split('\n').map((line) => JSON.parse(line)).at(-1);
+    assert.equal(latest.status, 'DELIVERED', item.name);
+  }
+});
+
 test('two partial refunds in different windows auto-revoke only when their total reaches the order price', async () => {
   const queueFile = path.join(tempDir(), 'fulfillment_queue.log');
   fs.writeFileSync(queueFile, JSON.stringify({
@@ -987,6 +1059,47 @@ test('two partial refunds in different windows auto-revoke only when their total
   assert.equal(latest.refund_id, 'REF-PART-2');
 });
 
+test('a partial refund and an open dispute on one order use the dispute as the finding kind and auto-revoke', async () => {
+  const queueFile = path.join(tempDir(), 'fulfillment_queue.log');
+  fs.writeFileSync(queueFile, JSON.stringify({
+    order_id: 'ORD-REFUND-DISPUTE',
+    capture_id: 'CAP-REFUND-DISPUTE',
+    status: 'DELIVERED',
+    amount: 19,
+    currency: 'USD',
+    timestamp: '2026-12-20T09:00:00.000Z'
+  }) + '\n');
+  const report = await reconcileRefundedAccess({
+    paypal: fakePaypal({
+      refunds: [{
+        kind: 'refund',
+        refund_id: 'REF-DISPUTE',
+        reference_id: 'CAP-REFUND-DISPUTE',
+        amount: '-7.50',
+        currency: 'USD'
+      }],
+      disputes: [{
+        dispute_id: 'PP-D-REFUND',
+        reference_id: 'CAP-REFUND-DISPUTE',
+        status: 'UNDER_REVIEW'
+      }]
+    }),
+    queueFile,
+    env: { RESEND_API_KEY: 're_test' },
+    fetchImpl: async () => {
+      throw new Error('a confirmed open dispute should be auto-revoked without an alert');
+    }
+  });
+  assert.equal(report.live_access_count, 0);
+  assert.equal(report.auto_revoked_count, 1, 'the partial-refund rule must not block the open dispute');
+  assert.equal(report.auto_revoked[0].kind, 'dispute');
+  assert.equal(report.auto_revoked[0].dispute_id, 'PP-D-REFUND');
+  const latest = fs.readFileSync(queueFile, 'utf8').trim().split('\n').map((line) => JSON.parse(line)).at(-1);
+  assert.equal(latest.status, 'REFUNDED');
+  assert.equal(latest.reason, 'paypal_dispute');
+  assert.equal(latest.dispute_id, 'PP-D-REFUND');
+});
+
 test('the real /access route returns 410 after refund revocation and 503 when the lookup cannot run', async () => {
   const orderId = 'ORD-ROUTE-REVOKED';
   const captureId = 'CAP-ROUTE-REVOKED';
@@ -994,7 +1107,9 @@ test('the real /access route returns 410 after refund revocation and 503 when th
   fs.writeFileSync(queueFile, JSON.stringify({
     order_id: orderId,
     capture_id: captureId,
-    status: 'DELIVERED'
+    status: 'DELIVERED',
+    amount: 19,
+    currency: 'USD'
   }) + '\n');
   const envNames = ['FULFILLMENT_ACCESS_SECRET', 'FULFILLMENT_QUEUE_FILE', 'VERCEL', 'DATABASE_URL'];
   const previous = Object.fromEntries(envNames.map((name) => [name, process.env[name]]));
@@ -1015,7 +1130,13 @@ test('the real /access route returns 410 after refund revocation and 503 when th
 
     const report = await reconcileRefundedAccess({
       paypal: fakePaypal({
-        refunds: [{ kind: 'refund', refund_id: 'REF-ROUTE-REVOKED', reference_id: captureId }]
+        refunds: [{
+          kind: 'refund',
+          refund_id: 'REF-ROUTE-REVOKED',
+          reference_id: captureId,
+          amount: '-19.00',
+          currency: 'USD'
+        }]
       }),
       queueFile
     });
@@ -1197,7 +1318,9 @@ test('reconciliation revokes a confirmed refund in Postgres and confirms the row
     order_id: 'ORD-PG',
     capture_id: 'CAP-PG',
     status: 'DELIVERED',
-    payload: { order_id: 'ORD-PG', status: 'DELIVERED' }
+    amount: 19,
+    currency: 'USD',
+    payload: { order_id: 'ORD-PG', status: 'DELIVERED', amount: 19, currency: 'USD' }
   };
   const client = {
     async query(text, params = []) {
@@ -1230,7 +1353,13 @@ test('reconciliation revokes a confirmed refund in Postgres and confirms the row
   };
   const report = await reconcileRefundedAccess({
     paypal: fakePaypal({
-      refunds: [{ kind: 'refund', refund_id: 'REF-PG', reference_id: 'CAP-PG' }]
+      refunds: [{
+        kind: 'refund',
+        refund_id: 'REF-PG',
+        reference_id: 'CAP-PG',
+        amount: '-19.00',
+        currency: 'USD'
+      }]
     }),
     env: { VERCEL: '1', DATABASE_URL: 'postgres://test' },
     client,

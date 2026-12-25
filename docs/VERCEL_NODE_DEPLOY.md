@@ -282,7 +282,11 @@ queue file through `FULFILLMENT_QUEUE_FILE` or `--queue <file>` in local
 development. A refunded or disputed order whose latest queue row is not
 `REFUNDED`, or that matches no queue row at all, is a live-access finding,
 because `/access/<token>` may still answer `200`. One order, or one unmatched
-reference, is reported once even when PayPal shows several refunds for it.
+reference, is reported once even when PayPal shows several refunds for it. When
+one order has both a refund and an open dispute, the finding uses the dispute as
+its `kind` and includes `dispute_id`, `dispute_status` and `dispute_outcome`.
+The partial-refund rule then does not block auto-revoke, and support sees the
+dispute status in the alert.
 
 `/access/<token>` fails closed. It answers `503` when it cannot read the queue
 to check revocation, for example when Postgres is selected but `DATABASE_URL`
@@ -292,10 +296,12 @@ A confirmed refund (`kind: refund`) or open dispute (`kind: dispute`) that
 matches a fulfillment queue row is revoked automatically, with one exception
 for partial refunds: when the total refund for the order is less than the order
 price in the queue row (`amount` and `currency`), the job does not auto-revoke
-the order. It stays in `live_access` and triggers the support alert. The check
-uses the order price and the total refund only when both amounts are present
-and their currencies match; otherwise the job cannot compare them and keeps the
-normal auto-revoke rule. When the job revokes automatically, it appends a row
+the order. It stays in `live_access` and triggers the support alert. The job
+auto-revokes a refund only when the order price and the total refund are present
+in the same currency and the total refund covers the order price. When the
+order row has no amount, a currency is missing, or the refunds use a different
+or mixed currency, the job cannot compare the amounts and does not auto-revoke.
+The order stays in `live_access` and triggers the support alert. When the job revokes automatically, it appends a row
 with status `REFUNDED`, `access_revoked: true`, `revoked_by:
 refund_reconciliation`, `refund_id` for a refund or `dispute_id` for a dispute,
 `reason` (`paypal_refund` or `paypal_dispute`) and `revoked_at`, then reads the

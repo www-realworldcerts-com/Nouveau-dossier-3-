@@ -803,22 +803,28 @@ export function findRefundedOrdersWithLiveAccess({ references = [], entries = []
 
   const liveAccess = [...groups.values()].map((group) => {
     const first = group.references[0];
+    // An open dispute is the stronger finding when an order also has a refund.
+    // It keeps the partial-refund rule from blocking the dispute auto-revoke,
+    // and support sees the dispute status.
+    const reference = group.references.find(
+      (item) => item.kind === 'dispute' && item.dispute_open
+    ) || first;
     const refundItems = collectRefundItems(group.references);
     return {
       order_id: group.orderId,
       ...(group.referenceId ? { reference_id: group.referenceId } : {}),
       capture_id: group.entry?.capture_id || null,
       status: group.entry ? queueEntryStatus(group.entry) : 'NO_QUEUE_ROW',
-      kind: first.kind || 'refund',
-      refund_id: first.refund_id || null,
-      dispute_id: first.dispute_id || null,
-      dispute_status: first.dispute_status || null,
-      dispute_outcome: first.dispute_outcome || null,
+      kind: reference.kind || 'refund',
+      refund_id: reference.refund_id || null,
+      dispute_id: reference.dispute_id || null,
+      dispute_status: reference.dispute_status || null,
+      dispute_outcome: reference.dispute_outcome || null,
       refund_items: refundItems,
       ...totalRefundAmount(refundItems),
       order_amount: group.entry?.amount ?? null,
       order_currency: group.entry?.currency ?? null,
-      event_at: group.entry?.timestamp || first.created_at || null
+      event_at: group.entry?.timestamp || reference.created_at || null
     };
   });
 
@@ -835,21 +841,26 @@ function orderPriceCents(amount) {
   return Math.round(value * 100);
 }
 
-/** True only when the total refund and the order price are comparable and the refund is smaller. */
-function isPartialRefund(order) {
+/**
+ * True only when the order price and the total refund are present in the same
+ * currency and the total refund covers the order price. A missing amount, a
+ * different currency or mixed currencies cannot be compared, so the finding
+ * stays a support alert instead of falling back to auto-revoke.
+ */
+function isFullRefund(order) {
   if ((order.kind || 'refund') !== 'refund') return false;
   const priceCents = orderPriceCents(order.order_amount);
   const refundCents = parseRefundCents(order.refund_amount);
   if (priceCents === null || refundCents === null) return false;
   const orderCurrency = String(order.order_currency ?? '').trim().toUpperCase();
   const refundCurrency = String(order.refund_currency ?? '').trim().toUpperCase();
-  if (orderCurrency && refundCurrency && orderCurrency !== refundCurrency) return false;
-  return Math.abs(refundCents) < priceCents;
+  if (!orderCurrency || !refundCurrency || orderCurrency !== refundCurrency) return false;
+  return Math.abs(refundCents) >= priceCents;
 }
 
 function canAutoRevoke(order, openDisputeReferences) {
   if (!order.order_id) return false;
-  if (order.kind !== 'dispute') return !isPartialRefund(order);
+  if (order.kind !== 'dispute') return isFullRefund(order);
   return openDisputeReferences.has(order.order_id) ||
     (Boolean(order.capture_id) && openDisputeReferences.has(order.capture_id));
 }

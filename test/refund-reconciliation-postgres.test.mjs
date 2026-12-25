@@ -352,12 +352,17 @@ test('Postgres re-alerts when a new refund arrives on a saved finding inside the
 
 test('Postgres auto-revoke marks a confirmed refund REFUNDED and the read-back blocks access', async (t) => {
   const { db, client } = await openMigratedDb(t);
-  await insertQueueRow(db, { orderId: 'ORD-AUTO', captureId: 'CAP-AUTO' });
+  await insertQueueRow(db, {
+    orderId: 'ORD-AUTO',
+    captureId: 'CAP-AUTO',
+    amount: 19,
+    currency: 'USD'
+  });
   const { sent, fetchImpl } = emailCapture();
 
   const report = await reconcileRefundedAccess({
     paypal: fakePaypal({
-      refunds: [{ refund_id: 'REF-AUTO', reference_id: 'CAP-AUTO' }]
+      refunds: [{ refund_id: 'REF-AUTO', reference_id: 'CAP-AUTO', amount: '-19.00', currency: 'USD' }]
     }),
     env,
     client,
@@ -524,12 +529,17 @@ test('REFUNDED is terminal in both queue stores', async (t) => {
 
 test('the Postgres run lock works with a connection pool of size one', async (t) => {
   const { db, client } = await openMigratedDb(t);
-  await insertQueueRow(db, { orderId: 'ORD-POOL1', captureId: 'CAP-POOL1' });
+  await insertQueueRow(db, {
+    orderId: 'ORD-POOL1',
+    captureId: 'CAP-POOL1',
+    amount: 19,
+    currency: 'USD'
+  });
   const { sent, fetchImpl } = emailCapture();
 
   const report = await reconcileRefundedAccess({
     paypal: fakePaypal({
-      refunds: [{ refund_id: 'REF-POOL1', reference_id: 'CAP-POOL1' }]
+      refunds: [{ refund_id: 'REF-POOL1', reference_id: 'CAP-POOL1', amount: '-19.00', currency: 'USD' }]
     }),
     env,
     client: singleConnectionPool(client),

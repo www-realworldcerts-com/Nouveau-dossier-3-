@@ -262,7 +262,7 @@ test('reconcile-refunds auto-revokes a confirmed refund and confirms the queue r
   });
   t.after(() => stub.close());
   const { dir, file } = tempQueue([
-    { order_id: 'ORD-AUTO', capture_id: 'CAP-AUTO', status: 'DELIVERED' }
+    { order_id: 'ORD-AUTO', capture_id: 'CAP-AUTO', status: 'DELIVERED', amount: 19, currency: 'USD' }
   ]);
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 

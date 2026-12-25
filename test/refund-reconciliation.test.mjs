@@ -237,7 +237,7 @@ test('reconciliation emails support when a refunded order still has live access'
   assert.equal(report.live_access[0].refund_amount, '-19.00');
   assert.equal(report.live_access[0].refund_currency, 'USD');
   assert.match(sent[0].text, /REF-LIVE/);
-  assert.match(sent[0].text, /refund REF-LIVE for -19\.00 USD/);
+  assert.match(sent[0].text, /refund REF-LIVE; total refund amount -19\.00 USD/);
   assert.match(sent[0].text, /status REFUNDED/);
   assert.match(sent[0].text, /access_revoked true/);
   assert.match(sent[0].text, /confirm \/access returns 410/);
@@ -326,7 +326,7 @@ test('refund amount and currency stay in saved findings and reminder alerts', as
   assert.equal(first.live_access_count, 1);
   assert.equal(first.live_access[0].refund_amount, '-7.50');
   assert.equal(first.live_access[0].refund_currency, 'USD');
-  assert.match(sent[0].text, /refund REF-PARTIAL for -7\.50 USD/);
+  assert.match(sent[0].text, /refund REF-PARTIAL; total refund amount -7\.50 USD/);
   const state = JSON.parse(fs.readFileSync(`${queueFile}.alerts.json`, 'utf8'));
   assert.equal(state['reference:CAP-NO-ROW'].refund_amount, '-7.50');
   assert.equal(state['reference:CAP-NO-ROW'].refund_currency, 'USD');
@@ -338,7 +338,76 @@ test('refund amount and currency stay in saved findings and reminder alerts', as
   });
   assert.equal(reminder.alert.reminder, true);
   assert.equal(sent.length, 2);
-  assert.match(sent[1].text, /refund REF-PARTIAL for -7\.50 USD/);
+  assert.match(sent[1].text, /refund REF-PARTIAL; total refund amount -7\.50 USD/);
+});
+
+test('a saved refund total carries forward across scan windows without double counting', async () => {
+  const queueFile = path.join(tempDir(), 'fulfillment_queue.log');
+  fs.writeFileSync(queueFile, '');
+  const sent = [];
+  const base = {
+    queueFile,
+    env: {
+      RESEND_API_KEY: 're_test',
+      REFUND_RECONCILIATION_MISSED_RUN_MS: String(10 * 365 * 86400000)
+    },
+    fetchImpl: async (url, init) => {
+      sent.push(JSON.parse(init.body));
+      return new Response(JSON.stringify({ id: `email-${sent.length}` }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      });
+    }
+  };
+  const oldRefund = {
+    kind: 'refund',
+    refund_id: 'REF-OLD',
+    reference_id: 'CAP-WINDOW',
+    amount: '-19.00',
+    currency: 'USD',
+    created_at: '2026-09-25T10:00:00.000Z'
+  };
+  const newRefund = {
+    kind: 'refund',
+    refund_id: 'REF-NEW',
+    reference_id: 'CAP-WINDOW',
+    amount: '-6.50',
+    currency: 'USD',
+    created_at: '2026-12-02T10:00:00.000Z'
+  };
+
+  const first = await reconcileRefundedAccess({
+    ...base,
+    paypal: fakePaypal({ refunds: [oldRefund] }),
+    now: new Date('2026-10-01T10:05:00.000Z')
+  });
+  assert.equal(first.live_access[0].refund_amount, '-19.00');
+  assert.match(sent[0].text, /total refund amount -19\.00 USD/);
+
+  const second = await reconcileRefundedAccess({
+    ...base,
+    paypal: fakePaypal({ refunds: [newRefund] }),
+    now: new Date('2026-12-05T10:05:00.000Z')
+  });
+  assert.equal(second.live_access[0].refund_amount, '-25.50');
+  assert.equal(second.live_access[0].refund_currency, 'USD');
+  assert.equal(sent.length, 2);
+  assert.match(sent[1].text, /total refund amount -25\.50 USD/);
+  let state = JSON.parse(fs.readFileSync(`${queueFile}.alerts.json`, 'utf8'));
+  assert.equal(state['reference:CAP-WINDOW'].refund_amount, '-25.50');
+  assert.equal(state['reference:CAP-WINDOW'].refund_items.length, 2);
+
+  const third = await reconcileRefundedAccess({
+    ...base,
+    paypal: fakePaypal({ refunds: [oldRefund, newRefund] }),
+    now: new Date('2026-12-06T11:05:00.000Z')
+  });
+  assert.equal(third.live_access[0].refund_amount, '-25.50', 'an overlapping window does not count a refund twice');
+  assert.equal(sent.length, 3);
+  assert.match(sent[2].text, /total refund amount -25\.50 USD/);
+  state = JSON.parse(fs.readFileSync(`${queueFile}.alerts.json`, 'utf8'));
+  assert.equal(state['reference:CAP-WINDOW'].refund_amount, '-25.50');
+  assert.equal(state['reference:CAP-WINDOW'].refund_items.length, 2);
 });
 
 test('a persistent live-access finding alerts once per event timestamp window', async () => {
@@ -963,7 +1032,7 @@ test('reconciliation creates a missing alert state table and throttles on the ne
       if (sql.startsWith('ALTER TABLE refund_reconciliation_state ADD COLUMN')) {
         return { rows: [] };
       }
-      if (sql.startsWith('SELECT fingerprint, last_event_at, updated_at, resolved_at, order_id, reference_id, capture_id, status, kind, refund_id, dispute_id, dispute_status, dispute_outcome, refund_amount, refund_currency, now() AS state_now FROM refund_reconciliation_state')) {
+      if (sql.startsWith('SELECT fingerprint, last_event_at, updated_at, resolved_at, order_id, reference_id, capture_id, status, kind, refund_id, dispute_id, dispute_status, dispute_outcome, refund_amount, refund_currency, refund_items, now() AS state_now FROM refund_reconciliation_state')) {
         if (!created) {
           const error = new Error('relation "refund_reconciliation_state" does not exist');
           error.code = '42P01';
@@ -1101,7 +1170,7 @@ test('Postgres reminders use database time and stop when a finding is resolved',
       if (sql.startsWith('INSERT INTO fulfillment_queue')) return { rows: [] };
       if (sql.startsWith('CREATE TABLE IF NOT EXISTS refund_reconciliation_state')) return { rows: [] };
       if (sql.startsWith('ALTER TABLE refund_reconciliation_state ADD COLUMN')) return { rows: [] };
-      if (sql.startsWith('SELECT fingerprint, last_event_at, updated_at, resolved_at, order_id, reference_id, capture_id, status, kind, refund_id, dispute_id, dispute_status, dispute_outcome, refund_amount, refund_currency, now() AS state_now FROM refund_reconciliation_state')) {
+      if (sql.startsWith('SELECT fingerprint, last_event_at, updated_at, resolved_at, order_id, reference_id, capture_id, status, kind, refund_id, dispute_id, dispute_status, dispute_outcome, refund_amount, refund_currency, refund_items, now() AS state_now FROM refund_reconciliation_state')) {
         return {
           rows: [...state.entries()].map(([fingerprint, row]) => ({
             fingerprint,

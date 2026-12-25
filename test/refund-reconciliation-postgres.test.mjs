@@ -40,7 +40,7 @@ function fakePaypal({ refunds = [], disputes = [] } = {}) {
           transaction_status: 'S',
           transaction_event_code: 'T1107',
           paypal_reference_id: refund.reference_id,
-          transaction_initiation_date: '2026-12-20T09:00:00.000Z',
+          transaction_initiation_date: refund.created_at || '2026-12-20T09:00:00.000Z',
           ...(refund.amount || refund.currency
             ? { transaction_amount: { value: refund.amount, currency_code: refund.currency } }
             : {})
@@ -224,13 +224,72 @@ test('Postgres stores refund amount and currency on an unresolved finding and sh
   assert.equal(report.live_access_count, 1);
   assert.equal(report.alert.ok, true);
   assert.equal(sent.length, 1);
-  assert.match(sent[0].text, /refund REF-AMOUNT for -12\.00 EUR/);
+  assert.match(sent[0].text, /refund REF-AMOUNT; total refund amount -12\.00 EUR/);
   const row = (await db.query(
-    `SELECT refund_amount, refund_currency FROM refund_reconciliation_state
+    `SELECT refund_amount, refund_currency, refund_items FROM refund_reconciliation_state
      WHERE fingerprint = 'reference:CAP-AMOUNT'`
   )).rows[0];
   assert.equal(row.refund_amount, '-12.00');
   assert.equal(row.refund_currency, 'EUR');
+  assert.equal(row.refund_items.length, 2);
+});
+
+test('Postgres carries saved refunds forward across scan windows without double counting', async (t) => {
+  const { db, client } = await openMigratedDb(t);
+  const { sent, fetchImpl } = emailCapture();
+  const oldRefund = {
+    refund_id: 'REF-PG-OLD',
+    reference_id: 'CAP-PG-WINDOW',
+    amount: '-19.00',
+    currency: 'USD',
+    created_at: '2026-09-25T10:00:00.000Z'
+  };
+  const newRefund = {
+    refund_id: 'REF-PG-NEW',
+    reference_id: 'CAP-PG-WINDOW',
+    amount: '-6.50',
+    currency: 'USD',
+    created_at: '2026-12-02T10:00:00.000Z'
+  };
+
+  const first = await reconcileRefundedAccess({
+    paypal: fakePaypal({ refunds: [oldRefund] }),
+    env,
+    client,
+    fetchImpl
+  });
+  assert.equal(first.live_access[0].refund_amount, '-19.00');
+
+  const second = await reconcileRefundedAccess({
+    paypal: fakePaypal({ refunds: [newRefund] }),
+    env,
+    client,
+    fetchImpl
+  });
+  assert.equal(second.live_access[0].refund_amount, '-25.50');
+  assert.equal(sent.length, 2);
+  assert.match(sent[1].text, /total refund amount -25\.50 USD/);
+  let row = (await db.query(
+    `SELECT refund_amount, refund_currency, refund_items FROM refund_reconciliation_state
+     WHERE fingerprint = 'reference:CAP-PG-WINDOW'`
+  )).rows[0];
+  assert.equal(row.refund_amount, '-25.50');
+  assert.equal(row.refund_currency, 'USD');
+  assert.equal(row.refund_items.length, 2);
+
+  const third = await reconcileRefundedAccess({
+    paypal: fakePaypal({ refunds: [oldRefund, newRefund] }),
+    env,
+    client,
+    fetchImpl
+  });
+  assert.equal(third.live_access[0].refund_amount, '-25.50', 'an overlapping window does not count a refund twice');
+  row = (await db.query(
+    `SELECT refund_amount, refund_items FROM refund_reconciliation_state
+     WHERE fingerprint = 'reference:CAP-PG-WINDOW'`
+  )).rows[0];
+  assert.equal(row.refund_amount, '-25.50');
+  assert.equal(row.refund_items.length, 2);
 });
 
 test('Postgres auto-revoke marks a confirmed refund REFUNDED and the read-back blocks access', async (t) => {

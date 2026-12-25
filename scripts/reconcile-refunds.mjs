@@ -168,7 +168,7 @@ async function main() {
       for (const order of report.live_access) {
         const subject = order.order_id || `reference ${order.reference_id}`;
         const amount = order.refund_amount
-          ? ` — ${order.refund_amount}${order.refund_currency ? ` ${order.refund_currency}` : ''}`
+          ? ` — total refund ${order.refund_amount}${order.refund_currency ? ` ${order.refund_currency}` : ''}`
           : '';
         const disputeInfo = order.kind === 'dispute'
           ? [

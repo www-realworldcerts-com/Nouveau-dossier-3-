@@ -205,7 +205,8 @@ function findingDetails(finding) {
     dispute_status: finding?.dispute_status ?? null,
     dispute_outcome: finding?.dispute_outcome ?? null,
     refund_amount: finding?.refund_amount ?? null,
-    refund_currency: finding?.refund_currency ?? null
+    refund_currency: finding?.refund_currency ?? null,
+    refund_items: Array.isArray(finding?.refund_items) ? finding.refund_items : null
   };
 }
 
@@ -283,6 +284,24 @@ function fileAlertStateStore(file) {
       }
       write(raw);
     },
+    async updateDetails(findings = []) {
+      const raw = read();
+      let changed = false;
+      for (const finding of findings) {
+        const fingerprint = alertFingerprint(finding);
+        const existing = raw[fingerprint];
+        if (!existing || typeof existing !== 'object') continue;
+        const details = findingDetails(finding);
+        raw[fingerprint] = {
+          ...existing,
+          refund_amount: details.refund_amount,
+          refund_currency: details.refund_currency,
+          refund_items: details.refund_items
+        };
+        changed = true;
+      }
+      if (changed) write(raw);
+    },
     async remove(fingerprints = []) {
       const raw = read();
       let changed = false;
@@ -348,7 +367,8 @@ const ADD_ALERT_STATE_FINDING_COLUMNS = `ALTER TABLE refund_reconciliation_state
   ADD COLUMN IF NOT EXISTS dispute_status text,
   ADD COLUMN IF NOT EXISTS dispute_outcome text,
   ADD COLUMN IF NOT EXISTS refund_amount text,
-  ADD COLUMN IF NOT EXISTS refund_currency text`;
+  ADD COLUMN IF NOT EXISTS refund_currency text,
+  ADD COLUMN IF NOT EXISTS refund_items jsonb`;
 const CREATE_RUN_STATE_TABLE = `CREATE TABLE IF NOT EXISTS refund_reconciliation_runs (
   job text PRIMARY KEY,
   last_success_at timestamptz NOT NULL,
@@ -416,7 +436,7 @@ function postgresAlertStateStore(pg) {
     async load(at = new Date()) {
       await ensureTable();
       const result = await query(
-        'SELECT fingerprint, last_event_at, updated_at, resolved_at, order_id, reference_id, capture_id, status, kind, refund_id, dispute_id, dispute_status, dispute_outcome, refund_amount, refund_currency, now() AS state_now FROM refund_reconciliation_state'
+        'SELECT fingerprint, last_event_at, updated_at, resolved_at, order_id, reference_id, capture_id, status, kind, refund_id, dispute_id, dispute_status, dispute_outcome, refund_amount, refund_currency, refund_items, now() AS state_now FROM refund_reconciliation_state'
       );
       const entries = {};
       let stateNow = null;
@@ -481,8 +501,8 @@ function postgresAlertStateStore(pg) {
         const details = findingDetails(finding);
         await query(
           `INSERT INTO refund_reconciliation_state
-             (fingerprint, last_event_at, order_id, reference_id, capture_id, status, kind, refund_id, dispute_id, dispute_status, dispute_outcome, refund_amount, refund_currency)
-           VALUES ($1, $2::timestamptz, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+             (fingerprint, last_event_at, order_id, reference_id, capture_id, status, kind, refund_id, dispute_id, dispute_status, dispute_outcome, refund_amount, refund_currency, refund_items)
+           VALUES ($1, $2::timestamptz, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14::jsonb)
            ON CONFLICT (fingerprint) DO UPDATE SET
              last_event_at = EXCLUDED.last_event_at,
              order_id = EXCLUDED.order_id,
@@ -496,6 +516,7 @@ function postgresAlertStateStore(pg) {
              dispute_outcome = EXCLUDED.dispute_outcome,
              refund_amount = EXCLUDED.refund_amount,
              refund_currency = EXCLUDED.refund_currency,
+             refund_items = EXCLUDED.refund_items,
              resolved_at = NULL,
              updated_at = now()`,
           [
@@ -511,7 +532,25 @@ function postgresAlertStateStore(pg) {
             details.dispute_status,
             details.dispute_outcome,
             details.refund_amount,
-            details.refund_currency
+            details.refund_currency,
+            details.refund_items ? JSON.stringify(details.refund_items) : null
+          ]
+        );
+      }
+    },
+    async updateDetails(findings = []) {
+      await ensureTable();
+      for (const finding of findings) {
+        const details = findingDetails(finding);
+        await query(
+          `UPDATE refund_reconciliation_state
+           SET refund_amount = $2, refund_currency = $3, refund_items = $4::jsonb
+           WHERE fingerprint = $1`,
+          [
+            alertFingerprint(finding),
+            details.refund_amount,
+            details.refund_currency,
+            details.refund_items ? JSON.stringify(details.refund_items) : null
           ]
         );
       }
@@ -659,21 +698,11 @@ export async function markRefundFindingResolved({
   return store.markResolved(key, at instanceof Date ? at : new Date(at));
 }
 
-/**
- * Match refund/dispute references to queue rows and return the ones that may
- * still allow `/access/<token>`. One row is reported once even when it has
- * several refunds. A reference with no queue row is also reported: the access
- * route answers unless a row says REFUNDED.
- */
 function parseRefundCents(value) {
-  const text = String(value ?? '').trim();
-  if (!/^[+-]?\d+(?:\.\d{1,2})?$/.test(text)) return null;
-  const negative = text.startsWith('-');
-  const unsigned = text.replace(/^[+-]/, '');
-  const [whole, fraction = ''] = unsigned.split('.');
-  const cents = Number(whole) * 100 + Number(fraction.padEnd(2, '0'));
-  if (!Number.isFinite(cents)) return null;
-  return negative ? -cents : cents;
+  const match = /^(-?)(\d+)(?:\.(\d{1,2}))?$/.exec(String(value ?? '').trim());
+  if (!match) return null;
+  const cents = Number(match[2]) * 100 + Number((match[3] || '').padEnd(2, '0'));
+  return match[1] ? -cents : cents;
 }
 
 function formatRefundCents(cents) {
@@ -682,27 +711,65 @@ function formatRefundCents(cents) {
   return `${sign}${Math.floor(abs / 100)}.${String(abs % 100).padStart(2, '0')}`;
 }
 
-function totalRefundAmount(references) {
-  let cents = 0;
-  let currency = null;
-  let sawAmount = false;
-  let mixedCurrency = false;
+function refundItemKey(reference) {
+  const refundId = String(reference?.refund_id ?? '').trim();
+  if (refundId) return refundId;
+  return [reference?.reference_id, reference?.created_at, reference?.refund_amount, reference?.refund_currency]
+    .map((value) => String(value ?? '').trim())
+    .join('|');
+}
+
+function collectRefundItems(references) {
+  const items = new Map();
   for (const reference of references) {
     if ((reference?.kind || 'refund') !== 'refund') continue;
-    const raw = reference?.refund_amount;
-    if (raw === null || raw === undefined || String(raw).trim() === '') continue;
-    const amount = parseRefundCents(raw);
-    if (amount === null) continue;
-    const refCurrency = String(reference?.refund_currency ?? '').trim().toUpperCase() || null;
-    if (currency && refCurrency && refCurrency !== currency) mixedCurrency = true;
-    if (!currency) currency = refCurrency;
-    cents += amount;
-    sawAmount = true;
+    const amountCents = parseRefundCents(reference?.refund_amount);
+    if (amountCents === null) continue;
+    const key = refundItemKey(reference);
+    if (items.has(key)) continue;
+    items.set(key, {
+      key,
+      amount_cents: amountCents,
+      currency: String(reference?.refund_currency ?? '').trim().toUpperCase() || null
+    });
   }
-  if (!sawAmount || mixedCurrency) return { refund_amount: null, refund_currency: null };
+  return [...items.values()];
+}
+
+function mergeRefundItems(prior, current) {
+  const items = new Map();
+  for (const item of [...prior, ...current]) {
+    const key = String(item?.key ?? '').trim();
+    if (!key || !Number.isSafeInteger(item?.amount_cents) || items.has(key)) continue;
+    items.set(key, {
+      key,
+      amount_cents: item.amount_cents,
+      currency: String(item?.currency ?? '').trim().toUpperCase() || null
+    });
+  }
+  return [...items.values()];
+}
+
+function totalRefundAmount(items) {
+  let cents = 0;
+  let currency = null;
+  for (const item of items) {
+    if (currency && item.currency && item.currency !== currency) {
+      return { refund_amount: null, refund_currency: null };
+    }
+    currency ??= item.currency;
+    cents += item.amount_cents;
+  }
+  if (!items.length) return { refund_amount: null, refund_currency: null };
   return { refund_amount: formatRefundCents(cents), refund_currency: currency };
 }
 
+/**
+ * Match refund/dispute references to queue rows and return the ones that may
+ * still allow `/access/<token>`. One row is reported once even when it has
+ * several refunds. A reference with no queue row is also reported: the access
+ * route answers unless a row says REFUNDED.
+ */
 export function findRefundedOrdersWithLiveAccess({ references = [], entries = [] } = {}) {
   const byOrder = new Map();
   const byCapture = new Map();
@@ -715,7 +782,7 @@ export function findRefundedOrdersWithLiveAccess({ references = [], entries = []
 
   const groups = new Map();
   const revokedOrders = new Set();
-  const addToGroup = (key, group, reference) => {
+  const addReference = (key, group, reference) => {
     if (!groups.has(key)) groups.set(key, { ...group, references: [] });
     groups.get(key).references.push(reference);
   };
@@ -726,51 +793,35 @@ export function findRefundedOrdersWithLiveAccess({ references = [], entries = []
     if (!refId) continue;
     const entry = byOrder.get(refId) || byCapture.get(refId);
     if (!entry) {
-      addToGroup(`ref:${refId}`, { referenceId: refId, entry: null, orderId: null, status: 'NO_QUEUE_ROW' }, reference);
+      addReference(`reference:${refId}`, { orderId: null, referenceId: refId, entry: null }, reference);
       continue;
     }
     const orderId = String(entry.order_id ?? entry.id ?? '').trim();
-    const status = String(entry.status ?? '').trim().toUpperCase() || null;
-    if (isRefundedStatus(status)) {
+    if (isRefundedStatus(queueEntryStatus(entry))) {
       revokedOrders.add(orderId);
       continue;
     }
-    addToGroup(`order:${orderId}`, { referenceId: null, entry, orderId, status }, reference);
+    addReference(`order:${orderId}`, { orderId, referenceId: null, entry }, reference);
   }
 
-  const liveAccess = [];
-  for (const group of groups.values()) {
+  const liveAccess = [...groups.values()].map((group) => {
     const first = group.references[0];
-    const totals = totalRefundAmount(group.references);
-    if (!group.entry) {
-      liveAccess.push({
-        order_id: null,
-        reference_id: group.referenceId,
-        capture_id: null,
-        status: 'NO_QUEUE_ROW',
-        kind: first.kind || 'refund',
-        refund_id: first.refund_id || null,
-        dispute_id: first.dispute_id || null,
-        dispute_status: first.dispute_status || null,
-        dispute_outcome: first.dispute_outcome || null,
-        ...totals,
-        event_at: first.created_at || null
-      });
-      continue;
-    }
-    liveAccess.push({
+    const refundItems = collectRefundItems(group.references);
+    return {
       order_id: group.orderId,
-      capture_id: group.entry.capture_id || null,
-      status: group.status,
+      ...(group.referenceId ? { reference_id: group.referenceId } : {}),
+      capture_id: group.entry?.capture_id || null,
+      status: group.entry ? queueEntryStatus(group.entry) : 'NO_QUEUE_ROW',
       kind: first.kind || 'refund',
       refund_id: first.refund_id || null,
       dispute_id: first.dispute_id || null,
       dispute_status: first.dispute_status || null,
       dispute_outcome: first.dispute_outcome || null,
-      ...totals,
-      event_at: group.entry.timestamp || first.created_at || null
-    });
-  }
+      refund_items: refundItems,
+      ...totalRefundAmount(refundItems),
+      event_at: group.entry?.timestamp || first.created_at || null
+    };
+  });
 
   return {
     live_access: liveAccess,
@@ -1027,7 +1078,7 @@ async function sendLiveAccessAlert(orders, { env = process.env, fetchImpl = glob
       ? `dispute ${order.dispute_id || '(unknown)'}${disputeInfo ? ` (${disputeInfo})` : ''}`
       : `refund ${order.refund_id || '(unknown)'}`;
     const amount = order.refund_amount
-      ? ` for ${order.refund_amount}${order.refund_currency ? ` ${order.refund_currency}` : ''}`
+      ? `; total refund amount ${order.refund_amount}${order.refund_currency ? ` ${order.refund_currency}` : ''}`
       : '';
     const finding = alertFingerprint(order);
     if (!order.order_id) {
@@ -1051,6 +1102,30 @@ async function sendLiveAccessAlert(orders, { env = process.env, fetchImpl = glob
     }
   );
   return { to, ...result };
+}
+
+function mergeStoredRefundFinding(order, stored) {
+  if (order.kind === 'dispute' || !stored) return null;
+  const currentItems = Array.isArray(order.refund_items) ? order.refund_items : [];
+  const priorItems = Array.isArray(stored.refund_items) ? stored.refund_items : null;
+  if (!priorItems) {
+    if (currentItems.length || !stored.refund_amount) return null;
+    return {
+      order: {
+        ...order,
+        refund_amount: stored.refund_amount,
+        refund_currency: stored.refund_currency ?? order.refund_currency
+      },
+      changed: false
+    };
+  }
+  const items = mergeRefundItems(priorItems, currentItems);
+  const totals = totalRefundAmount(items);
+  const priorKeys = new Set(priorItems.map((item) => item.key));
+  const changed = currentItems.some((item) => !priorKeys.has(item.key))
+    || totals.refund_amount !== stored.refund_amount
+    || totals.refund_currency !== stored.refund_currency;
+  return { order: { ...order, refund_items: items, ...totals }, changed };
 }
 
 function eventTimeMs(order) {
@@ -1333,16 +1408,26 @@ export async function reconcileRefundedAccess({
       }
     }
     const currentLive = found.live_access.filter((order) => !revokedFindings.has(alertFingerprint(order)));
+    const refundUpdates = [];
+    const currentWithHistory = currentLive.map((order) => {
+      const merged = mergeStoredRefundFinding(order, alertState?.entries?.[alertFingerprint(order)]);
+      if (!merged) return order;
+      if (merged.changed) refundUpdates.push(merged.order);
+      return merged.order;
+    });
+    if (alertSupport && alertStateStore && refundUpdates.length) {
+      await alertStateStore.updateDetails(refundUpdates);
+    }
     const persisted = persistedLiveAccessFindings({
       state: alertState?.entries ?? {},
       entries: queueEntries,
-      current: currentLive,
+      current: currentWithHistory,
       fixed: revokedFindings
     });
     if (alertSupport && alertStateStore && persisted.removed.length) {
       await alertStateStore.remove(persisted.removed);
     }
-    const liveAccess = [...currentLive, ...persisted.kept];
+    const liveAccess = [...currentWithHistory, ...persisted.kept];
     const alert = alertSupport && liveAccess.length
       ? await maybeSendLiveAccessAlert(liveAccess, {
         env,

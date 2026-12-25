@@ -438,8 +438,11 @@ or dispute id and the status, plus the manual steps: set status `REFUNDED` and
 `refund_amount` and `refund_currency` as the total of all refund transactions
 for the order (PayPal shows refunds as negative values), so support can compare
 the total with the order price and tell a full refund from a partial one. One
-finding is reported per order even when it has several refunds, and the alert
-shows the combined total. For a dispute finding,
+finding is reported per order even when it has several refunds. The saved
+finding keeps each counted refund transaction, so a refund that leaves the
+scan window still counts and a refund seen again in a later window is not
+added twice. The alert labels the summed value `total refund amount` and the
+CLI labels it `total refund`. For a dispute finding,
 they include `dispute_status` and `dispute_outcome` from PayPal (for example
 `status RESOLVED, outcome RESOLVED_SELLER_FAVOUR`), so support can see why a
 closed or seller-won dispute was not auto-revoked. `--no-alert` reports the

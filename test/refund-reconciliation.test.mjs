@@ -90,6 +90,8 @@ test('refund extraction keeps successful refund rows and their capture reference
   assert.equal(refunds[0].refund_id, 'REFUND-1');
   assert.equal(refunds[0].reference_id, 'CAP-1');
   assert.equal(refunds[0].created_at, '2026-12-20T09:00:00Z');
+  assert.equal(refunds[0].refund_amount, '-19.00');
+  assert.equal(refunds[0].refund_currency, 'USD');
 });
 
 test('dispute extraction covers every transaction a dispute names', () => {
@@ -126,20 +128,26 @@ function fakePaypal({ refunds = [], disputes = [] } = {}) {
           transaction_status: 'S',
           transaction_event_code: 'T1107',
           paypal_reference_id: refund.reference_id,
-          transaction_initiation_date: refund.created_at || '2026-12-20T09:00:00.000Z'
+          transaction_initiation_date: refund.created_at || '2026-12-20T09:00:00.000Z',
+          ...(refund.amount || refund.currency
+            ? { transaction_amount: { value: refund.amount, currency_code: refund.currency } }
+            : {})
         }
       }))
     }),
     listDisputes: async () => ({
       items: disputes.map((dispute) => ({ dispute_id: dispute.dispute_id }))
     }),
-    getDispute: async (id) => ({
-      dispute_id: id,
-      create_time: '2026-12-20T09:00:00.000Z',
-      disputed_transactions: disputes
-        .filter((dispute) => dispute.dispute_id === id)
-        .map((dispute) => ({ seller_transaction_id: dispute.reference_id }))
-    })
+    getDispute: async (id) => {
+      const dispute = disputes.find((item) => item.dispute_id === id);
+      return {
+        dispute_id: id,
+        create_time: dispute?.created_at || '2026-12-20T09:00:00.000Z',
+        disputed_transactions: disputes
+          .filter((item) => item.dispute_id === id)
+          .map((item) => ({ seller_transaction_id: item.reference_id }))
+      };
+    }
   };
 }
 
@@ -173,7 +181,13 @@ test('reconciliation emails support when a refunded order still has live access'
   const sent = [];
   const report = await reconcileRefundedAccess({
     paypal: fakePaypal({
-      refunds: [{ kind: 'refund', refund_id: 'REF-LIVE', reference_id: 'CAP-LIVE' }]
+      refunds: [{
+        kind: 'refund',
+        refund_id: 'REF-LIVE',
+        reference_id: 'CAP-LIVE',
+        amount: '-19.00',
+        currency: 'USD'
+      }]
     }),
     entries: [{ order_id: 'ORD-LIVE', capture_id: 'CAP-LIVE', status: 'DELIVERED' }],
     env: { RESEND_API_KEY: 're_test', FULFILLMENT_FROM_EMAIL: 'billing@realworldcerts.com', FULFILLMENT_SUPPORT_EMAIL: 'support@realworldcerts.com' },
@@ -196,7 +210,10 @@ test('reconciliation emails support when a refunded order still has live access'
   assert.match(sent[0].subject, /live access/);
   assert.match(sent[0].text, /ORD-LIVE/);
   assert.match(sent[0].text, /CAP-LIVE/);
+  assert.equal(report.live_access[0].refund_amount, '-19.00');
+  assert.equal(report.live_access[0].refund_currency, 'USD');
   assert.match(sent[0].text, /REF-LIVE/);
+  assert.match(sent[0].text, /refund REF-LIVE for -19\.00 USD/);
   assert.match(sent[0].text, /status REFUNDED/);
   assert.match(sent[0].text, /access_revoked true/);
   assert.match(sent[0].text, /confirm \/access returns 410/);
@@ -242,20 +259,68 @@ test('reconciliation alerts support when a refund matches no fulfillment_queue r
   assert.match(sent[0].text, /CAP-ORPHAN/);
 });
 
-test('a persistent live-access finding alerts once per event timestamp window', async () => {
+test('refund amount and currency stay in saved findings and reminder alerts', async () => {
   const queueFile = path.join(tempDir(), 'fulfillment_queue.log');
-  const writeQueue = (timestamp) => fs.writeFileSync(queueFile, JSON.stringify({
-    order_id: 'ORD-LIVE',
-    capture_id: 'CAP-LIVE',
-    status: 'DELIVERED',
-    timestamp
-  }) + '\n');
-  writeQueue('2026-12-22T10:00:00.000Z');
+  fs.writeFileSync(queueFile, '');
   const sent = [];
   const base = {
+    queueFile,
+    env: {
+      RESEND_API_KEY: 're_test',
+      REFUND_RECONCILIATION_MISSED_RUN_MS: String(10 * 365 * 86400000)
+    },
+    fetchImpl: async (url, init) => {
+      sent.push(JSON.parse(init.body));
+      return new Response(JSON.stringify({ id: `email-${sent.length}` }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      });
+    }
+  };
+  const firstAt = new Date('2026-12-22T10:05:00Z');
+  const first = await reconcileRefundedAccess({
+    ...base,
     paypal: fakePaypal({
-      disputes: [{ kind: 'dispute', dispute_id: 'PP-D-PERSIST', reference_id: 'CAP-LIVE' }]
+      refunds: [{
+        kind: 'refund',
+        refund_id: 'REF-PARTIAL',
+        reference_id: 'CAP-NO-ROW',
+        amount: '-5.00',
+        currency: 'USD'
+      }]
     }),
+    now: firstAt
+  });
+  assert.equal(first.live_access_count, 1);
+  assert.equal(first.live_access[0].refund_amount, '-5.00');
+  assert.equal(first.live_access[0].refund_currency, 'USD');
+  assert.match(sent[0].text, /refund REF-PARTIAL for -5\.00 USD/);
+  const state = JSON.parse(fs.readFileSync(`${queueFile}.alerts.json`, 'utf8'));
+  assert.equal(state['reference:CAP-NO-ROW'].refund_amount, '-5.00');
+  assert.equal(state['reference:CAP-NO-ROW'].refund_currency, 'USD');
+
+  const reminder = await reconcileRefundedAccess({
+    ...base,
+    paypal: fakePaypal({}),
+    now: new Date(firstAt.getTime() + 24 * 60 * 60 * 1000)
+  });
+  assert.equal(reminder.alert.reminder, true);
+  assert.equal(sent.length, 2);
+  assert.match(sent[1].text, /refund REF-PARTIAL for -5\.00 USD/);
+});
+
+test('a persistent live-access finding alerts once per event timestamp window', async () => {
+  const queueFile = path.join(tempDir(), 'fulfillment_queue.log');
+  fs.writeFileSync(queueFile, '');
+  const dispute = {
+    kind: 'dispute',
+    dispute_id: 'PP-D-PERSIST',
+    reference_id: 'CAP-PERSIST',
+    created_at: '2026-12-22T10:00:00.000Z'
+  };
+  const sent = [];
+  const base = {
+    paypal: fakePaypal({ disputes: [dispute] }),
     queueFile,
     env: { RESEND_API_KEY: 're_test', REFUND_RECONCILIATION_MISSED_RUN_MS: String(10 * 365 * 86400000) },
     fetchImpl: async (url, init) => {
@@ -279,7 +344,7 @@ test('a persistent live-access finding alerts once per event timestamp window', 
   assert.equal(second.alert.skipped, 'THROTTLED');
   assert.equal(sent.length, 1, 'the same event timestamp does not email again');
 
-  writeQueue('2026-12-23T10:01:00.000Z');
+  dispute.created_at = '2026-12-23T10:01:00.000Z';
   const third = await reconcileRefundedAccess({
     ...base,
     now: new Date('2026-12-23T10:05:00Z')
@@ -290,16 +355,16 @@ test('a persistent live-access finding alerts once per event timestamp window', 
 
 test('an unresolved live-access finding reminds after the cooldown until marked resolved', async () => {
   const queueFile = path.join(tempDir(), 'fulfillment_queue.log');
-  fs.writeFileSync(queueFile, JSON.stringify({
-    order_id: 'ORD-REMIND',
-    capture_id: 'CAP-REMIND',
-    status: 'DELIVERED',
-    timestamp: '2026-12-22T10:00:00.000Z'
-  }) + '\n');
+  fs.writeFileSync(queueFile, '');
   const sent = [];
   const base = {
     paypal: fakePaypal({
-      disputes: [{ kind: 'dispute', dispute_id: 'PP-D-REMIND', reference_id: 'CAP-REMIND' }]
+      disputes: [{
+        kind: 'dispute',
+        dispute_id: 'PP-D-REMIND',
+        reference_id: 'CAP-REMIND-UNMATCHED',
+        created_at: '2026-12-22T10:00:00.000Z'
+      }]
     }),
     queueFile,
     env: { RESEND_API_KEY: 're_test', REFUND_RECONCILIATION_MISSED_RUN_MS: String(10 * 365 * 86400000) },
@@ -327,14 +392,14 @@ test('an unresolved live-access finding reminds after the cooldown until marked 
   assert.equal(sent.length, 2);
   assert.match(sent[1].subject, /ACTION REQUIRED \(REMINDER\)/);
   assert.match(sent[1].text, /Reminder:/);
-  assert.match(sent[1].text, /order:ORD-REMIND/);
+  assert.match(sent[1].text, /reference:CAP-REMIND-UNMATCHED/);
 
   const resolved = await markRefundFindingResolved({
-    fingerprint: 'order:ORD-REMIND',
+    fingerprint: 'reference:CAP-REMIND-UNMATCHED',
     queueFile,
     at: new Date(remindAt.getTime() + 60 * 1000)
   });
-  assert.equal(resolved.fingerprint, 'order:ORD-REMIND');
+  assert.equal(resolved.fingerprint, 'reference:CAP-REMIND-UNMATCHED');
   const afterResolve = await reconcileRefundedAccess({
     ...base,
     now: new Date(remindAt.getTime() + 24 * 60 * 60 * 1000)
@@ -470,16 +535,16 @@ test('PayPal refund search is split into 31-day chunks and merged without duplic
 
 test('the alert throttle ignores a skewed workflow runner clock', async () => {
   const queueFile = path.join(tempDir(), 'fulfillment_queue.log');
-  fs.writeFileSync(queueFile, JSON.stringify({
-    order_id: 'ORD-SKEW',
-    capture_id: 'CAP-SKEW',
-    status: 'DELIVERED',
-    timestamp: '2026-12-22T10:00:00.000Z'
-  }) + '\n');
+  fs.writeFileSync(queueFile, '');
   const sent = [];
   const base = {
     paypal: fakePaypal({
-      disputes: [{ kind: 'dispute', dispute_id: 'PP-D-SKEW', reference_id: 'CAP-SKEW' }]
+      disputes: [{
+        kind: 'dispute',
+        dispute_id: 'PP-D-SKEW',
+        reference_id: 'CAP-SKEW-UNMATCHED',
+        created_at: '2026-12-22T10:00:00.000Z'
+      }]
     }),
     queueFile,
     lookbackDays: 36500,
@@ -622,8 +687,18 @@ test('reconciliation reads the local queue file when no DATABASE_URL selects Pos
     alertSupport: false
   });
   assert.equal(report.queue, `file:${queueFile}`);
-  assert.equal(report.live_access_count, 1);
-  assert.equal(report.live_access[0].order_id, 'ORD-FILE');
+  assert.equal(report.live_access_count, 0);
+  assert.equal(report.auto_revoked_count, 1);
+  assert.equal(report.auto_revoked[0].order_id, 'ORD-FILE');
+  assert.equal(report.auto_revoked[0].dispute_id, 'PP-D-FILE');
+  assert.equal(report.auto_revoked[0].access_blocked, true);
+  const latest = fs.readFileSync(queueFile, 'utf8').trim().split('\n').map((line) => JSON.parse(line)).at(-1);
+  assert.equal(latest.status, 'REFUNDED');
+  assert.equal(latest.access_revoked, true);
+  assert.equal(latest.revoked_by, 'refund_reconciliation');
+  assert.equal(latest.reason, 'paypal_dispute');
+  assert.equal(latest.dispute_id, 'PP-D-FILE');
+  assert.equal(latest.refund_id, null);
 });
 
 test('reconciliation revokes a confirmed refund in Postgres and confirms the row is REFUNDED', async () => {
@@ -679,7 +754,7 @@ test('reconciliation revokes a confirmed refund in Postgres and confirms the row
   assert.equal(row.payload.access_revoked, true);
 });
 
-test('a confirmed refund with an unconfirmed queue write stays a live-access finding', async () => {
+test('a disputed order with an unconfirmed queue write stays a live-access finding', async () => {
   const row = {
     order_id: 'ORD-PG-DENY',
     capture_id: 'CAP-PG-DENY',
@@ -706,7 +781,7 @@ test('a confirmed refund with an unconfirmed queue write stays a live-access fin
   };
   const report = await reconcileRefundedAccess({
     paypal: fakePaypal({
-      refunds: [{ kind: 'refund', refund_id: 'REF-PG-DENY', reference_id: 'CAP-PG-DENY' }]
+      disputes: [{ kind: 'dispute', dispute_id: 'PP-D-PG-DENY', reference_id: 'CAP-PG-DENY' }]
     }),
     env: { VERCEL: '1', DATABASE_URL: 'postgres://test' },
     client,
@@ -714,8 +789,10 @@ test('a confirmed refund with an unconfirmed queue write stays a live-access fin
   });
   assert.equal(report.live_access_count, 1);
   assert.equal(report.live_access[0].order_id, 'ORD-PG-DENY');
+  assert.equal(report.live_access[0].kind, 'dispute');
   assert.equal(report.auto_revoked_count, 0);
   assert.equal(report.auto_revoke_failed_count, 1);
+  assert.equal(report.auto_revoke_failures[0].dispute_id, 'PP-D-PG-DENY');
   assert.match(report.auto_revoke_failures[0].error, /expected REFUNDED/);
 });
 
@@ -729,7 +806,7 @@ test('reconciliation creates a missing alert state table and throttles on the ne
       const lockResult = mockLockQuery(sql);
       if (lockResult) return lockResult;
       queries.push(sql);
-      if (sql === 'SELECT * FROM fulfillment_queue ORDER BY created_at ASC') {
+      if (sql.startsWith('SELECT * FROM fulfillment_queue')) {
         return {
           rows: [{
             order_id: 'ORD-PG-LIVE',
@@ -740,6 +817,7 @@ test('reconciliation creates a missing alert state table and throttles on the ne
           }]
         };
       }
+      if (sql.startsWith('INSERT INTO fulfillment_queue')) return { rows: [] };
       if (sql.startsWith('CREATE TABLE IF NOT EXISTS refund_reconciliation_state')) {
         created = true;
         return { rows: [] };
@@ -747,7 +825,7 @@ test('reconciliation creates a missing alert state table and throttles on the ne
       if (sql.startsWith('ALTER TABLE refund_reconciliation_state ADD COLUMN')) {
         return { rows: [] };
       }
-      if (sql.startsWith('SELECT fingerprint, last_event_at, updated_at, resolved_at, order_id, reference_id, capture_id, status, kind, refund_id, dispute_id, now() AS state_now FROM refund_reconciliation_state')) {
+      if (sql.startsWith('SELECT fingerprint, last_event_at, updated_at, resolved_at, order_id, reference_id, capture_id, status, kind, refund_id, dispute_id, refund_amount, refund_currency, now() AS state_now FROM refund_reconciliation_state')) {
         if (!created) {
           const error = new Error('relation "refund_reconciliation_state" does not exist');
           error.code = '42P01';
@@ -851,7 +929,7 @@ test('Postgres alert throttling requires the refund_reconciliation_state migrati
   await assert.rejects(
     () => reconcileRefundedAccess({
       paypal: fakePaypal({
-        disputes: [{ kind: 'dispute', dispute_id: 'PP-D-PG-MIGRATION', reference_id: 'CAP-PG-MIGRATION' }]
+        disputes: [{ kind: 'dispute', dispute_id: 'PP-D-PG-MIGRATION', reference_id: 'CAP-PG-NO-ROW' }]
       }),
       env: { VERCEL: '1', DATABASE_URL: 'postgres://test', RESEND_API_KEY: 're_test' },
       client,
@@ -882,9 +960,10 @@ test('Postgres reminders use database time and stop when a finding is resolved',
           }]
         };
       }
+      if (sql.startsWith('INSERT INTO fulfillment_queue')) return { rows: [] };
       if (sql.startsWith('CREATE TABLE IF NOT EXISTS refund_reconciliation_state')) return { rows: [] };
       if (sql.startsWith('ALTER TABLE refund_reconciliation_state ADD COLUMN')) return { rows: [] };
-      if (sql.startsWith('SELECT fingerprint, last_event_at, updated_at, resolved_at, order_id, reference_id, capture_id, status, kind, refund_id, dispute_id, now() AS state_now FROM refund_reconciliation_state')) {
+      if (sql.startsWith('SELECT fingerprint, last_event_at, updated_at, resolved_at, order_id, reference_id, capture_id, status, kind, refund_id, dispute_id, refund_amount, refund_currency, now() AS state_now FROM refund_reconciliation_state')) {
         return {
           rows: [...state.entries()].map(([fingerprint, row]) => ({
             fingerprint,
@@ -977,6 +1056,7 @@ test('an unresolved Postgres finding reminds after it leaves the PayPal lookback
           }]
         };
       }
+      if (sql.startsWith('INSERT INTO fulfillment_queue')) return { rows: [] };
       if (sql.startsWith('CREATE TABLE IF NOT EXISTS refund_reconciliation_state')) return { rows: [] };
       if (sql.startsWith('ALTER TABLE refund_reconciliation_state ADD COLUMN')) return { rows: [] };
       if (sql.startsWith('CREATE TABLE IF NOT EXISTS refund_reconciliation_runs')) return { rows: [] };
@@ -1275,7 +1355,7 @@ test('PayPal scan calls PayPal once and does not retry a code TypeError', async 
   assert.equal(failed.errors[0].source, 'refunds');
 });
 
-test('a failed dispute detail is recorded without failing the scan', async () => {
+test('a failed dispute detail keeps the scan successful and alerts support once per disputes cooldown', async () => {
   const queueFile = path.join(tempDir(), 'fulfillment_queue.log');
   fs.writeFileSync(queueFile, '');
   const stateFile = `${queueFile}.alerts.json`;
@@ -1288,28 +1368,44 @@ test('a failed dispute detail is recorded without failing the scan', async () =>
       headers: { 'content-type': 'application/json' }
     });
   };
-
-  const report = await reconcileRefundedAccess({
-    paypal: {
-      searchTransactions: async () => ({ transaction_details: [] }),
-      listDisputes: async () => ({ items: [{ dispute_id: 'PP-D-BAD' }] }),
-      getDispute: async () => { throw Object.assign(new Error('not found'), { status: 404 }); }
-    },
+  const skippedDetailPaypal = {
+    searchTransactions: async () => ({ transaction_details: [] }),
+    listDisputes: async () => ({ items: [{ dispute_id: 'PP-D-BAD' }] }),
+    getDispute: async () => { throw Object.assign(new Error('not found'), { status: 404 }); }
+  };
+  const run = (paypal, now) => reconcileRefundedAccess({
+    paypal,
     queueFile,
     env: { RESEND_API_KEY: 're_test' },
     fetchImpl,
-    now: new Date('2026-12-22T10:05:00Z')
+    now: new Date(now)
   });
 
-  assert.equal(report.errors.length, 0);
-  assert.equal(report.skipped_disputes.length, 1);
-  assert.equal(report.skipped_disputes[0].dispute_id, 'PP-D-BAD');
-  assert.equal(report.scan_error_alert, null);
-  assert.equal(sent.length, 0);
-  assert.equal(
-    JSON.parse(fs.readFileSync(stateFile, 'utf8')).__last_success_at,
-    '2026-12-22T10:05:00.000Z'
-  );
+  const first = await run(skippedDetailPaypal, '2026-12-22T10:05:00Z');
+  assert.equal(first.errors.length, 0);
+  assert.equal(first.skipped_disputes.length, 1);
+  assert.equal(first.skipped_disputes[0].dispute_id, 'PP-D-BAD');
+  assert.equal(first.scan_error_alert.ok, true);
+  assert.equal(sent.length, 1);
+  assert.match(sent[0].subject, /ACTION REQUIRED: refund reconciliation scan failed \(disputes\)/);
+  assert.match(sent[0].text, /PP-D-BAD/);
+  assert.match(sent[0].text, /not found/);
+  const firstState = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+  assert.equal(firstState.__last_success_at, '2026-12-22T10:05:00.000Z');
+  assert.equal(firstState['__scan_failure_alert_at:disputes'], '2026-12-22T10:05:00.000Z');
+
+  const repeat = await run(skippedDetailPaypal, '2026-12-22T10:15:00Z');
+  assert.equal(repeat.skipped_disputes.length, 1);
+  assert.equal(repeat.scan_error_alert.skipped, 'THROTTLED');
+  assert.equal(sent.length, 1, 'no second alert for a skipped dispute detail within the cooldown');
+  assert.equal(JSON.parse(fs.readFileSync(stateFile, 'utf8')).__last_success_at, '2026-12-22T10:15:00.000Z');
+
+  const clean = await run(fakePaypal({}), '2026-12-22T10:25:00Z');
+  assert.equal(clean.scan_error_alert, null);
+  assert.equal(sent.length, 1);
+  assert.equal(JSON.parse(fs.readFileSync(stateFile, 'utf8')).__last_success_at, '2026-12-22T10:25:00.000Z');
+  const state = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+  assert.equal(Object.keys(state).some((key) => key.startsWith('__scan_failure_alert_at:')), false);
 });
 
 test('a failed PayPal scan source alerts support once per source cooldown', async () => {

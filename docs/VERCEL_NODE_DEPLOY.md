@@ -288,19 +288,20 @@ reference, is reported once even when PayPal shows several refunds for it.
 to check revocation, for example when Postgres is selected but `DATABASE_URL`
 is missing or the query fails. It does not show the access page.
 
-A confirmed refund (`kind: refund`) that matches a fulfillment queue row is
-revoked automatically: the job appends a row with status `REFUNDED`,
-`access_revoked: true`, `revoked_by: refund_reconciliation`, `refund_id` and
-`revoked_at`, then reads the latest queue row back and checks that its status is
-`REFUNDED` and checks it with `isRevokedRecord`, the same revoked-status rule
-that `/access/<token>` uses through `isOrderRevoked`. A verified revocation
-is listed under `auto_revoked` with `access_blocked: true` in the JSON report,
-and the CLI prints
-`auto-revoked: <n> confirmed refund(s); queue row confirmed REFUNDED and access blocked.`
+A confirmed refund (`kind: refund`) or open dispute (`kind: dispute`) that
+matches a fulfillment queue row is revoked automatically: the job appends a row
+with status `REFUNDED`, `access_revoked: true`, `revoked_by:
+refund_reconciliation`, `refund_id` for a refund or `dispute_id` for a dispute,
+`reason` (`paypal_refund` or `paypal_dispute`) and `revoked_at`, then reads the
+latest queue row back and checks that its status is `REFUNDED` and checks it
+with `isRevokedRecord`, the same revoked-status rule that `/access/<token>` uses
+through `isOrderRevoked`. A verified revocation is listed under `auto_revoked`
+with `access_blocked: true` in the JSON report, and the CLI prints
+`auto-revoked: <n> confirmed refund or dispute finding(s); queue row confirmed REFUNDED and access blocked.`
 If the write fails, the read-back status is not `REFUNDED`, or the access check
 still reports the order as not revoked, the finding stays in `live_access`,
 appears in `auto_revoke_failures`, and still triggers the support alert.
-Disputes and refund references with no queue row are not revoked automatically;
+Refund or dispute references with no queue row are not revoked automatically;
 they remain support alerts.
 
 The job stores the time of each successful scan (`last_success_at`) in
@@ -341,18 +342,26 @@ emailed about the outage, the next successful scan does not send its own gap
 alert: `run_health.alert` has `skipped: 'ALREADY_ALERTED'` and the CLI prints
 `schedule alert: skipped (watchdog already alerted)`. The subject starts with
 `ACTION REQUIRED: scheduled refund reconciliation is not running`. The CLI prints `FINDING REFUND_RECONCILIATION_STOPPED [critical]`
-when the scan is stale. Exit codes are `0` fresh, `2` stale with the alert
-sent, and `1` error or the alert failed; a stale exit makes the watchdog run
-fail too, so the schedule cannot stay silent. `--queue <file>` checks a local
-state file, and `--json` prints the full report. It uses these secrets:
+when the scan is stale. When the last success is stale but a reconciliation scan
+currently holds the scan run lock, the watchdog skips the stale-run email so a
+slow scan is not reported as a stopped schedule. The report has
+`skipped: 'SCAN_ACTIVE'`, `stale: false` and `alert: null`, no alert state is
+written, the CLI prints `Refund reconciliation watchdog check skipped: a scan
+is active.`, and the exit code is `0`. Exit codes are `0` fresh or skipped, `2`
+stale with the alert sent, and `1` error or the alert failed; a stale exit
+makes the watchdog run fail too, so the schedule cannot stay silent.
+`--queue <file>` checks a local state file, and `--json` prints the full
+report. It uses these secrets:
 `DATABASE_URL`, `RESEND_API_KEY`, `FULFILLMENT_FROM_EMAIL`, and
 `FULFILLMENT_SUPPORT_EMAIL`.
 
-A failed PayPal scan source (refunds or disputes) emails support at once with
-subject `ACTION REQUIRED: refund reconciliation scan failed (<sources>)`. The
-report has `scan_error_alert`, and a failed alert exits `1` with
+A failed PayPal scan source (refunds or disputes) or a failed dispute detail
+call emails support at once with subject
+`ACTION REQUIRED: refund reconciliation scan failed (<sources>)`. A failed
+dispute detail uses the `disputes` source. The report has `scan_error_alert`,
+and a failed alert exits `1` with
 `FINDING REFUND_RECONCILIATION_SCAN_ALERT_NOT_SENT [critical]`. A failed scan
-does not update `last_success_at`. Repeat failures within
+source does not update `last_success_at`. Repeat failures within
 `REFUND_RECONCILIATION_ALERT_COOLDOWN_MS` (default 24 hours) do not send email;
 `scan_error_alert.skipped` is `'THROTTLED'`. The cooldown is per source, so a
 failure of `refunds` does not suppress the alert for `disputes`, and the other
@@ -365,8 +374,10 @@ separately from the watchdog alert time: in Postgres they are rows named
 `<queue file>.alerts.json` they are keys named
 `__scan_failure_alert_at:<source>`. A scan failure therefore does not mark the
 run as already alerted by the watchdog and does not suppress the stale-run
-watchdog email. A successful scan clears all scan-failure alert times, so a new
-failure can email again.
+watchdog email. A scan clears all scan-failure alert times only when it has no
+scan failures and no skipped dispute details, so a new failure can email again.
+The `disputes` cooldown holds across skipped dispute detail calls, because the
+scan still records each successful run.
 
 The scan uses the shared retry policy in `paypalRequest` and adds no second
 retry. That policy retries an HTTP `429`, `500`, `502`, `503`, or `504`
@@ -380,13 +391,18 @@ wait starts at `PAYPAL_HTTP_RETRY_BASE_DELAY_MS` (default `400` ms, minimum
 `50` ms), doubles on each try, and adds up to `200` ms at random. A `401`
 response refreshes the cached token once and repeats the call without using a
 try. If one dispute detail still fails after those tries, the job records it in
-`skipped_disputes`, prints it, keeps the scan successful, and updates
-`last_success_at`.
+`skipped_disputes`, prints it, sends the scan-failure alert for `disputes`, keeps
+the scan successful, and updates `last_success_at`. A skipped dispute can hide a
+live-access order, so treat the alert as a coverage gap.
 
 With Postgres, one reconciliation run or watchdog check holds a session
 advisory lock on one connection for its full work. The scan uses the lock key
 `refund_reconciliation_run`. The watchdog uses `refund_reconciliation_watchdog`,
-so a scan does not block a watchdog check. The job tries the lock with
+so a scan does not block a watchdog check. Before a stale-run email, the
+watchdog tries the scan run lock on the same connection. If a scan holds it,
+the check stops as `skipped: 'SCAN_ACTIVE'` without an email. If no scan holds
+it, the watchdog releases the probe lock and continues. The job tries the lock
+with
 `pg_try_advisory_lock` and releases it with `pg_advisory_unlock`. No transaction
 stays open during PayPal and email calls, so a long scan does not hit an
 idle-in-transaction timeout. If another job holds the same lock, the work stops
@@ -411,8 +427,11 @@ through Resend to `FULFILLMENT_SUPPORT_EMAIL` (default
 with `ACTION REQUIRED:` and the text lists each order, its capture, the refund
 or dispute id and the status, plus the manual steps: set status `REFUNDED` and
 `access_revoked true` in the fulfillment queue, then confirm `/access` returns
-`410`. `--no-alert` reports the findings without sending email. `--json`
-prints the full report.
+`410`. For a refund finding, the email and the `live_access` report entry
+include `refund_amount` and `refund_currency` from the PayPal transaction
+amount (PayPal shows a refund as a negative value), so support can compare it
+with the order price and tell a full refund from a partial one. `--no-alert`
+reports the findings without sending email. `--json` prints the full report.
 
 Support alerts are throttled per finding, using the finding's event timestamp
 from the fulfillment queue (`timestamp`) when it matches a queue row, or from
@@ -432,8 +451,9 @@ reminder interval is measured on the database clock (`now()`), not the workflow
 runner clock. The reminder subject starts with `ACTION REQUIRED (REMINDER):`,
 the report has `alert.reminder: true`, and the CLI prints
 `support alert: reminder sent`. The job stores the finding details (order or
-reference, capture, status, refund or dispute id) in
-`refund_reconciliation_state` (migration 005 adds these columns). An unresolved
+reference, capture, status, refund or dispute id, refund amount and currency)
+in `refund_reconciliation_state` (migration 005 adds the finding columns and
+migration 007 adds `refund_amount` and `refund_currency`). An unresolved
 finding stays in state after its refund or dispute leaves the PayPal lookback
 window. Each run checks its current fulfillment queue row, and reminders
 continue on the cooldown until someone marks the finding resolved or the queue
@@ -457,8 +477,9 @@ throttled or resolved, no email is sent: the report has
 stays `2`. A failed email send does not update the stored timestamp, so the
 next run retries it. Alert and resolution state is stored in Postgres table
 `refund_reconciliation_state` (created automatically on first use, or by
-`npm run db:migrate`; migration 003 adds `resolved_at` and migration 005 adds
-the finding details) or in `<queue file>.alerts.json` beside a local queue file.
+`npm run db:migrate`; migration 003 adds `resolved_at`, migration 005 adds the
+finding details and migration 007 adds the refund amount and currency) or in
+`<queue file>.alerts.json` beside a local queue file.
 
 Exit codes:
 

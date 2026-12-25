@@ -125,7 +125,7 @@ async function main() {
       console.log(`  schedule alert: ${status}`);
     }
     if (report.auto_revoked_count) {
-      console.log(`  auto-revoked: ${report.auto_revoked_count} confirmed refund(s); queue row confirmed REFUNDED and access blocked.`);
+      console.log(`  auto-revoked: ${report.auto_revoked_count} confirmed refund or dispute finding(s); queue row confirmed REFUNDED and access blocked.`);
     }
     for (const failure of report.auto_revoke_failures) {
       console.log(`  AUTO-REVOKE FAILED ${failure.order_id}: ${failure.error}`);
@@ -136,7 +136,10 @@ async function main() {
       console.log(`  LIVE ACCESS: ${report.live_access_count}`);
       for (const order of report.live_access) {
         const subject = order.order_id || `reference ${order.reference_id}`;
-        console.log(`    ${subject} — ${order.status || 'unknown'} — ${order.kind} ${order.refund_id || order.dispute_id || ''}`.trim());
+        const amount = order.kind !== 'dispute' && order.refund_amount
+          ? ` — ${order.refund_amount}${order.refund_currency ? ` ${order.refund_currency}` : ''}`
+          : '';
+        console.log(`    ${subject} — ${order.status || 'unknown'} — ${order.kind} ${order.refund_id || order.dispute_id || ''}${amount}`.trim());
       }
       if (report.alert) {
         const status = report.alert.skipped === 'THROTTLED'

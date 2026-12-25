@@ -145,13 +145,14 @@ test('reconcile-refunds exits 0 and reports a clean scan when every refund is re
   assert.equal(stub.requests.some((request) => request.path === '/resend/emails'), false);
 });
 
-test('reconcile-refunds exits 2, prints the order, and emails support when a disputed order still has live access', async (t) => {
+test('reconcile-refunds exits 2, prints the reference, and emails support when a disputed reference matches no queue row', async (t) => {
   const stub = await startStub({
     disputes: [{ dispute_id: 'PP-D-LIVE' }],
     disputeDetails: {
       'PP-D-LIVE': {
         dispute_id: 'PP-D-LIVE',
-        disputed_transactions: [{ seller_transaction_id: 'CAP-LIVE' }]
+        create_time: '2026-12-20T09:00:00.000Z',
+        disputed_transactions: [{ seller_transaction_id: 'CAP-NO-ROW' }]
       }
     }
   });
@@ -166,14 +167,14 @@ test('reconcile-refunds exits 2, prints the order, and emails support when a dis
   assert.equal(run.status, 2, run.stderr);
   assert.match(run.stdout, /scanned 0 refund\(s\) and 1 dispute transaction\(s\)/);
   assert.match(run.stdout, /LIVE ACCESS: 1/);
-  assert.ok(run.stdout.includes('ORD-LIVE — DELIVERED — dispute PP-D-LIVE'), run.stdout);
+  assert.ok(run.stdout.includes('reference CAP-NO-ROW — NO_QUEUE_ROW — dispute PP-D-LIVE'), run.stdout);
   assert.match(run.stdout, /support alert: sent/);
 
   const emails = stub.requests.filter((request) => request.path === '/resend/emails');
   assert.equal(emails.length, 1);
   assert.deepEqual(emails[0].body.to, ['support@realworldcerts.com']);
   assert.match(emails[0].body.subject, /ACTION REQUIRED/);
-  assert.match(emails[0].body.text, /ORD-LIVE/);
+  assert.match(emails[0].body.text, /CAP-NO-ROW/);
   assert.match(emails[0].body.text, /PP-D-LIVE/);
 });
 
@@ -183,7 +184,8 @@ test('reconcile-refunds exits 1 when the support alert cannot be sent', async (t
     disputeDetails: {
       'PP-D-LIVE': {
         dispute_id: 'PP-D-LIVE',
-        disputed_transactions: [{ seller_transaction_id: 'CAP-LIVE' }]
+        create_time: '2026-12-20T09:00:00.000Z',
+        disputed_transactions: [{ seller_transaction_id: 'CAP-NO-ROW' }]
       }
     },
     alertStatus: 500
@@ -209,7 +211,8 @@ test('reconcile-refunds throttles a repeated support alert for the same finding'
     disputeDetails: {
       'PP-D-LIVE': {
         dispute_id: 'PP-D-LIVE',
-        disputed_transactions: [{ seller_transaction_id: 'CAP-LIVE' }]
+        create_time: '2026-12-20T09:00:00.000Z',
+        disputed_transactions: [{ seller_transaction_id: 'CAP-NO-ROW' }]
       }
     }
   });
@@ -244,7 +247,7 @@ test('reconcile-refunds auto-revokes a confirmed refund and confirms the queue r
   const run = await runCli(['--queue', file], cliEnv(stub.baseUrl));
 
   assert.equal(run.status, 0, run.stderr);
-  assert.match(run.stdout, /auto-revoked: 1 confirmed refund\(s\); queue row confirmed REFUNDED and access blocked/);
+  assert.match(run.stdout, /auto-revoked: 1 confirmed refund or dispute finding\(s\); queue row confirmed REFUNDED and access blocked/);
   assert.match(run.stdout, /no refunded order with live access\./);
   assert.equal(stub.requests.some((request) => request.path === '/resend/emails'), false);
   const entries = fs.readFileSync(file, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
@@ -253,6 +256,41 @@ test('reconcile-refunds auto-revokes a confirmed refund and confirms the queue r
   assert.equal(latest.status, 'REFUNDED');
   assert.equal(latest.access_revoked, true);
   assert.equal(latest.revoked_by, 'refund_reconciliation');
+  assert.equal(latest.reason, 'paypal_refund');
+});
+
+test('reconcile-refunds auto-revokes a matched dispute and confirms the queue row is REFUNDED', async (t) => {
+  const stub = await startStub({
+    disputes: [{ dispute_id: 'PP-D-AUTO' }],
+    disputeDetails: {
+      'PP-D-AUTO': {
+        dispute_id: 'PP-D-AUTO',
+        create_time: '2026-12-20T09:00:00.000Z',
+        disputed_transactions: [{ seller_transaction_id: 'CAP-D-AUTO' }]
+      }
+    }
+  });
+  t.after(() => stub.close());
+  const { dir, file } = tempQueue([
+    { order_id: 'ORD-D-AUTO', capture_id: 'CAP-D-AUTO', status: 'DELIVERED' }
+  ]);
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const run = await runCli(['--queue', file], cliEnv(stub.baseUrl));
+
+  assert.equal(run.status, 0, run.stderr);
+  assert.match(run.stdout, /auto-revoked: 1 confirmed refund or dispute finding\(s\); queue row confirmed REFUNDED and access blocked/);
+  assert.match(run.stdout, /no refunded order with live access\./);
+  assert.equal(stub.requests.some((request) => request.path === '/resend/emails'), false);
+  const entries = fs.readFileSync(file, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+  const latest = entries.at(-1);
+  assert.equal(latest.order_id, 'ORD-D-AUTO');
+  assert.equal(latest.status, 'REFUNDED');
+  assert.equal(latest.access_revoked, true);
+  assert.equal(latest.revoked_by, 'refund_reconciliation');
+  assert.equal(latest.reason, 'paypal_dispute');
+  assert.equal(latest.dispute_id, 'PP-D-AUTO');
+  assert.equal(latest.refund_id, null);
 });
 
 test('reconcile-refunds alerts support when the scheduled run was missed', async (t) => {

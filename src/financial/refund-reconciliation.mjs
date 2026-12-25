@@ -36,11 +36,15 @@ export function extractPayPalRefundTransactions(response) {
     if (status && status !== 'S') continue;
     const referenceId = String(info.paypal_reference_id || '').trim();
     if (!referenceId) continue;
+    const amountValue = String(info.transaction_amount?.value ?? '').trim();
+    const currency = String(info.transaction_amount?.currency_code ?? '').trim().toUpperCase();
     rows.push({
       kind: 'refund',
       refund_id: info.transaction_id ? String(info.transaction_id) : null,
       reference_id: referenceId,
-      created_at: info.transaction_initiation_date || null
+      created_at: info.transaction_initiation_date || null,
+      refund_amount: amountValue || null,
+      refund_currency: currency || null
     });
   }
   return rows;
@@ -172,7 +176,9 @@ function findingDetails(finding) {
     status: finding?.status ?? null,
     kind: finding?.kind ?? null,
     refund_id: finding?.refund_id ?? null,
-    dispute_id: finding?.dispute_id ?? null
+    dispute_id: finding?.dispute_id ?? null,
+    refund_amount: finding?.refund_amount ?? null,
+    refund_currency: finding?.refund_currency ?? null
   };
 }
 
@@ -261,12 +267,14 @@ function fileAlertStateStore(file) {
       }
       if (changed) write(raw);
     },
-    async saveRun(at = new Date()) {
+    async saveRun(at = new Date(), { clearScanFailureAlerts = true } = {}) {
       const raw = read();
       raw[FILE_RUN_STATE_KEY] = at.toISOString();
       delete raw[FILE_WATCHDOG_ALERT_KEY];
-      for (const key of Object.keys(raw)) {
-        if (key.startsWith(FILE_SCAN_FAILURE_ALERT_PREFIX)) delete raw[key];
+      if (clearScanFailureAlerts) {
+        for (const key of Object.keys(raw)) {
+          if (key.startsWith(FILE_SCAN_FAILURE_ALERT_PREFIX)) delete raw[key];
+        }
       }
       write(raw);
       return raw[FILE_RUN_STATE_KEY];
@@ -309,7 +317,9 @@ const ADD_ALERT_STATE_FINDING_COLUMNS = `ALTER TABLE refund_reconciliation_state
   ADD COLUMN IF NOT EXISTS status text,
   ADD COLUMN IF NOT EXISTS kind text,
   ADD COLUMN IF NOT EXISTS refund_id text,
-  ADD COLUMN IF NOT EXISTS dispute_id text`;
+  ADD COLUMN IF NOT EXISTS dispute_id text,
+  ADD COLUMN IF NOT EXISTS refund_amount text,
+  ADD COLUMN IF NOT EXISTS refund_currency text`;
 const CREATE_RUN_STATE_TABLE = `CREATE TABLE IF NOT EXISTS refund_reconciliation_runs (
   job text PRIMARY KEY,
   last_success_at timestamptz NOT NULL,
@@ -377,7 +387,7 @@ function postgresAlertStateStore(pg) {
     async load(at = new Date()) {
       await ensureTable();
       const result = await query(
-        'SELECT fingerprint, last_event_at, updated_at, resolved_at, order_id, reference_id, capture_id, status, kind, refund_id, dispute_id, now() AS state_now FROM refund_reconciliation_state'
+        'SELECT fingerprint, last_event_at, updated_at, resolved_at, order_id, reference_id, capture_id, status, kind, refund_id, dispute_id, refund_amount, refund_currency, now() AS state_now FROM refund_reconciliation_state'
       );
       const entries = {};
       let stateNow = null;
@@ -442,8 +452,8 @@ function postgresAlertStateStore(pg) {
         const details = findingDetails(finding);
         await query(
           `INSERT INTO refund_reconciliation_state
-             (fingerprint, last_event_at, order_id, reference_id, capture_id, status, kind, refund_id, dispute_id)
-           VALUES ($1, $2::timestamptz, $3, $4, $5, $6, $7, $8, $9)
+             (fingerprint, last_event_at, order_id, reference_id, capture_id, status, kind, refund_id, dispute_id, refund_amount, refund_currency)
+           VALUES ($1, $2::timestamptz, $3, $4, $5, $6, $7, $8, $9, $10, $11)
            ON CONFLICT (fingerprint) DO UPDATE SET
              last_event_at = EXCLUDED.last_event_at,
              order_id = EXCLUDED.order_id,
@@ -453,6 +463,8 @@ function postgresAlertStateStore(pg) {
              kind = EXCLUDED.kind,
              refund_id = EXCLUDED.refund_id,
              dispute_id = EXCLUDED.dispute_id,
+             refund_amount = EXCLUDED.refund_amount,
+             refund_currency = EXCLUDED.refund_currency,
              resolved_at = NULL,
              updated_at = now()`,
           [
@@ -464,7 +476,9 @@ function postgresAlertStateStore(pg) {
             details.status,
             details.kind,
             details.refund_id,
-            details.dispute_id
+            details.dispute_id,
+            details.refund_amount,
+            details.refund_currency
           ]
         );
       }
@@ -475,7 +489,7 @@ function postgresAlertStateStore(pg) {
         await query('DELETE FROM refund_reconciliation_state WHERE fingerprint = $1', [fingerprint]);
       }
     },
-    async saveRun() {
+    async saveRun(_at = new Date(), { clearScanFailureAlerts = true } = {}) {
       await ensureTable();
       // The database clock matches the now() returned by load and loadRunState.
       const result = await query(
@@ -487,10 +501,17 @@ function postgresAlertStateStore(pg) {
          RETURNING last_success_at`,
         [RUN_JOB]
       );
-      await query(
-        'DELETE FROM refund_reconciliation_watchdog WHERE job = $1 OR job LIKE $2',
-        [RUN_JOB, `${RUN_SCAN_FAILURE_JOB_PREFIX}%`]
-      );
+      if (clearScanFailureAlerts) {
+        await query(
+          'DELETE FROM refund_reconciliation_watchdog WHERE job = $1 OR job LIKE $2',
+          [RUN_JOB, `${RUN_SCAN_FAILURE_JOB_PREFIX}%`]
+        );
+      } else {
+        await query(
+          'DELETE FROM refund_reconciliation_watchdog WHERE job = $1',
+          [RUN_JOB]
+        );
+      }
       const stamp = result?.rows?.[0]?.last_success_at;
       return stamp ? new Date(stamp).toISOString() : null;
     },
@@ -517,6 +538,17 @@ function postgresAlertStateStore(pg) {
         fingerprint: row.fingerprint,
         resolved_at: new Date(row.resolved_at).toISOString()
       };
+    },
+    /** True when a reconciliation scan holds the scan run lock. */
+    async scanLockActive() {
+      const scoped = connectionScopedClient(pg);
+      const result = await scoped.query(
+        'SELECT pg_try_advisory_lock(hashtext($1)) AS locked',
+        [RUN_LOCK_KEY]
+      );
+      if (!result?.rows?.[0]?.locked) return true;
+      await scoped.query('SELECT pg_advisory_unlock(hashtext($1))', [RUN_LOCK_KEY]);
+      return false;
     },
     /** Hold a session advisory lock on one connection for one scan or watchdog check. */
     async withRunLock(work, key = RUN_LOCK_KEY) {
@@ -631,6 +663,8 @@ export function findRefundedOrdersWithLiveAccess({ references = [], entries = []
         kind: reference.kind || 'refund',
         refund_id: reference.refund_id || null,
         dispute_id: reference.dispute_id || null,
+        refund_amount: reference.refund_amount || null,
+        refund_currency: reference.refund_currency || null,
         event_at: reference.created_at || null
       });
       continue;
@@ -651,6 +685,8 @@ export function findRefundedOrdersWithLiveAccess({ references = [], entries = []
       kind: reference.kind || 'refund',
       refund_id: reference.refund_id || null,
       dispute_id: reference.dispute_id || null,
+      refund_amount: reference.refund_amount || null,
+      refund_currency: reference.refund_currency || null,
       event_at: entry.timestamp || reference.created_at || null
     });
   }
@@ -661,8 +697,9 @@ export function findRefundedOrdersWithLiveAccess({ references = [], entries = []
   };
 }
 
-async function revokeConfirmedRefund(order, { queue, at }) {
+async function revokeConfirmedOrder(order, { queue, at }) {
   const orderId = order.order_id;
+  const isDispute = order.kind === 'dispute';
   let lastError = null;
   for (let attempt = 1; attempt <= 2; attempt += 1) {
     try {
@@ -678,8 +715,9 @@ async function revokeConfirmedRefund(order, { queue, at }) {
           access_revoked: true,
           revoked_at: revokedAt,
           revoked_by: 'refund_reconciliation',
-          reason: 'paypal_refund',
-          refund_id: order.refund_id || null,
+          reason: isDispute ? 'paypal_dispute' : 'paypal_refund',
+          refund_id: isDispute ? null : (order.refund_id || null),
+          dispute_id: isDispute ? (order.dispute_id || null) : null,
           timestamp: revokedAt
         });
       }
@@ -816,11 +854,14 @@ async function sendLiveAccessAlert(orders, { env = process.env, fetchImpl = glob
     const detail = order.kind === 'dispute'
       ? `dispute ${order.dispute_id || '(unknown)'}`
       : `refund ${order.refund_id || '(unknown)'}`;
+    const amount = order.kind !== 'dispute' && order.refund_amount
+      ? ` for ${order.refund_amount}${order.refund_currency ? ` ${order.refund_currency}` : ''}`
+      : '';
     const finding = alertFingerprint(order);
     if (!order.order_id) {
-      return `No fulfillment_queue row matches ${detail} (reference ${order.reference_id || '(unknown)'}). Access may still be live. Finding: ${finding}.`;
+      return `No fulfillment_queue row matches ${detail}${amount} (reference ${order.reference_id || '(unknown)'}). Access may still be live. Finding: ${finding}.`;
     }
-    return `Order ${order.order_id}${order.capture_id ? ` (capture ${order.capture_id})` : ''} is ${order.status || 'unknown'} after ${detail}. Finding: ${finding}.`;
+    return `Order ${order.order_id}${order.capture_id ? ` (capture ${order.capture_id})` : ''} is ${order.status || 'unknown'} after ${detail}${amount}. Finding: ${finding}.`;
   });
   const text = [
     `${reminder ? 'Reminder: the scheduled' : 'The scheduled'} PayPal reconciliation ${reminder ? 'still finds' : 'found'} ${count} refunded or disputed order${count === 1 ? '' : 's'} whose fulfillment_queue row is not REFUNDED. The buyer's /access/<token> link may still work.`,
@@ -966,6 +1007,17 @@ export async function checkRefundReconciliationWatchdog({
     if (!stale) {
       return { stale: false, last_success_at: loaded.lastSuccessAt, gap_ms: gapMs, alert: null };
     }
+    if (store?.scanLockActive && await store.scanLockActive()) {
+      // A scan is still working. A slow scan is not a stopped schedule, so do
+      // not send a false 'not running' email or mark the outage as alerted.
+      return {
+        stale: false,
+        skipped: 'SCAN_ACTIVE',
+        last_success_at: loaded.lastSuccessAt,
+        gap_ms: gapMs,
+        alert: null
+      };
+    }
 
     // One outage gets one email per cooldown, not one every 30 minutes.
     const lastAlertMs = Date.parse(loaded?.lastAlertAt || '');
@@ -1078,16 +1130,16 @@ export async function reconcileRefundedAccess({
     const autoRevoked = [];
     const autoRevokeFailures = [];
     const revokedFindings = new Set();
-    const revocable = queue
-      ? found.live_access.filter((order) => order.kind === 'refund' && order.order_id)
-      : [];
+    const revocable = queue ? found.live_access.filter((order) => order.order_id) : [];
     for (const order of revocable) {
-      const result = await revokeConfirmedRefund(order, { queue, at: clockAt });
+      const result = await revokeConfirmedOrder(order, { queue, at: clockAt });
       if (result.revoked) {
         revokedFindings.add(alertFingerprint(order));
         autoRevoked.push({
           order_id: order.order_id,
+          kind: order.kind || 'refund',
           refund_id: order.refund_id || null,
+          dispute_id: order.dispute_id || null,
           status: 'REFUNDED',
           access_blocked: result.access_blocked,
           revoked_at: result.revoked_at,
@@ -1096,7 +1148,9 @@ export async function reconcileRefundedAccess({
       } else {
         autoRevokeFailures.push({
           order_id: order.order_id,
+          kind: order.kind || 'refund',
           refund_id: order.refund_id || null,
+          dispute_id: order.dispute_id || null,
           error: result.reason
         });
       }
@@ -1129,8 +1183,15 @@ export async function reconcileRefundedAccess({
       env
     });
     runHealth.alert = null;
-    const scanErrorAlert = alertSupport && loaded.errors.length
-      ? await maybeSendScanFailureAlert(loaded.errors, {
+    const scanFailures = [
+      ...loaded.errors,
+      ...loaded.skippedDisputes.map((item) => ({
+        source: 'disputes',
+        error: `dispute ${item.dispute_id}: ${item.error}`
+      }))
+    ];
+    const scanErrorAlert = alertSupport && scanFailures.length
+      ? await maybeSendScanFailureAlert(scanFailures, {
         env,
         fetchImpl,
         store: alertStateStore,
@@ -1139,20 +1200,21 @@ export async function reconcileRefundedAccess({
       })
       : null;
     if (alertSupport && alertStateStore && !loaded.errors.length) {
+      const saveRun = () => alertStateStore.saveRun(clockAt, { clearScanFailureAlerts: !scanFailures.length });
       const gapProblem = runHealth.missed_run || runHealth.gap_exceeds_lookback;
       if (gapProblem) {
         if (alertState?.lastAlertAt) {
           // The watchdog already emailed support about this outage. A successful
           // scan clears its alert time, so a set value belongs to this gap.
           runHealth.alert = { ok: true, skipped: 'ALREADY_ALERTED' };
-          await alertStateStore.saveRun(clockAt);
+          await saveRun();
         } else {
           const runAlert = await sendRunHealthAlert(runHealth, { env, fetchImpl });
           runHealth.alert = runAlert;
-          if (runAlert.ok === true) await alertStateStore.saveRun(clockAt);
+          if (runAlert.ok === true) await saveRun();
         }
       } else {
-        await alertStateStore.saveRun(clockAt);
+        await saveRun();
       }
     }
 

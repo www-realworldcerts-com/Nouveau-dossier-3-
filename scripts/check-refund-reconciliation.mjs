@@ -38,8 +38,8 @@ Options:
   --json          Machine-readable report
   --help          This help
 
-Exit codes: 0 last scan is fresh, 2 last scan is stale and the alert was sent,
-1 error or the support alert failed.`;
+Exit codes: 0 last scan is fresh or the check is skipped, 2 last scan is stale
+and the alert was sent, 1 error or the support alert failed.`;
 
 async function main() {
   const flags = parseArgs(process.argv.slice(2));
@@ -53,6 +53,8 @@ async function main() {
     console.log(JSON.stringify(report, null, 2));
   } else if (report.skipped === 'LOCKED') {
     console.log('Refund reconciliation watchdog check skipped: another check is active.');
+  } else if (report.skipped === 'SCAN_ACTIVE') {
+    console.log('Refund reconciliation watchdog check skipped: a scan is active.');
   } else if (!report.stale) {
     console.log(`Refund reconciliation schedule is running (last success: ${report.last_success_at}).`);
   } else {

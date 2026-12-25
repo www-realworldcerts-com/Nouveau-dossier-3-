@@ -12,7 +12,8 @@ import {
   loadFulfillmentQueueEntries,
   loadPayPalRefundAndDisputeReferences,
   markRefundFindingResolved,
-  reconcileRefundedAccess
+  reconcileRefundedAccess,
+  revokeRefundFinding
 } from '../src/financial/refund-reconciliation.mjs';
 
 const tempDirs = [];
@@ -780,6 +781,51 @@ test('a closed or seller-won dispute is not auto-revoked and stays a support ale
   assert.equal(reminder.alert.reminder, true);
   assert.equal(sent.length, 2);
   assert.match(sent[1].text, /dispute PP-D-CLOSED \(status RESOLVED, outcome RESOLVED_SELLER_FAVOUR\)/);
+});
+
+test('manual revoke supports dry-run and confirms the queue row is REFUNDED', async () => {
+  const queueFile = path.join(tempDir(), 'fulfillment_queue.log');
+  fs.writeFileSync(queueFile, [
+    JSON.stringify({ order_id: 'ORD-MANUAL', capture_id: 'CAP-MANUAL', status: 'DELIVERED' }),
+    JSON.stringify({ order_id: 'ORD-REF', capture_id: 'CAP-REF', status: 'PENDING_EMAIL' })
+  ].join('\n') + '\n');
+  fs.writeFileSync(`${queueFile}.alerts.json`, JSON.stringify({
+    'order:ORD-MANUAL': {
+      last_event_at: '2026-12-20T09:00:00.000Z',
+      updated_at: '2026-12-20T09:00:00.000Z',
+      resolved_at: null,
+      order_id: 'ORD-MANUAL',
+      capture_id: 'CAP-MANUAL',
+      status: 'DELIVERED',
+      kind: 'dispute',
+      dispute_id: 'PP-D-MANUAL'
+    }
+  }, null, 2));
+  const readQueue = () => fs.readFileSync(queueFile, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+
+  const dry = await revokeRefundFinding({ fingerprint: 'order:ORD-MANUAL', queueFile, dryRun: true });
+  assert.equal(dry.dry_run, true);
+  assert.equal(dry.would_write, true);
+  assert.equal(dry.current_status, 'DELIVERED');
+  assert.equal(readQueue().filter((entry) => entry.order_id === 'ORD-MANUAL').at(-1).status, 'DELIVERED');
+
+  const revoked = await revokeRefundFinding({ fingerprint: 'order:ORD-MANUAL', queueFile });
+  assert.equal(revoked.revoked, true);
+  assert.equal(revoked.access_blocked, true);
+  const latest = readQueue().filter((entry) => entry.order_id === 'ORD-MANUAL').at(-1);
+  assert.equal(latest.status, 'REFUNDED');
+  assert.equal(latest.access_revoked, true);
+  assert.equal(latest.revoked_by, 'refund_reconciliation');
+  assert.equal(latest.reason, 'paypal_dispute');
+  assert.equal(latest.dispute_id, 'PP-D-MANUAL');
+  const state = JSON.parse(fs.readFileSync(`${queueFile}.alerts.json`, 'utf8'));
+  assert.ok(state['order:ORD-MANUAL'].resolved_at);
+
+  const byReference = await revokeRefundFinding({ fingerprint: 'reference:CAP-REF', queueFile });
+  assert.equal(byReference.revoked, true);
+  assert.equal(byReference.order_id, 'ORD-REF');
+  const refLatest = readQueue().filter((entry) => entry.order_id === 'ORD-REF').at(-1);
+  assert.equal(refLatest.status, 'REFUNDED');
 });
 
 test('reconciliation revokes a confirmed refund in Postgres and confirms the row is REFUNDED', async () => {

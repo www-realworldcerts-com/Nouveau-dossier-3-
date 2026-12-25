@@ -782,6 +782,84 @@ async function revokeConfirmedOrder(order, { queue, at }) {
   return { revoked: false, reason: lastError?.message ?? String(lastError) };
 }
 
+/** Revoke one finding by hand with the same read-back check as auto-revoke. */
+export async function revokeRefundFinding({
+  fingerprint,
+  env = process.env,
+  queueFile = null,
+  client = null,
+  dryRun = false,
+  now = new Date()
+} = {}) {
+  const key = String(fingerprint ?? '').trim();
+  if (!/^(order|reference):.+/.test(key)) {
+    throw new Error('A finding fingerprint is required, for example order:ORD-123 or reference:CAP-123.');
+  }
+  const at = now instanceof Date ? now : new Date(now);
+  const loaded = await loadFulfillmentQueueEntries({ env, queueFile, client });
+  const store = await openAlertStateStore({ env, queueFile, client });
+  const state = await store.load(at);
+  const stored = state.entries?.[key] ?? null;
+  const isOrder = key.startsWith('order:');
+  const id = key.slice(isOrder ? 'order:'.length : 'reference:'.length).trim();
+  let orderId = null;
+  let existing = null;
+  let captureId = null;
+  if (isOrder) {
+    orderId = id;
+    existing = await loaded.queue.latest(orderId);
+    captureId = existing?.capture_id ?? stored?.capture_id ?? null;
+  } else {
+    existing = [...(loaded.entries ?? [])].reverse().find(
+      (entry) => String(entry?.capture_id ?? '').trim() === id
+    ) ?? null;
+    if (!existing) {
+      throw new Error(`No fulfillment queue row has capture_id ${id}. Add the row, then run --revoke order:<orderId>.`);
+    }
+    orderId = String(existing.order_id ?? existing.id ?? '').trim();
+    if (!orderId) throw new Error(`The fulfillment queue row for capture_id ${id} has no order_id.`);
+    captureId = existing.capture_id ?? id;
+  }
+  const alreadyRevoked = isRevokedRecord(existing);
+  if (dryRun) {
+    return {
+      dry_run: true,
+      fingerprint: key,
+      order_id: orderId,
+      capture_id: captureId,
+      current_status: existing ? queueEntryStatus(existing) : null,
+      already_revoked: alreadyRevoked,
+      would_write: !alreadyRevoked,
+      revoked: false
+    };
+  }
+  const kind = stored?.kind === 'dispute' ? 'dispute' : 'refund';
+  const result = await revokeConfirmedOrder({
+    order_id: orderId,
+    capture_id: captureId,
+    kind,
+    refund_id: kind === 'dispute' ? null : (stored?.refund_id || null),
+    dispute_id: kind === 'dispute' ? (stored?.dispute_id || null) : null
+  }, { queue: loaded.queue, at });
+  if (!result.revoked) {
+    return {
+      dry_run: false,
+      fingerprint: key,
+      order_id: orderId,
+      capture_id: captureId,
+      ...result
+    };
+  }
+  if (stored) await store.markResolved(key, at);
+  return {
+    dry_run: false,
+    fingerprint: key,
+    order_id: orderId,
+    capture_id: captureId,
+    ...result
+  };
+}
+
 const DEFAULT_ALERT_COOLDOWN_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_MISSED_RUN_MS = 90 * 60 * 1000;
 

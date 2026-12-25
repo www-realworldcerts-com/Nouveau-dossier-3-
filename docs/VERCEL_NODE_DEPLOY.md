@@ -479,7 +479,24 @@ npm run reconcile:refunds -- --resolve reference:CAP-123
 ```
 
 Use `--queue <file>` with `--resolve` for a local queue file. Marking a finding
-resolved only stops reminders; it does not revoke access. A new or advanced
+resolved only stops reminders; it does not revoke access. To revoke a finding by
+hand, use `--revoke`; `--dry-run` shows what would change first without writing:
+
+```bash
+npm run reconcile:refunds -- --revoke order:ORD-123 --dry-run
+npm run reconcile:refunds -- --revoke order:ORD-123
+npm run reconcile:refunds -- --revoke reference:CAP-123
+```
+
+Manual revoke uses the same write and read-back confirmation as auto-revoke:
+status `REFUNDED`, `access_revoked: true`, `revoked_by: refund_reconciliation`,
+`reason` (`paypal_refund` or `paypal_dispute`), the saved refund or dispute id,
+and `revoked_at`. It reads the latest queue row back and checks it with
+`isRevokedRecord`. Use the saved finding details when they exist, and mark the
+saved finding resolved to stop reminders. A failed write exits `1`. A
+`reference:<captureId>` finding needs a queue row with that capture id; if
+none exists, add the row, then run `--revoke order:<orderId>`. Use `--queue
+<file>` for a local queue file. A new or advanced
 event on the same finding clears the resolution and can alert again. A new
 finding alerts immediately even when another finding is still throttled, and
 the email lists every live-access finding from that run. When all findings are

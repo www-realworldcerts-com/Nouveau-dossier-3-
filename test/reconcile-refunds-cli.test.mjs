@@ -336,6 +336,29 @@ test('reconcile-refunds alerts support when the scheduled run was missed', async
   assert.match(emails[0].body.text, /last success/);
 });
 
+test('reconcile-refunds --revoke supports dry-run and confirms the queue row is REFUNDED', async (t) => {
+  const { dir, file } = tempQueue([
+    { order_id: 'ORD-MANUAL', capture_id: 'CAP-MANUAL', status: 'DELIVERED' }
+  ]);
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const env = cliEnv('http://127.0.0.1:1');
+  const readQueue = () => fs.readFileSync(file, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+
+  const dry = await runCli(['--queue', file, '--revoke', 'order:ORD-MANUAL', '--dry-run'], env);
+  assert.equal(dry.status, 0, dry.stderr);
+  assert.match(dry.stdout, /Dry run: would set ORD-MANUAL \(capture CAP-MANUAL\) from DELIVERED to REFUNDED\./);
+  assert.equal(readQueue().at(-1).status, 'DELIVERED');
+
+  const run = await runCli(['--queue', file, '--revoke', 'order:ORD-MANUAL'], env);
+  assert.equal(run.status, 0, run.stderr);
+  assert.match(run.stdout, /Revoked order:ORD-MANUAL: queue row ORD-MANUAL confirmed REFUNDED and access blocked \(changed\)\./);
+  const latest = readQueue().at(-1);
+  assert.equal(latest.status, 'REFUNDED');
+  assert.equal(latest.access_revoked, true);
+  assert.equal(latest.revoked_by, 'refund_reconciliation');
+  assert.equal(latest.reason, 'paypal_refund');
+});
+
 test('reconcile-refunds --resolve marks a finding resolved in the local state file', async (t) => {
   const { dir, file } = tempQueue([
     { order_id: 'ORD-LIVE', capture_id: 'CAP-LIVE', status: 'DELIVERED' }

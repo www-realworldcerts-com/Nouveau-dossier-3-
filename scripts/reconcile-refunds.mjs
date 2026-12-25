@@ -8,7 +8,8 @@ import {
 } from '../src/paypal-api.mjs';
 import {
   markRefundFindingResolved,
-  reconcileRefundedAccess
+  reconcileRefundedAccess,
+  revokeRefundFinding
 } from '../src/financial/refund-reconciliation.mjs';
 
 /**
@@ -45,16 +46,46 @@ Options:
   --lookback-days <n>  Days of PayPal history to scan (default 30)
   --queue <file>       Fulfillment queue file (default $FULFILLMENT_QUEUE_FILE or Postgres on Vercel)
   --resolve <finding>  Mark order:<id> or reference:<id> resolved and stop reminders
+  --revoke <finding>   Set the matching queue row REFUNDED with read-back confirmation
+  --dry-run            With --revoke, show what would change without writing
   --no-alert           Do not email support; only report
   --json               Machine-readable report
   --help               This help
 
-Exit codes: 0 clean, 2 live-access finding or missed/gap alert, 1 error or
-support alert failed.`;
+Exit codes: 0 clean or revoked/dry run, 2 live-access finding or missed/gap alert,
+1 error, failed alert or failed revoke.`;
 
 async function main() {
   const flags = parseArgs(process.argv.slice(2));
   if (flags.help) return console.log(HELP);
+
+  if (flags.revoke !== undefined) {
+    if (flags.revoke === true) {
+      throw new Error('--revoke needs a finding fingerprint, for example order:ORD-123.');
+    }
+    const revoked = await revokeRefundFinding({
+      fingerprint: flags.revoke,
+      queueFile: typeof flags.queue === 'string' ? flags.queue : null,
+      dryRun: Boolean(flags['dry-run'])
+    });
+    if (flags.json) {
+      console.log(JSON.stringify(revoked, null, 2));
+    } else if (revoked.dry_run) {
+      if (revoked.already_revoked) {
+        console.log(`Dry run: ${revoked.order_id} is already REFUNDED; no change needed.`);
+      } else if (revoked.current_status) {
+        console.log(`Dry run: would set ${revoked.order_id}${revoked.capture_id ? ` (capture ${revoked.capture_id})` : ''} from ${revoked.current_status} to REFUNDED.`);
+      } else {
+        console.log(`Dry run: would add ${revoked.order_id} as REFUNDED.`);
+      }
+    } else if (revoked.revoked) {
+      console.log(`Revoked ${revoked.fingerprint}: queue row ${revoked.order_id} confirmed REFUNDED and access blocked (${revoked.changed ? 'changed' : 'already REFUNDED'}).`);
+    } else {
+      process.stderr.write(`Revoke failed for ${revoked.fingerprint}: ${revoked.reason ?? 'unknown'}.\n`);
+      process.exitCode = 1;
+    }
+    return;
+  }
 
   if (flags.resolve !== undefined) {
     if (flags.resolve === true) {

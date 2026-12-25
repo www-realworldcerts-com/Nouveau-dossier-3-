@@ -301,7 +301,10 @@ auto-revokes a refund only when the order price and the total refund are present
 in the same currency and the total refund covers the order price. When the
 order row has no amount, a currency is missing, or the refunds use a different
 or mixed currency, the job cannot compare the amounts and does not auto-revoke.
-The order stays in `live_access` and triggers the support alert. When the job revokes automatically, it appends a row
+The order stays in `live_access` and triggers the support alert. Reversals
+(`T1106`) and chargebacks (`T1201`) are not subject to this partial-refund
+rule: they are always auto-revoked and labeled `reversal` or `chargeback` in
+the report and the alert. When the job revokes automatically, it appends a row
 with status `REFUNDED`, `access_revoked: true`, `revoked_by:
 refund_reconciliation`, `refund_id` for a refund or `dispute_id` for a dispute,
 `reason` (`paypal_refund` or `paypal_dispute`) and `revoked_at`, then reads the
@@ -457,7 +460,9 @@ has more than one refund, the alert and CLI mark the refund id as one of the
 refunds, for example `refund REF-AMOUNT (1 of 2 refunds); total refund amount
 -25.50 USD` in the email and `refund REF-AMOUNT (1 of 2 refunds) — total
 refund -25.50 USD` in the CLI, so support does not read the total as the amount
-of the single refund id shown. The saved finding keeps each counted refund
+of the single refund id shown. When an order has more than one refund, the
+email also lists each refund on its own line with its id, amount and date, so
+support can verify the total. The saved finding keeps each counted refund
 transaction in `refund_items` (key, amount in cents, currency and PayPal
 timestamp), so the item count gives the number of refunds, a refund that leaves
 the scan window still counts, and a refund seen again in a later window is not

@@ -95,6 +95,36 @@ test('refund extraction keeps successful refund rows and their capture reference
   assert.equal(refunds[0].refund_currency, 'USD');
 });
 
+test('refund extraction labels reversals and chargebacks by their event code', () => {
+  const refunds = extractPayPalRefundTransactions({
+    transaction_details: [
+      {
+        transaction_info: {
+          transaction_id: 'REV-1',
+          transaction_status: 'S',
+          transaction_event_code: 'T1106',
+          paypal_reference_id: 'CAP-REV',
+          transaction_initiation_date: '2026-12-20T09:00:00Z',
+          transaction_amount: { value: '-7.50', currency_code: 'USD' }
+        }
+      },
+      {
+        transaction_info: {
+          transaction_id: 'CB-1',
+          transaction_status: 'S',
+          transaction_event_code: 'T1201',
+          paypal_reference_id: 'CAP-CB',
+          transaction_initiation_date: '2026-12-20T09:00:00Z',
+          transaction_amount: { value: '-7.50', currency_code: 'USD' }
+        }
+      }
+    ]
+  });
+  assert.equal(refunds.length, 2);
+  assert.equal(refunds[0].kind, 'reversal');
+  assert.equal(refunds[1].kind, 'chargeback');
+});
+
 test('dispute extraction covers every transaction a dispute names and marks only open disputes', () => {
   const disputes = extractPayPalDisputes([
     {
@@ -143,7 +173,7 @@ function fakePaypal({ refunds = [], disputes = [] } = {}) {
         transaction_info: {
           transaction_id: refund.refund_id,
           transaction_status: 'S',
-          transaction_event_code: 'T1107',
+          transaction_event_code: refund.code || 'T1107',
           paypal_reference_id: refund.reference_id,
           transaction_initiation_date: refund.created_at || '2026-12-20T09:00:00.000Z',
           ...(refund.amount || refund.currency
@@ -327,6 +357,8 @@ test('refund amount and currency stay in saved findings and reminder alerts', as
   assert.equal(first.live_access[0].refund_amount, '-7.50');
   assert.equal(first.live_access[0].refund_currency, 'USD');
   assert.match(sent[0].text, /refund REF-PARTIAL \(1 of 2 refunds\); total refund amount -7\.50 USD/);
+  assert.match(sent[0].text, /refund REF-PARTIAL: -5\.00 USD on 2026-12-20T09:00:00\.000Z/);
+  assert.match(sent[0].text, /refund REF-PARTIAL-2: -2\.50 USD on 2026-12-20T09:00:00\.000Z/);
   const state = JSON.parse(fs.readFileSync(`${queueFile}.alerts.json`, 'utf8'));
   assert.equal(state['reference:CAP-NO-ROW'].refund_amount, '-7.50');
   assert.equal(state['reference:CAP-NO-ROW'].refund_currency, 'USD');
@@ -990,6 +1022,41 @@ test('a refund that cannot be compared with the order price stays a support aler
     assert.equal(sent.length, 1, item.name);
     const latest = fs.readFileSync(queueFile, 'utf8').trim().split('\n').map((line) => JSON.parse(line)).at(-1);
     assert.equal(latest.status, 'DELIVERED', item.name);
+  }
+});
+
+test('a reversal or chargeback is auto-revoked even when its amount is less than the order price', async () => {
+  for (const [code, kind] of [['T1106', 'reversal'], ['T1201', 'chargeback']]) {
+    const queueFile = path.join(tempDir(), 'fulfillment_queue.log');
+    fs.writeFileSync(queueFile, JSON.stringify({
+      order_id: 'ORD-REV',
+      capture_id: 'CAP-REV',
+      status: 'DELIVERED',
+      amount: 19,
+      currency: 'USD',
+      timestamp: '2026-12-22T10:00:00.000Z'
+    }) + '\n');
+    const report = await reconcileRefundedAccess({
+      paypal: fakePaypal({
+        refunds: [{
+          refund_id: `${kind.toUpperCase()}-1`,
+          reference_id: 'CAP-REV',
+          amount: '-7.50',
+          currency: 'USD',
+          code
+        }]
+      }),
+      queueFile,
+      env: { RESEND_API_KEY: 're_test' },
+      fetchImpl: async () => {
+        throw new Error('a confirmed reversal or chargeback should be auto-revoked without an alert');
+      }
+    });
+    assert.equal(report.auto_revoked_count, 1, kind);
+    assert.equal(report.auto_revoked[0].kind, kind, kind);
+    assert.equal(report.live_access_count, 0, kind);
+    const latest = fs.readFileSync(queueFile, 'utf8').trim().split('\n').map((line) => JSON.parse(line)).at(-1);
+    assert.equal(latest.status, 'REFUNDED', kind);
   }
 });
 

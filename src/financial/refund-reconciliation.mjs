@@ -22,6 +22,11 @@ import { isRevokedRecord } from './access-revocation.mjs';
 
 // PayPal reporting transaction event codes: refund, reversal, chargeback.
 const REFUND_EVENT_CODES = new Set(['T1107', 'T1106', 'T1201']);
+const REFUND_EVENT_KIND = {
+  T1107: 'refund',
+  T1106: 'reversal',
+  T1201: 'chargeback'
+};
 
 /** Refund, reversal and chargeback rows from a PayPal transaction search. */
 export function extractPayPalRefundTransactions(response) {
@@ -39,7 +44,7 @@ export function extractPayPalRefundTransactions(response) {
     const amountValue = String(info.transaction_amount?.value ?? '').trim();
     const currency = String(info.transaction_amount?.currency_code ?? '').trim().toUpperCase();
     rows.push({
-      kind: 'refund',
+      kind: REFUND_EVENT_KIND[code] || 'refund',
       refund_id: info.transaction_id ? String(info.transaction_id) : null,
       reference_id: referenceId,
       created_at: info.transaction_initiation_date || null,
@@ -860,9 +865,14 @@ function isFullRefund(order) {
 
 function canAutoRevoke(order, openDisputeReferences) {
   if (!order.order_id) return false;
-  if (order.kind !== 'dispute') return isFullRefund(order);
-  return openDisputeReferences.has(order.order_id) ||
-    (Boolean(order.capture_id) && openDisputeReferences.has(order.capture_id));
+  if (order.kind === 'dispute') {
+    return openDisputeReferences.has(order.order_id) ||
+      (Boolean(order.capture_id) && openDisputeReferences.has(order.capture_id));
+  }
+  if (order.kind === 'refund') return isFullRefund(order);
+  // A reversal or chargeback has already taken the money back, so it is never
+  // held back by the partial-refund rule.
+  return true;
 }
 
 async function revokeConfirmedOrder(order, { queue, at }) {
@@ -1106,15 +1116,22 @@ async function sendLiveAccessAlert(orders, { env = process.env, fetchImpl = glob
     const refundCount = Array.isArray(order.refund_items) ? order.refund_items.length : 0;
     const detail = order.kind === 'dispute'
       ? `dispute ${order.dispute_id || '(unknown)'}${disputeInfo ? ` (${disputeInfo})` : ''}`
-      : `refund ${order.refund_id || '(unknown)'}${refundCount > 1 ? ` (1 of ${refundCount} refunds)` : ''}`;
+      : order.kind === 'reversal' || order.kind === 'chargeback'
+        ? `${order.kind} ${order.refund_id || '(unknown)'}`
+        : `refund ${order.refund_id || '(unknown)'}${refundCount > 1 ? ` (1 of ${refundCount} refunds)` : ''}`;
     const amount = order.refund_amount
       ? `; total refund amount ${order.refund_amount}${order.refund_currency ? ` ${order.refund_currency}` : ''}`
       : '';
+    const refundLines = refundCount > 1
+      ? (order.refund_items || []).map((item) =>
+          `  - refund ${item.key || '(unknown)'}: ${formatRefundCents(item.amount_cents)}${item.currency ? ` ${item.currency}` : ''}${item.created_at ? ` on ${item.created_at}` : ''}`
+        ).join('\n')
+      : '';
     const finding = alertFingerprint(order);
-    if (!order.order_id) {
-      return `No fulfillment_queue row matches ${detail}${amount} (reference ${order.reference_id || '(unknown)'}). Access may still be live. Finding: ${finding}.`;
-    }
-    return `Order ${order.order_id}${order.capture_id ? ` (capture ${order.capture_id})` : ''} is ${order.status || 'unknown'} after ${detail}${amount}. Finding: ${finding}.`;
+    const base = !order.order_id
+      ? `No fulfillment_queue row matches ${detail}${amount} (reference ${order.reference_id || '(unknown)'}). Access may still be live. Finding: ${finding}.`
+      : `Order ${order.order_id}${order.capture_id ? ` (capture ${order.capture_id})` : ''} is ${order.status || 'unknown'} after ${detail}${amount}. Finding: ${finding}.`;
+    return refundLines ? `${base}\n${refundLines}` : base;
   });
   const text = [
     `${reminder ? 'Reminder: the scheduled' : 'The scheduled'} PayPal reconciliation ${reminder ? 'still finds' : 'found'} ${count} refunded or disputed order${count === 1 ? '' : 's'} whose fulfillment_queue row is not REFUNDED. The buyer's /access/<token> link may still work.`,

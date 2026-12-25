@@ -38,7 +38,7 @@ function fakePaypal({ refunds = [], disputes = [] } = {}) {
         transaction_info: {
           transaction_id: refund.refund_id,
           transaction_status: 'S',
-          transaction_event_code: 'T1107',
+          transaction_event_code: refund.code || 'T1107',
           paypal_reference_id: refund.reference_id,
           transaction_initiation_date: refund.created_at || '2026-12-20T09:00:00.000Z',
           ...(refund.amount || refund.currency

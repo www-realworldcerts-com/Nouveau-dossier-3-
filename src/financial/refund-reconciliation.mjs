@@ -853,7 +853,6 @@ function orderPriceCents(amount) {
  * stays a support alert instead of falling back to auto-revoke.
  */
 function isFullRefund(order) {
-  if ((order.kind || 'refund') !== 'refund') return false;
   const priceCents = orderPriceCents(order.order_amount);
   const refundCents = parseRefundCents(order.refund_amount);
   if (priceCents === null || refundCents === null) return false;

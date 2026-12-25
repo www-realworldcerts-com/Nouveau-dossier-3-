@@ -161,6 +161,7 @@ function fileFulfillmentQueue(file) {
 const FILE_RUN_STATE_KEY = '__last_success_at';
 const FILE_WATCHDOG_ALERT_KEY = '__watchdog_alert_at';
 const FILE_SCAN_FAILURE_ALERT_KEY = '__scan_failure_alert_at';
+const FILE_SCAN_FAILURE_ALERT_PREFIX = '__scan_failure_alert_at:';
 const FILE_STATE_KEYS = new Set([FILE_RUN_STATE_KEY, FILE_WATCHDOG_ALERT_KEY, FILE_SCAN_FAILURE_ALERT_KEY]);
 
 const fileStamp = (raw, key) => (typeof raw[key] === 'string' ? raw[key] : null);
@@ -206,7 +207,7 @@ function fileAlertStateStore(file) {
       const raw = read();
       const entries = {};
       for (const [fingerprint, value] of Object.entries(raw)) {
-        if (FILE_STATE_KEYS.has(fingerprint)) continue;
+        if (FILE_STATE_KEYS.has(fingerprint) || fingerprint.startsWith(FILE_SCAN_FAILURE_ALERT_PREFIX)) continue;
         if (typeof value === 'string') {
           entries[fingerprint] = { last_event_at: value, updated_at: value, resolved_at: null };
         } else if (value && typeof value === 'object') {
@@ -220,8 +221,13 @@ function fileAlertStateStore(file) {
       }
       const lastSuccessAt = fileStamp(raw, FILE_RUN_STATE_KEY);
       const lastAlertAt = fileStamp(raw, FILE_WATCHDOG_ALERT_KEY);
-      const lastScanFailureAlertAt = fileStamp(raw, FILE_SCAN_FAILURE_ALERT_KEY);
-      return { entries, now: at.toISOString(), lastSuccessAt, lastAlertAt, lastScanFailureAlertAt };
+      const scanFailureAlertAt = {};
+      for (const [key, value] of Object.entries(raw)) {
+        if (key.startsWith(FILE_SCAN_FAILURE_ALERT_PREFIX) && typeof value === 'string') {
+          scanFailureAlertAt[key.slice(FILE_SCAN_FAILURE_ALERT_PREFIX.length)] = value;
+        }
+      }
+      return { entries, now: at.toISOString(), lastSuccessAt, lastAlertAt, scanFailureAlertAt };
     },
     async loadRunState(at = new Date()) {
       const raw = read();
@@ -262,14 +268,19 @@ function fileAlertStateStore(file) {
       raw[FILE_RUN_STATE_KEY] = at.toISOString();
       delete raw[FILE_WATCHDOG_ALERT_KEY];
       delete raw[FILE_SCAN_FAILURE_ALERT_KEY];
+      for (const key of Object.keys(raw)) {
+        if (key.startsWith(FILE_SCAN_FAILURE_ALERT_PREFIX)) delete raw[key];
+      }
       write(raw);
       return raw[FILE_RUN_STATE_KEY];
     },
     async saveWatchdogAlert(at = new Date()) {
       return saveAlertAt(FILE_WATCHDOG_ALERT_KEY, at);
     },
-    async saveScanFailureAlert(at = new Date()) {
-      return saveAlertAt(FILE_SCAN_FAILURE_ALERT_KEY, at);
+    async saveScanFailureAlert(sources, at = new Date()) {
+      const raw = read();
+      for (const source of sources) raw[`${FILE_SCAN_FAILURE_ALERT_PREFIX}${source}`] = at.toISOString();
+      write(raw);
     },
     async markResolved(fingerprint, at = new Date()) {
       const raw = read();
@@ -312,7 +323,7 @@ const CREATE_WATCHDOG_ALERT_TABLE = `CREATE TABLE IF NOT EXISTS refund_reconcili
   last_alert_at timestamptz NOT NULL
 )`;
 const RUN_JOB = 'refund_reconciliation';
-const RUN_SCAN_FAILURE_JOB = 'refund_reconciliation_scan_failure';
+const RUN_SCAN_FAILURE_JOB_PREFIX = 'refund_reconciliation_scan_failure:';
 const RUN_LOCK_KEY = 'refund_reconciliation_run';
 const RUN_WATCHDOG_LOCK_KEY = 'refund_reconciliation_watchdog';
 
@@ -391,12 +402,20 @@ function postgresAlertStateStore(pg) {
         ? new Date(runRow.last_success_at).toISOString()
         : null;
       const clockNow = runRow?.state_now || stateNow;
+      const scanResult = await query(
+        'SELECT job, last_alert_at FROM refund_reconciliation_watchdog WHERE job LIKE $1',
+        [`${RUN_SCAN_FAILURE_JOB_PREFIX}%`]
+      );
+      const scanFailureAlertAt = {};
+      for (const row of scanResult?.rows ?? []) {
+        scanFailureAlertAt[row.job.slice(RUN_SCAN_FAILURE_JOB_PREFIX.length)] = new Date(row.last_alert_at).toISOString();
+      }
       return {
         entries,
         now: clockNow ? new Date(clockNow).toISOString() : at.toISOString(),
         lastSuccessAt,
         lastAlertAt: await loadAlertTime(RUN_JOB),
-        lastScanFailureAlertAt: await loadAlertTime(RUN_SCAN_FAILURE_JOB)
+        scanFailureAlertAt
       };
     },
     async loadRunState(at = new Date()) {
@@ -472,8 +491,8 @@ function postgresAlertStateStore(pg) {
         [RUN_JOB]
       );
       await query(
-        'DELETE FROM refund_reconciliation_watchdog WHERE job IN ($1, $2)',
-        [RUN_JOB, RUN_SCAN_FAILURE_JOB]
+        'DELETE FROM refund_reconciliation_watchdog WHERE job = $1 OR job LIKE $2',
+        [RUN_JOB, `${RUN_SCAN_FAILURE_JOB_PREFIX}%`]
       );
       const stamp = result?.rows?.[0]?.last_success_at;
       return stamp ? new Date(stamp).toISOString() : null;
@@ -481,8 +500,10 @@ function postgresAlertStateStore(pg) {
     async saveWatchdogAlert() {
       return saveAlertTime(RUN_JOB);
     },
-    async saveScanFailureAlert() {
-      return saveAlertTime(RUN_SCAN_FAILURE_JOB);
+    async saveScanFailureAlert(sources) {
+      for (const source of sources) {
+        await saveAlertTime(`${RUN_SCAN_FAILURE_JOB_PREFIX}${source}`);
+      }
     },
     async markResolved(fingerprint) {
       await ensureTable();
@@ -751,8 +772,10 @@ async function sendRunHealthAlert(runHealth, { env = process.env, fetchImpl = gl
   return { to, ...result };
 }
 
+const scanFailureSources = (errors) => [...new Set(errors.map((item) => item.source))];
+
 async function sendScanFailureAlert(errors, { env = process.env, fetchImpl = globalThis.fetch } = {}) {
-  const sources = errors.map((item) => item.source).join(', ');
+  const sources = scanFailureSources(errors).join(', ');
   const subject = `ACTION REQUIRED: refund reconciliation scan failed (${sources})`;
   const lines = errors.map((item) => `${item.source}: ${item.error}`);
   const text = [
@@ -774,12 +797,17 @@ async function sendScanFailureAlert(errors, { env = process.env, fetchImpl = glo
 
 async function maybeSendScanFailureAlert(errors, { env, fetchImpl, store, at, loadedState }) {
   const nowMs = Date.parse(loadedState?.now || '') || at.getTime();
-  const lastAlertMs = Date.parse(loadedState?.lastScanFailureAlertAt || '');
-  if (store && Number.isFinite(lastAlertMs) && nowMs - lastAlertMs < alertCooldownMs(env)) {
-    return { ok: true, skipped: 'THROTTLED' };
+  const cooldownMs = alertCooldownMs(env);
+  const lastBySource = loadedState?.scanFailureAlertAt || {};
+  const due = errors.filter((item) => {
+    const lastMs = Date.parse(lastBySource[item.source] || '');
+    return !Number.isFinite(lastMs) || nowMs - lastMs >= cooldownMs;
+  });
+  if (!due.length) return { ok: true, skipped: 'THROTTLED' };
+  const result = await sendScanFailureAlert(due, { env, fetchImpl });
+  if (result.ok === true && store) {
+    await store.saveScanFailureAlert(scanFailureSources(due), at);
   }
-  const result = await sendScanFailureAlert(errors, { env, fetchImpl });
-  if (result.ok === true && store) await store.saveScanFailureAlert(at);
   return result;
 }
 

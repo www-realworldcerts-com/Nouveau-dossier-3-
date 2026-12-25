@@ -656,6 +656,7 @@ test('reconciliation revokes a confirmed refund in Postgres and confirms the row
       if (sql.startsWith('CREATE TABLE IF NOT EXISTS refund_reconciliation_runs')) return { rows: [] };
       if (sql.startsWith('CREATE TABLE IF NOT EXISTS refund_reconciliation_watchdog')) return { rows: [] };
       if (sql.startsWith('SELECT last_alert_at FROM refund_reconciliation_watchdog')) return { rows: [] };
+      if (sql.startsWith('SELECT job, last_alert_at FROM refund_reconciliation_watchdog WHERE job LIKE')) return { rows: [] };
       if (sql.startsWith('SELECT fingerprint, last_event_at')) return { rows: [] };
       if (sql.startsWith('SELECT last_success_at, now() AS state_now FROM refund_reconciliation_runs')) return { rows: [] };
       throw new Error(`unexpected query: ${sql}`);
@@ -697,6 +698,7 @@ test('a confirmed refund with an unconfirmed queue write stays a live-access fin
       if (sql.startsWith('CREATE TABLE IF NOT EXISTS refund_reconciliation_runs')) return { rows: [] };
       if (sql.startsWith('CREATE TABLE IF NOT EXISTS refund_reconciliation_watchdog')) return { rows: [] };
       if (sql.startsWith('SELECT last_alert_at FROM refund_reconciliation_watchdog')) return { rows: [] };
+      if (sql.startsWith('SELECT job, last_alert_at FROM refund_reconciliation_watchdog WHERE job LIKE')) return { rows: [] };
       if (sql.startsWith('SELECT fingerprint, last_event_at')) return { rows: [] };
       if (sql.startsWith('SELECT last_success_at, now() AS state_now FROM refund_reconciliation_runs')) return { rows: [] };
       throw new Error(`unexpected query: ${sql}`);
@@ -775,6 +777,7 @@ test('reconciliation creates a missing alert state table and throttles on the ne
       if (sql.startsWith('CREATE TABLE IF NOT EXISTS refund_reconciliation_runs')) return { rows: [] };
       if (sql.startsWith('CREATE TABLE IF NOT EXISTS refund_reconciliation_watchdog')) return { rows: [] };
       if (sql.startsWith('SELECT last_alert_at FROM refund_reconciliation_watchdog')) return { rows: [] };
+      if (sql.startsWith('SELECT job, last_alert_at FROM refund_reconciliation_watchdog WHERE job LIKE')) return { rows: [] };
       if (sql.startsWith('SELECT last_success_at, now() AS state_now FROM refund_reconciliation_runs')) return { rows: [] };
       if (sql.startsWith('INSERT INTO refund_reconciliation_runs')) return { rows: [] };
       if (sql.startsWith('DELETE FROM refund_reconciliation_watchdog')) return { rows: [] };
@@ -907,6 +910,7 @@ test('Postgres reminders use database time and stop when a finding is resolved',
       if (sql.startsWith('CREATE TABLE IF NOT EXISTS refund_reconciliation_runs')) return { rows: [] };
       if (sql.startsWith('CREATE TABLE IF NOT EXISTS refund_reconciliation_watchdog')) return { rows: [] };
       if (sql.startsWith('SELECT last_alert_at FROM refund_reconciliation_watchdog')) return { rows: [] };
+      if (sql.startsWith('SELECT job, last_alert_at FROM refund_reconciliation_watchdog WHERE job LIKE')) return { rows: [] };
       if (sql.startsWith('SELECT last_success_at, now() AS state_now FROM refund_reconciliation_runs')) return { rows: [] };
       if (sql.startsWith('INSERT INTO refund_reconciliation_runs')) return { rows: [] };
       if (sql.startsWith('DELETE FROM refund_reconciliation_watchdog')) return { rows: [] };
@@ -978,6 +982,7 @@ test('an unresolved Postgres finding reminds after it leaves the PayPal lookback
       if (sql.startsWith('CREATE TABLE IF NOT EXISTS refund_reconciliation_runs')) return { rows: [] };
       if (sql.startsWith('CREATE TABLE IF NOT EXISTS refund_reconciliation_watchdog')) return { rows: [] };
       if (sql.startsWith('SELECT last_alert_at FROM refund_reconciliation_watchdog')) return { rows: [] };
+      if (sql.startsWith('SELECT job, last_alert_at FROM refund_reconciliation_watchdog WHERE job LIKE')) return { rows: [] };
       if (sql.startsWith('SELECT last_success_at, now() AS state_now FROM refund_reconciliation_runs')) return { rows: [] };
       if (sql.startsWith('INSERT INTO refund_reconciliation_runs')) return { rows: [] };
       if (sql.startsWith('DELETE FROM refund_reconciliation_watchdog')) return { rows: [] };
@@ -1307,7 +1312,7 @@ test('a failed dispute detail is recorded without failing the scan', async () =>
   );
 });
 
-test('a failed PayPal scan source alerts support once per cooldown', async () => {
+test('a failed PayPal scan source alerts support once per source cooldown', async () => {
   const queueFile = path.join(tempDir(), 'fulfillment_queue.log');
   fs.writeFileSync(queueFile, '');
   const sent = [];
@@ -1319,43 +1324,42 @@ test('a failed PayPal scan source alerts support once per cooldown', async () =>
     });
   };
   const env = { RESEND_API_KEY: 're_test' };
-  const failedPaypal = {
+  const refundsOnly = {
     searchTransactions: async () => { throw new Error('reporting down'); },
     listDisputes: async () => ({ items: [] })
   };
+  const bothFail = {
+    searchTransactions: async () => { throw new Error('reporting down'); },
+    listDisputes: async () => { throw new Error('disputes down'); }
+  };
+  const run = (paypal, now) => reconcileRefundedAccess({ paypal, queueFile, env, fetchImpl, now: new Date(now) });
 
-  const first = await reconcileRefundedAccess({
-    paypal: failedPaypal,
-    queueFile,
-    env,
-    fetchImpl,
-    now: new Date('2026-12-22T10:05:00Z')
-  });
+  const first = await run(refundsOnly, '2026-12-22T10:05:00Z');
   assert.equal(first.errors[0].source, 'refunds');
   assert.equal(first.scan_error_alert.ok, true);
   assert.equal(sent.length, 1);
   assert.match(sent[0].subject, /ACTION REQUIRED: refund reconciliation scan failed \(refunds\)/);
   assert.match(sent[0].text, /reporting down/);
 
-  const repeat = await reconcileRefundedAccess({
-    paypal: failedPaypal,
-    queueFile,
-    env,
-    fetchImpl,
-    now: new Date('2026-12-22T11:05:00Z')
-  });
+  const repeat = await run(refundsOnly, '2026-12-22T10:15:00Z');
   assert.equal(repeat.scan_error_alert.skipped, 'THROTTLED');
   assert.equal(sent.length, 1, 'no second scan-failure email within the cooldown');
 
-  const nextDay = await reconcileRefundedAccess({
-    paypal: failedPaypal,
-    queueFile,
-    env,
-    fetchImpl,
-    now: new Date('2026-12-23T11:05:00Z')
-  });
+  const next = await run(bothFail, '2026-12-22T10:25:00Z');
+  assert.equal(next.scan_error_alert.ok, true);
+  assert.equal(sent.length, 2, 'the disputes failure is not suppressed by the refunds alert cooldown');
+  assert.match(sent[1].subject, /ACTION REQUIRED: refund reconciliation scan failed \(disputes\)/);
+  assert.match(sent[1].text, /disputes down/);
+  assert.doesNotMatch(sent[1].text, /reporting down/);
+
+  const throttled = await run(bothFail, '2026-12-22T10:35:00Z');
+  assert.equal(throttled.scan_error_alert.skipped, 'THROTTLED');
+  assert.equal(sent.length, 2, 'no email while both sources are in cooldown');
+
+  const nextDay = await run(refundsOnly, '2026-12-23T10:05:00Z');
   assert.equal(nextDay.scan_error_alert.ok, true);
-  assert.equal(sent.length, 2, 'a new scan failure emails again after the cooldown');
+  assert.equal(sent.length, 3, 'a new scan failure emails again after the cooldown');
+  assert.match(sent[2].subject, /ACTION REQUIRED: refund reconciliation scan failed \(refunds\)/);
 });
 
 test('a recovered scan clears the scan-failure alert without touching the watchdog alert', async () => {

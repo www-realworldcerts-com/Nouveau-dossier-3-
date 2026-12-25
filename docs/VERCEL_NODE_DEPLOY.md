@@ -354,14 +354,19 @@ report has `scan_error_alert`, and a failed alert exits `1` with
 `FINDING REFUND_RECONCILIATION_SCAN_ALERT_NOT_SENT [critical]`. A failed scan
 does not update `last_success_at`. Repeat failures within
 `REFUND_RECONCILIATION_ALERT_COOLDOWN_MS` (default 24 hours) do not send email;
-`scan_error_alert.skipped` is `'THROTTLED'`. The scan-failure alert time is
-stored separately from the watchdog alert time: in Postgres it is the
-`refund_reconciliation_scan_failure` row in `refund_reconciliation_watchdog`
-(migration 006), and in `<queue file>.alerts.json` it is
-`__scan_failure_alert_at`. A scan failure therefore does not mark the run as
-already alerted by the watchdog and does not suppress the stale-run watchdog
-email. A successful scan clears the scan-failure alert time, so a new failure
-can email again.
+`scan_error_alert.skipped` is `'THROTTLED'`. The cooldown is per source, so a
+failure of `refunds` does not suppress the alert for `disputes`, and the other
+way around. When one source is in cooldown and another source fails, the email
+lists only the sources that are not in cooldown. The alert times are stored
+separately from the watchdog alert time: in Postgres they are rows named
+`refund_reconciliation_scan_failure:<source>` (for example
+`refund_reconciliation_scan_failure:refunds`) in
+`refund_reconciliation_watchdog` (migration 006), and in
+`<queue file>.alerts.json` they are keys named
+`__scan_failure_alert_at:<source>`. A scan failure therefore does not mark the
+run as already alerted by the watchdog and does not suppress the stale-run
+watchdog email. A successful scan clears all scan-failure alert times, so a new
+failure can email again.
 
 The scan uses the shared retry policy in `paypalRequest` and adds no second
 retry. That policy retries an HTTP `429`, `500`, `502`, `503`, or `504`

@@ -289,7 +289,13 @@ to check revocation, for example when Postgres is selected but `DATABASE_URL`
 is missing or the query fails. It does not show the access page.
 
 A confirmed refund (`kind: refund`) or open dispute (`kind: dispute`) that
-matches a fulfillment queue row is revoked automatically: the job appends a row
+matches a fulfillment queue row is revoked automatically, with one exception
+for partial refunds: when the total refund for the order is less than the order
+price in the queue row (`amount` and `currency`), the job does not auto-revoke
+the order. It stays in `live_access` and triggers the support alert. The check
+uses the order price and the total refund only when both amounts are present
+and their currencies match; otherwise the job cannot compare them and keeps the
+normal auto-revoke rule. When the job revokes automatically, it appends a row
 with status `REFUNDED`, `access_revoked: true`, `revoked_by:
 refund_reconciliation`, `refund_id` for a refund or `dispute_id` for a dispute,
 `reason` (`paypal_refund` or `paypal_dispute`) and `revoked_at`, then reads the
@@ -309,7 +315,9 @@ RESOLVED`, `status: OTHER`, a missing status, or a `dispute_outcome` like
 `RESOLVED_SELLER_FAVOUR`, is not auto-revoked. It stays a live-access finding
 and a support alert, and the job does not write a `REFUNDED` queue row for it.
 Refund or dispute references with no queue row are not revoked automatically;
-they remain support alerts.
+they remain support alerts. Because the partial-refund check uses the saved
+refund total, a first partial refund stays a support alert and a later refund
+that brings the total to the order price can then be auto-revoked.
 
 The job stores the time of each successful scan (`last_success_at`) in
 `refund_reconciliation_runs` in Postgres (migration 004), or under
@@ -438,11 +446,17 @@ or dispute id and the status, plus the manual steps: set status `REFUNDED` and
 `refund_amount` and `refund_currency` as the total of all refund transactions
 for the order (PayPal shows refunds as negative values), so support can compare
 the total with the order price and tell a full refund from a partial one. One
-finding is reported per order even when it has several refunds. The saved
-finding keeps each counted refund transaction, so a refund that leaves the
-scan window still counts and a refund seen again in a later window is not
-added twice. The alert labels the summed value `total refund amount` and the
-CLI labels it `total refund`. For a dispute finding,
+finding is reported per order even when it has several refunds. When an order
+has more than one refund, the alert and CLI mark the refund id as one of the
+refunds, for example `refund REF-AMOUNT (1 of 2 refunds); total refund amount
+-25.50 USD` in the email and `refund REF-AMOUNT (1 of 2 refunds) — total
+refund -25.50 USD` in the CLI, so support does not read the total as the amount
+of the single refund id shown. The saved finding keeps each counted refund
+transaction in `refund_items`, so the item count gives the number of refunds, a
+refund that leaves the scan window still counts, and a refund seen again in a
+later window is not added twice. The
+alert labels the summed value `total refund amount` and the CLI labels it
+`total refund`. For a dispute finding,
 they include `dispute_status` and `dispute_outcome` from PayPal (for example
 `status RESOLVED, outcome RESOLVED_SELLER_FAVOUR`), so support can see why a
 closed or seller-won dispute was not auto-revoked. `--no-alert` reports the
@@ -467,10 +481,10 @@ runner clock. The reminder subject starts with `ACTION REQUIRED (REMINDER):`,
 the report has `alert.reminder: true`, and the CLI prints
 `support alert: reminder sent`. The job stores the finding details (order or
 reference, capture, status, refund or dispute id, dispute status and outcome,
-refund amount and currency) in `refund_reconciliation_state` (migration 005
-adds the finding columns, migration 007 adds `refund_amount` and
-`refund_currency`, and migration 008 adds `dispute_status` and
-`dispute_outcome`). An unresolved
+refund amount and currency, and `refund_items`) in `refund_reconciliation_state`
+(migration 005 adds the finding columns, migration 007 adds `refund_amount`
+and `refund_currency`, migration 008 adds `dispute_status` and
+`dispute_outcome`, and migration 009 adds `refund_items`). An unresolved
 finding stays in state after its refund or dispute leaves the PayPal lookback
 window. Each run checks its current fulfillment queue row, and reminders
 continue on the cooldown until someone marks the finding resolved or the queue

@@ -194,10 +194,10 @@ test('reconcile-refunds shows the total refund amount and currency in the findin
   const run = await runCli(['--queue', file], cliEnv(stub.baseUrl));
 
   assert.equal(run.status, 2, run.stderr);
-  assert.ok(run.stdout.includes('reference CAP-NO-ROW — NO_QUEUE_ROW — refund REF-AMOUNT — total refund -25.50 USD'), run.stdout);
+  assert.ok(run.stdout.includes('reference CAP-NO-ROW — NO_QUEUE_ROW — refund REF-AMOUNT (1 of 2 refunds) — total refund -25.50 USD'), run.stdout);
   const emails = stub.requests.filter((request) => request.path === '/resend/emails');
   assert.equal(emails.length, 1);
-  assert.match(emails[0].body.text, /refund REF-AMOUNT; total refund amount -25\.50 USD/);
+  assert.match(emails[0].body.text, /refund REF-AMOUNT \(1 of 2 refunds\); total refund amount -25\.50 USD/);
 });
 
 test('reconcile-refunds exits 1 when the support alert cannot be sent', async (t) => {

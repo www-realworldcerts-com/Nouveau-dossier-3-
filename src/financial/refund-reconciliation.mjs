@@ -819,6 +819,8 @@ export function findRefundedOrdersWithLiveAccess({ references = [], entries = []
       dispute_outcome: first.dispute_outcome || null,
       refund_items: refundItems,
       ...totalRefundAmount(refundItems),
+      order_amount: group.entry?.amount ?? null,
+      order_currency: group.entry?.currency ?? null,
       event_at: group.entry?.timestamp || first.created_at || null
     };
   });
@@ -829,9 +831,28 @@ export function findRefundedOrdersWithLiveAccess({ references = [], entries = []
   };
 }
 
+function orderPriceCents(amount) {
+  if (amount === null || amount === undefined || amount === '') return null;
+  const value = Number(amount);
+  if (!Number.isFinite(value) || value <= 0) return null;
+  return Math.round(value * 100);
+}
+
+/** True only when the total refund and the order price are comparable and the refund is smaller. */
+function isPartialRefund(order) {
+  if ((order.kind || 'refund') !== 'refund') return false;
+  const priceCents = orderPriceCents(order.order_amount);
+  const refundCents = parseRefundCents(order.refund_amount);
+  if (priceCents === null || refundCents === null) return false;
+  const orderCurrency = String(order.order_currency ?? '').trim().toUpperCase();
+  const refundCurrency = String(order.refund_currency ?? '').trim().toUpperCase();
+  if (orderCurrency && refundCurrency && orderCurrency !== refundCurrency) return false;
+  return Math.abs(refundCents) < priceCents;
+}
+
 function canAutoRevoke(order, openDisputeReferences) {
   if (!order.order_id) return false;
-  if (order.kind !== 'dispute') return true;
+  if (order.kind !== 'dispute') return !isPartialRefund(order);
   return openDisputeReferences.has(order.order_id) ||
     (Boolean(order.capture_id) && openDisputeReferences.has(order.capture_id));
 }
@@ -1074,9 +1095,10 @@ async function sendLiveAccessAlert(orders, { env = process.env, fetchImpl = glob
           order.dispute_outcome ? `outcome ${order.dispute_outcome}` : null
         ].filter(Boolean).join(', ')
       : '';
+    const refundCount = Array.isArray(order.refund_items) ? order.refund_items.length : 0;
     const detail = order.kind === 'dispute'
       ? `dispute ${order.dispute_id || '(unknown)'}${disputeInfo ? ` (${disputeInfo})` : ''}`
-      : `refund ${order.refund_id || '(unknown)'}`;
+      : `refund ${order.refund_id || '(unknown)'}${refundCount > 1 ? ` (1 of ${refundCount} refunds)` : ''}`;
     const amount = order.refund_amount
       ? `; total refund amount ${order.refund_amount}${order.refund_currency ? ` ${order.refund_currency}` : ''}`
       : '';
@@ -1374,6 +1396,14 @@ export async function reconcileRefundedAccess({
       entries: queueEntries
     });
 
+    // Merge saved refunds before the auto-revoke check so several partial refunds
+    // across scan windows count against the order price as one total.
+    const foundEntries = found.live_access.map((order) => {
+      const merged = mergeStoredRefundFinding(order, alertState?.entries?.[alertFingerprint(order)]);
+      return merged ?? { order, changed: false };
+    });
+    const foundLive = foundEntries.map((entry) => entry.order);
+
     const autoRevoked = [];
     const autoRevokeFailures = [];
     const revokedFindings = new Set();
@@ -1381,7 +1411,7 @@ export async function reconcileRefundedAccess({
       loaded.disputes.filter((row) => row.dispute_open).map((row) => row.reference_id)
     );
     const revocable = queue
-      ? found.live_access.filter((order) => canAutoRevoke(order, openDisputeReferences))
+      ? foundLive.filter((order) => canAutoRevoke(order, openDisputeReferences))
       : [];
     for (const order of revocable) {
       const result = await revokeConfirmedOrder(order, { queue, at: clockAt });
@@ -1407,14 +1437,9 @@ export async function reconcileRefundedAccess({
         });
       }
     }
-    const currentLive = found.live_access.filter((order) => !revokedFindings.has(alertFingerprint(order)));
-    const refundUpdates = [];
-    const currentWithHistory = currentLive.map((order) => {
-      const merged = mergeStoredRefundFinding(order, alertState?.entries?.[alertFingerprint(order)]);
-      if (!merged) return order;
-      if (merged.changed) refundUpdates.push(merged.order);
-      return merged.order;
-    });
+    const currentEntries = foundEntries.filter((entry) => !revokedFindings.has(alertFingerprint(entry.order)));
+    const currentWithHistory = currentEntries.map((entry) => entry.order);
+    const refundUpdates = currentEntries.filter((entry) => entry.changed).map((entry) => entry.order);
     if (alertSupport && alertStateStore && refundUpdates.length) {
       await alertStateStore.updateDetails(refundUpdates);
     }

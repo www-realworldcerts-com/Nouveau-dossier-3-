@@ -177,7 +177,9 @@ async function main() {
             ].filter(Boolean).join(', ')
           : '';
         const dispute = order.kind === 'dispute' && disputeInfo ? ` (${disputeInfo})` : '';
-        console.log(`    ${subject} — ${order.status || 'unknown'} — ${order.kind} ${order.refund_id || order.dispute_id || ''}${dispute}${amount}`.trim());
+        const refundCount = Array.isArray(order.refund_items) ? order.refund_items.length : 0;
+        const refundOf = order.kind !== 'dispute' && refundCount > 1 ? ` (1 of ${refundCount} refunds)` : '';
+        console.log(`    ${subject} — ${order.status || 'unknown'} — ${order.kind} ${order.refund_id || order.dispute_id || ''}${refundOf}${dispute}${amount}`.trim());
       }
       if (report.alert) {
         const status = report.alert.skipped === 'THROTTLED'

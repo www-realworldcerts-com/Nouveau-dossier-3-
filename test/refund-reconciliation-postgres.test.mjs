@@ -110,8 +110,15 @@ function emailCapture() {
   };
 }
 
-async function insertQueueRow(db, { orderId, captureId, status = 'DELIVERED' }) {
-  const payload = { order_id: orderId, capture_id: captureId, status, timestamp: '2026-12-20T09:00:00.000Z' };
+async function insertQueueRow(db, { orderId, captureId, status = 'DELIVERED', amount = null, currency = null }) {
+  const payload = {
+    order_id: orderId,
+    capture_id: captureId,
+    status,
+    timestamp: '2026-12-20T09:00:00.000Z',
+    ...(amount !== null ? { amount } : {}),
+    ...(currency !== null ? { currency } : {})
+  };
   await db.query(
     `INSERT INTO fulfillment_queue (order_id, capture_id, status, payload)
      VALUES ($1, $2, $3, $4::jsonb)
@@ -224,7 +231,7 @@ test('Postgres stores refund amount and currency on an unresolved finding and sh
   assert.equal(report.live_access_count, 1);
   assert.equal(report.alert.ok, true);
   assert.equal(sent.length, 1);
-  assert.match(sent[0].text, /refund REF-AMOUNT; total refund amount -12\.00 EUR/);
+  assert.match(sent[0].text, /refund REF-AMOUNT \(1 of 2 refunds\); total refund amount -12\.00 EUR/);
   const row = (await db.query(
     `SELECT refund_amount, refund_currency, refund_items FROM refund_reconciliation_state
      WHERE fingerprint = 'reference:CAP-AMOUNT'`
@@ -268,7 +275,7 @@ test('Postgres carries saved refunds forward across scan windows without double 
   });
   assert.equal(second.live_access[0].refund_amount, '-25.50');
   assert.equal(sent.length, 2);
-  assert.match(sent[1].text, /total refund amount -25\.50 USD/);
+  assert.match(sent[1].text, /refund REF-PG-NEW \(1 of 2 refunds\); total refund amount -25\.50 USD/);
   let row = (await db.query(
     `SELECT refund_amount, refund_currency, refund_items FROM refund_reconciliation_state
      WHERE fingerprint = 'reference:CAP-PG-WINDOW'`
@@ -284,6 +291,8 @@ test('Postgres carries saved refunds forward across scan windows without double 
     fetchImpl
   });
   assert.equal(third.live_access[0].refund_amount, '-25.50', 'an overlapping window does not count a refund twice');
+  assert.equal(third.live_access[0].refund_id, 'REF-PG-OLD');
+  assert.equal(third.live_access[0].refund_items.length, 2);
   row = (await db.query(
     `SELECT refund_amount, refund_items FROM refund_reconciliation_state
      WHERE fingerprint = 'reference:CAP-PG-WINDOW'`
@@ -360,6 +369,44 @@ test('Postgres auto-revoke marks a matched dispute REFUNDED and the read-back bl
   assert.equal(row.payload.reason, 'paypal_dispute');
   assert.ok(row.payload.revoked_at);
   assert.equal(await isOrderRevoked('ORD-DISPUTE', { env, client }), true);
+});
+
+test('Postgres does not auto-revoke a partial refund and keeps it as a live-access finding', async (t) => {
+  const { db, client } = await openMigratedDb(t);
+  await insertQueueRow(db, {
+    orderId: 'ORD-PARTIAL',
+    captureId: 'CAP-PARTIAL',
+    amount: 19,
+    currency: 'USD'
+  });
+  const { sent, fetchImpl } = emailCapture();
+
+  const report = await reconcileRefundedAccess({
+    paypal: fakePaypal({
+      refunds: [{
+        refund_id: 'REF-PARTIAL',
+        reference_id: 'CAP-PARTIAL',
+        amount: '-7.50',
+        currency: 'USD'
+      }]
+    }),
+    env,
+    client,
+    fetchImpl
+  });
+  assert.equal(report.auto_revoked_count, 0);
+  assert.equal(report.auto_revoke_failed_count, 0);
+  assert.equal(report.live_access_count, 1);
+  assert.equal(report.live_access[0].refund_amount, '-7.50');
+  assert.equal(report.live_access[0].refund_currency, 'USD');
+  assert.equal(report.alert.ok, true);
+  assert.equal(sent.length, 1);
+  assert.match(sent[0].text, /total refund amount -7\.50 USD/);
+  const row = (await db.query(
+    `SELECT status, payload FROM fulfillment_queue WHERE order_id = 'ORD-PARTIAL'`
+  )).rows[0];
+  assert.equal(row.status, 'DELIVERED');
+  assert.equal(row.payload.access_revoked, undefined);
 });
 
 test('Postgres does not auto-revoke a closed or seller-won dispute', async (t) => {

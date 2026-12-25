@@ -326,10 +326,11 @@ test('refund amount and currency stay in saved findings and reminder alerts', as
   assert.equal(first.live_access_count, 1);
   assert.equal(first.live_access[0].refund_amount, '-7.50');
   assert.equal(first.live_access[0].refund_currency, 'USD');
-  assert.match(sent[0].text, /refund REF-PARTIAL; total refund amount -7\.50 USD/);
+  assert.match(sent[0].text, /refund REF-PARTIAL \(1 of 2 refunds\); total refund amount -7\.50 USD/);
   const state = JSON.parse(fs.readFileSync(`${queueFile}.alerts.json`, 'utf8'));
   assert.equal(state['reference:CAP-NO-ROW'].refund_amount, '-7.50');
   assert.equal(state['reference:CAP-NO-ROW'].refund_currency, 'USD');
+  assert.equal(state['reference:CAP-NO-ROW'].refund_items.length, 2);
 
   const reminder = await reconcileRefundedAccess({
     ...base,
@@ -338,7 +339,7 @@ test('refund amount and currency stay in saved findings and reminder alerts', as
   });
   assert.equal(reminder.alert.reminder, true);
   assert.equal(sent.length, 2);
-  assert.match(sent[1].text, /refund REF-PARTIAL; total refund amount -7\.50 USD/);
+  assert.match(sent[1].text, /refund REF-PARTIAL \(1 of 2 refunds\); total refund amount -7\.50 USD/);
 });
 
 test('a saved refund total carries forward across scan windows without double counting', async () => {
@@ -392,7 +393,7 @@ test('a saved refund total carries forward across scan windows without double co
   assert.equal(second.live_access[0].refund_amount, '-25.50');
   assert.equal(second.live_access[0].refund_currency, 'USD');
   assert.equal(sent.length, 2);
-  assert.match(sent[1].text, /total refund amount -25\.50 USD/);
+  assert.match(sent[1].text, /refund REF-NEW \(1 of 2 refunds\); total refund amount -25\.50 USD/);
   let state = JSON.parse(fs.readFileSync(`${queueFile}.alerts.json`, 'utf8'));
   assert.equal(state['reference:CAP-WINDOW'].refund_amount, '-25.50');
   assert.equal(state['reference:CAP-WINDOW'].refund_items.length, 2);
@@ -404,7 +405,7 @@ test('a saved refund total carries forward across scan windows without double co
   });
   assert.equal(third.live_access[0].refund_amount, '-25.50', 'an overlapping window does not count a refund twice');
   assert.equal(sent.length, 3);
-  assert.match(sent[2].text, /total refund amount -25\.50 USD/);
+  assert.match(sent[2].text, /refund REF-OLD \(1 of 2 refunds\); total refund amount -25\.50 USD/);
   state = JSON.parse(fs.readFileSync(`${queueFile}.alerts.json`, 'utf8'));
   assert.equal(state['reference:CAP-WINDOW'].refund_amount, '-25.50');
   assert.equal(state['reference:CAP-WINDOW'].refund_items.length, 2);
@@ -701,6 +702,143 @@ test('confirmed refunds are revoked automatically and the queue row is read back
   assert.equal(latest.access_revoked, true);
   assert.equal(latest.revoked_by, 'refund_reconciliation');
   assert.equal(latest.refund_id, 'REF-AUTO');
+});
+
+test('a partial refund is not auto-revoked and a full refund is', async () => {
+  const sent = [];
+  const fetchImpl = async (url, init) => {
+    sent.push(JSON.parse(init.body));
+    return new Response(JSON.stringify({ id: `email-${sent.length}` }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' }
+    });
+  };
+  const readLatest = (queueFile) => fs.readFileSync(queueFile, 'utf8')
+    .trim().split('\n').map((line) => JSON.parse(line)).at(-1);
+
+  const partialFile = path.join(tempDir(), 'fulfillment_queue.log');
+  fs.writeFileSync(partialFile, JSON.stringify({
+    order_id: 'ORD-PARTIAL',
+    capture_id: 'CAP-PARTIAL',
+    status: 'DELIVERED',
+    amount: 19,
+    currency: 'USD',
+    timestamp: '2026-12-22T10:00:00.000Z'
+  }) + '\n');
+  const partial = await reconcileRefundedAccess({
+    paypal: fakePaypal({
+      refunds: [{
+        kind: 'refund',
+        refund_id: 'REF-PARTIAL',
+        reference_id: 'CAP-PARTIAL',
+        amount: '-7.50',
+        currency: 'USD'
+      }]
+    }),
+    queueFile: partialFile,
+    env: { RESEND_API_KEY: 're_test' },
+    fetchImpl
+  });
+  assert.equal(partial.auto_revoked_count, 0);
+  assert.equal(partial.live_access_count, 1);
+  assert.equal(partial.live_access[0].refund_amount, '-7.50');
+  assert.equal(partial.alert.ok, true);
+  assert.equal(sent.length, 1);
+  assert.match(sent[0].text, /total refund amount -7\.50 USD/);
+  assert.equal(readLatest(partialFile).status, 'DELIVERED');
+
+  const fullFile = path.join(tempDir(), 'fulfillment_queue.log');
+  fs.writeFileSync(fullFile, JSON.stringify({
+    order_id: 'ORD-FULL',
+    capture_id: 'CAP-FULL',
+    status: 'DELIVERED',
+    amount: 19,
+    currency: 'USD',
+    timestamp: '2026-12-22T10:00:00.000Z'
+  }) + '\n');
+  const full = await reconcileRefundedAccess({
+    paypal: fakePaypal({
+      refunds: [{
+        kind: 'refund',
+        refund_id: 'REF-FULL',
+        reference_id: 'CAP-FULL',
+        amount: '-19.00',
+        currency: 'USD'
+      }]
+    }),
+    queueFile: fullFile,
+    env: { RESEND_API_KEY: 're_test' },
+    fetchImpl
+  });
+  assert.equal(full.auto_revoked_count, 1);
+  assert.equal(full.live_access_count, 0);
+  assert.equal(readLatest(fullFile).status, 'REFUNDED');
+});
+
+test('two partial refunds in different windows auto-revoke only when their total reaches the order price', async () => {
+  const queueFile = path.join(tempDir(), 'fulfillment_queue.log');
+  fs.writeFileSync(queueFile, JSON.stringify({
+    order_id: 'ORD-WINDOW-PRICE',
+    capture_id: 'CAP-WINDOW-PRICE',
+    status: 'DELIVERED',
+    amount: 25.50,
+    currency: 'USD',
+    timestamp: '2026-09-25T10:00:00.000Z'
+  }) + '\n');
+  const sent = [];
+  const base = {
+    queueFile,
+    env: {
+      RESEND_API_KEY: 're_test',
+      REFUND_RECONCILIATION_MISSED_RUN_MS: String(10 * 365 * 86400000)
+    },
+    fetchImpl: async (url, init) => {
+      sent.push(JSON.parse(init.body));
+      return new Response(JSON.stringify({ id: `email-${sent.length}` }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      });
+    }
+  };
+
+  const first = await reconcileRefundedAccess({
+    ...base,
+    paypal: fakePaypal({
+      refunds: [{
+        kind: 'refund',
+        refund_id: 'REF-PART-1',
+        reference_id: 'CAP-WINDOW-PRICE',
+        amount: '-19.00',
+        currency: 'USD',
+        created_at: '2026-09-25T10:00:00.000Z'
+      }]
+    }),
+    now: new Date('2026-10-01T10:05:00.000Z')
+  });
+  assert.equal(first.auto_revoked_count, 0, '19.00 is less than the 25.50 order price');
+  assert.equal(first.live_access_count, 1);
+  assert.equal(first.live_access[0].refund_amount, '-19.00');
+  assert.equal(sent.length, 1);
+
+  const second = await reconcileRefundedAccess({
+    ...base,
+    paypal: fakePaypal({
+      refunds: [{
+        kind: 'refund',
+        refund_id: 'REF-PART-2',
+        reference_id: 'CAP-WINDOW-PRICE',
+        amount: '-6.50',
+        currency: 'USD',
+        created_at: '2026-12-02T10:00:00.000Z'
+      }]
+    }),
+    now: new Date('2026-12-05T10:05:00.000Z')
+  });
+  assert.equal(second.auto_revoked_count, 1, 'the saved and current refunds total the order price');
+  assert.equal(second.live_access_count, 0);
+  const latest = fs.readFileSync(queueFile, 'utf8').trim().split('\n').map((line) => JSON.parse(line)).at(-1);
+  assert.equal(latest.status, 'REFUNDED');
+  assert.equal(latest.refund_id, 'REF-PART-2');
 });
 
 test('the real /access route returns 410 after refund revocation and 503 when the lookup cannot run', async () => {

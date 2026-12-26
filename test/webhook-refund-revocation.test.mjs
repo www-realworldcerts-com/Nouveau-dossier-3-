@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -24,6 +25,22 @@ process.env.UNMATCHED_REVERSAL_LOG = path.join(dir, 'unmatched-reversals.ndjson'
 delete process.env.DATABASE_URL;
 
 test.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+function claimPathFor(eventId) {
+  const hash = crypto.createHash('sha256').update(eventId).digest('hex');
+  return path.join(`${queueFile}.webhook-events.claims`, `${hash}.claim`);
+}
+
+function writeStaleClaim(eventId, owner = 'stopped-process') {
+  const claimFile = claimPathFor(eventId);
+  fs.mkdirSync(path.dirname(claimFile), { recursive: true });
+  fs.writeFileSync(claimFile, JSON.stringify({
+    event_id: eventId,
+    owner,
+    claimed_at: new Date(Date.now() - 60 * 60 * 1000).toISOString()
+  }));
+  return claimFile;
+}
 
 function jsonResponse(body, status = 200) {
   return {
@@ -391,6 +408,483 @@ test('a repeated refund or dispute webhook reuses the saved event ID and does no
   const saved = JSON.parse(fs.readFileSync(`${queueFile}.webhook-events.json`, 'utf8'));
   assert.equal(saved['WH-EVENT-REFUND-1'].outcome, 'REVOKED');
   assert.equal(saved['WH-EVENT-DISPUTE-1'].outcome, 'ORDER_NOT_FOUND');
+});
+
+test('concurrent refund and dispute webhooks claim the event once and only one acts', async () => {
+  fs.writeFileSync(queueFile, JSON.stringify({
+    order_id: 'ORDER-WH-RACE-1',
+    capture_id: 'CAP-WH-RACE-1',
+    status: 'DELIVERED'
+  }) + '\n');
+  const sentEmails = [];
+  let emailRequests = 0;
+  const fetchImpl = async (url, init) => {
+    if (!String(url).includes('api.resend.com')) throw new Error(`unexpected fetch: ${url}`);
+    emailRequests += 1;
+    sentEmails.push(JSON.parse(init.body));
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    return new Response(JSON.stringify({ id: `email-${sentEmails.length}` }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' }
+    });
+  };
+  const env = {
+    RESEND_API_KEY: 're_test_webhook',
+    FULFILLMENT_SUPPORT_EMAIL: 'support@realworldcerts.com'
+  };
+  const refundEvent = {
+    id: 'WH-EVENT-RACE-REFUND-1',
+    event_type: 'PAYMENT.CAPTURE.REFUNDED',
+    resource: {
+      id: 'REFUND-RACE-1',
+      links: [{ rel: 'up', href: 'https://api.paypal.com/v2/payments/captures/CAP-WH-RACE-1' }]
+    }
+  };
+
+  const refundResults = await Promise.all([
+    processPayPalRevocationEvent(refundEvent, { env, queueFile, fetchImpl, now: new Date('2026-12-22T11:00:00.000Z') }),
+    processPayPalRevocationEvent(refundEvent, { env, queueFile, fetchImpl, now: new Date('2026-12-22T11:00:00.001Z') })
+  ]);
+  assert.equal(refundResults.filter((result) => result.reason === 'REVOKED').length, 1);
+  assert.equal(refundResults.filter((result) => result.deduped === true).length, 1);
+  const refundRows = fs.readFileSync(queueFile, 'utf8').trim().split('\n')
+    .map((line) => JSON.parse(line))
+    .filter((row) => row.order_id === 'ORDER-WH-RACE-1' && row.status === 'REFUNDED');
+  assert.equal(refundRows.length, 1, 'only one concurrent webhook revokes the order');
+  assert.equal(emailRequests, 0);
+
+  const disputeEvent = {
+    id: 'WH-EVENT-RACE-DISPUTE-1',
+    event_type: 'CUSTOMER.DISPUTE.CREATED',
+    resource: {
+      dispute_id: 'PP-D-RACE-1',
+      disputed_transactions: [{ seller_transaction_id: 'CAP-WH-RACE-UNKNOWN' }]
+    }
+  };
+  const disputeResults = await Promise.all([
+    processPayPalRevocationEvent(disputeEvent, { env, queueFile, fetchImpl, now: new Date('2026-12-22T11:05:00.000Z') }),
+    processPayPalRevocationEvent(disputeEvent, { env, queueFile, fetchImpl, now: new Date('2026-12-22T11:05:00.001Z') })
+  ]);
+  assert.equal(disputeResults.filter((result) => result.alert?.ok === true).length, 1);
+  const skipped = disputeResults.find((result) => result.deduped === true);
+  assert.equal(skipped?.reason, 'ALREADY_PROCESSED');
+  assert.equal(skipped?.saved_outcome, 'PROCESSING');
+  assert.equal(sentEmails.length, 1, 'only one concurrent webhook sends the alert email');
+  assert.equal(emailRequests, 1);
+});
+
+test('a failed alert releases the event claim so a retry can send it', async () => {
+  const env = {
+    RESEND_API_KEY: 're_test_webhook',
+    FULFILLMENT_SUPPORT_EMAIL: 'support@realworldcerts.com'
+  };
+  let emailRequests = 0;
+  const fetchImpl = async (url) => {
+    if (!String(url).includes('api.resend.com')) throw new Error(`unexpected fetch: ${url}`);
+    emailRequests += 1;
+    if (emailRequests === 1) {
+      return new Response(JSON.stringify({ message: 'temporary failure' }), {
+        status: 500,
+        headers: { 'content-type': 'application/json' }
+      });
+    }
+    return new Response(JSON.stringify({ id: 'email-retry-ok' }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' }
+    });
+  };
+  const event = {
+    id: 'WH-EVENT-RETRY-ALERT-1',
+    event_type: 'PAYMENT.CAPTURE.REFUNDED',
+    resource: {
+      id: 'REFUND-RETRY-ALERT-1',
+      links: [{ rel: 'up', href: 'https://api.paypal.com/v2/payments/captures/CAP-WH-RETRY-ALERT-UNKNOWN' }]
+    }
+  };
+
+  const first = await processPayPalRevocationEvent(event, { env, queueFile, fetchImpl });
+  assert.equal(first.alert.ok, false);
+  const retry = await processPayPalRevocationEvent(event, { env, queueFile, fetchImpl });
+  assert.equal(retry.reason, 'ORDER_NOT_FOUND');
+  assert.equal(retry.alert.ok, true);
+  const repeat = await processPayPalRevocationEvent(event, { env, queueFile, fetchImpl });
+  assert.equal(repeat.deduped, true);
+  assert.equal(repeat.saved_outcome, 'ORDER_NOT_FOUND');
+  assert.equal(emailRequests, 2, 'the failed alert is retried once and the saved event is then skipped');
+});
+
+test('an expired PROCESSING claim left by a stopped process is recovered so the retry can revoke', async () => {
+  fs.writeFileSync(queueFile, JSON.stringify({
+    order_id: 'ORDER-WH-EXPIRE-1',
+    capture_id: 'CAP-WH-EXPIRE-1',
+    status: 'DELIVERED'
+  }) + '\n');
+  const event = {
+    id: 'WH-EVENT-EXPIRE-1',
+    event_type: 'PAYMENT.CAPTURE.REFUNDED',
+    resource: {
+      id: 'REFUND-EXPIRE-1',
+      links: [{ rel: 'up', href: 'https://api.paypal.com/v2/payments/captures/CAP-WH-EXPIRE-1' }]
+    }
+  };
+  const claimFile = writeStaleClaim('refund:REFUND-EXPIRE-1');
+  const env = {
+    PAYPAL_WEBHOOK_EVENT_CLAIM_TTL_MS: '1000',
+    RESEND_API_KEY: 're_test_webhook',
+    FULFILLMENT_SUPPORT_EMAIL: 'support@realworldcerts.com'
+  };
+
+  const result = await processPayPalRevocationEvent(event, {
+    env,
+    queueFile,
+    fetchImpl: async () => { throw new Error('a successful revocation sends no email'); }
+  });
+
+  assert.equal(result.reason, 'REVOKED');
+  assert.equal(result.deduped, undefined);
+  assert.equal(await isOrderRevoked('ORDER-WH-EXPIRE-1', { env: {}, queueFile }), true);
+  assert.equal(fs.existsSync(claimFile), false, 'the recovered claim is removed after completion');
+  const saved = JSON.parse(fs.readFileSync(`${queueFile}.webhook-events.json`, 'utf8'));
+  assert.equal(saved[event.id].outcome, 'REVOKED');
+});
+
+test('concurrent webhooks racing to recover an expired claim let only one act', async () => {
+  const event = {
+    id: 'WH-EVENT-EXPIRE-RACE-1',
+    event_type: 'CUSTOMER.DISPUTE.CREATED',
+    resource: {
+      dispute_id: 'PP-D-EXPIRE-RACE-1',
+      disputed_transactions: [{ seller_transaction_id: 'CAP-WH-EXPIRE-RACE-UNKNOWN' }]
+    }
+  };
+  const claimFile = writeStaleClaim('dispute:PP-D-EXPIRE-RACE-1');
+  const sentEmails = [];
+  const env = {
+    PAYPAL_WEBHOOK_EVENT_CLAIM_TTL_MS: '1000',
+    RESEND_API_KEY: 're_test_webhook',
+    FULFILLMENT_SUPPORT_EMAIL: 'support@realworldcerts.com'
+  };
+  const fetchImpl = async (url, init) => {
+    if (!String(url).includes('api.resend.com')) throw new Error(`unexpected fetch: ${url}`);
+    sentEmails.push(JSON.parse(init.body));
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    return new Response(JSON.stringify({ id: `email-${sentEmails.length}` }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' }
+    });
+  };
+
+  const results = await Promise.all([
+    processPayPalRevocationEvent(event, { env, queueFile, fetchImpl }),
+    processPayPalRevocationEvent(event, { env, queueFile, fetchImpl })
+  ]);
+
+  assert.equal(results.filter((result) => result.alert?.ok === true).length, 1);
+  const skipped = results.find((result) => result.deduped === true);
+  assert.equal(skipped?.reason, 'ALREADY_PROCESSED');
+  assert.equal(skipped?.saved_outcome, 'PROCESSING');
+  assert.equal(sentEmails.length, 1, 'only one webhook recovering the expired claim sends the alert');
+  assert.equal(fs.existsSync(claimFile), false);
+});
+
+test('an old request cannot complete a newer claim after recovery', async () => {
+  const event = {
+    id: 'WH-EVENT-OWNER-COMPLETE-1',
+    event_type: 'PAYMENT.CAPTURE.REFUNDED',
+    resource: {
+      id: 'REFUND-OWNER-COMPLETE-1',
+      links: [{ rel: 'up', href: 'https://api.paypal.com/v2/payments/captures/CAP-WH-OWNER-COMPLETE-1' }]
+    }
+  };
+  const env = {
+    RESEND_API_KEY: 're_test_webhook',
+    FULFILLMENT_SUPPORT_EMAIL: 'support@realworldcerts.com'
+  };
+  let emailRequests = 0;
+  let markFirstAlertStarted;
+  const firstAlertStarted = new Promise((resolve) => { markFirstAlertStarted = resolve; });
+  let releaseFirstAlert;
+  const firstAlertGate = new Promise((resolve) => { releaseFirstAlert = resolve; });
+  const fetchImpl = async (url) => {
+    if (!String(url).includes('api.resend.com')) throw new Error(`unexpected fetch: ${url}`);
+    emailRequests += 1;
+    if (emailRequests === 1) {
+      markFirstAlertStarted();
+      await firstAlertGate;
+    }
+    return new Response(JSON.stringify({ id: `email-${emailRequests}` }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' }
+    });
+  };
+
+  const first = processPayPalRevocationEvent(event, { env, queueFile, fetchImpl });
+  await firstAlertStarted;
+  const claimFile = claimPathFor('refund:REFUND-OWNER-COMPLETE-1');
+  const oldClaim = JSON.parse(fs.readFileSync(claimFile, 'utf8'));
+  fs.writeFileSync(claimFile, JSON.stringify({
+    ...oldClaim,
+    claimed_at: new Date(0).toISOString()
+  }));
+  fs.writeFileSync(queueFile, JSON.stringify({
+    order_id: 'ORDER-WH-OWNER-COMPLETE-1',
+    capture_id: 'CAP-WH-OWNER-COMPLETE-1',
+    status: 'DELIVERED'
+  }) + '\n');
+
+  const second = await processPayPalRevocationEvent(event, { env, queueFile, fetchImpl });
+  assert.equal(second.reason, 'REVOKED');
+  releaseFirstAlert();
+  const firstResult = await first;
+  assert.equal(firstResult.reason, 'ORDER_NOT_FOUND');
+  assert.equal(firstResult.alert.ok, true);
+
+  const saved = JSON.parse(fs.readFileSync(`${queueFile}.webhook-events.json`, 'utf8'));
+  assert.equal(saved[event.id].outcome, 'REVOKED', 'the old request does not overwrite the newer outcome');
+  assert.equal(fs.existsSync(claimFile), false);
+});
+
+test('an old request cannot release a newer claim after recovery', async () => {
+  const event = {
+    id: 'WH-EVENT-OWNER-RELEASE-1',
+    event_type: 'CUSTOMER.DISPUTE.CREATED',
+    resource: {
+      dispute_id: 'PP-D-OWNER-RELEASE-1',
+      disputed_transactions: [{ seller_transaction_id: 'CAP-WH-OWNER-RELEASE-UNKNOWN' }]
+    }
+  };
+  const env = {
+    RESEND_API_KEY: 're_test_webhook',
+    FULFILLMENT_SUPPORT_EMAIL: 'support@realworldcerts.com'
+  };
+  let emailRequests = 0;
+  let markFirstAlertStarted;
+  const firstAlertStarted = new Promise((resolve) => { markFirstAlertStarted = resolve; });
+  let releaseFirstAlert;
+  const firstAlertGate = new Promise((resolve) => { releaseFirstAlert = resolve; });
+  let markSecondAlertStarted;
+  const secondAlertStarted = new Promise((resolve) => { markSecondAlertStarted = resolve; });
+  let releaseSecondAlert;
+  const secondAlertGate = new Promise((resolve) => { releaseSecondAlert = resolve; });
+  const fetchImpl = async (url) => {
+    if (!String(url).includes('api.resend.com')) throw new Error(`unexpected fetch: ${url}`);
+    emailRequests += 1;
+    if (emailRequests === 1) {
+      markFirstAlertStarted();
+      await firstAlertGate;
+      return new Response(JSON.stringify({ message: 'temporary failure' }), {
+        status: 500,
+        headers: { 'content-type': 'application/json' }
+      });
+    }
+    markSecondAlertStarted();
+    await secondAlertGate;
+    return new Response(JSON.stringify({ id: 'email-second-ok' }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' }
+    });
+  };
+
+  const first = processPayPalRevocationEvent(event, { env, queueFile, fetchImpl });
+  await firstAlertStarted;
+  const claimFile = claimPathFor('dispute:PP-D-OWNER-RELEASE-1');
+  const oldClaim = JSON.parse(fs.readFileSync(claimFile, 'utf8'));
+  fs.writeFileSync(claimFile, JSON.stringify({ ...oldClaim, claimed_at: new Date(0).toISOString() }));
+
+  const second = processPayPalRevocationEvent(event, { env, queueFile, fetchImpl });
+  await secondAlertStarted;
+  const newClaim = JSON.parse(fs.readFileSync(claimFile, 'utf8'));
+  assert.notEqual(newClaim.owner, oldClaim.owner, 'the recovered claim has a new owner');
+
+  releaseFirstAlert();
+  const firstResult = await first;
+  assert.equal(firstResult.alert.ok, false);
+  assert.equal(fs.existsSync(claimFile), true, 'the old request does not release the newer claim');
+  assert.equal(JSON.parse(fs.readFileSync(claimFile, 'utf8')).owner, newClaim.owner);
+  const savedWhileSecondRuns = fs.existsSync(`${queueFile}.webhook-events.json`)
+    ? JSON.parse(fs.readFileSync(`${queueFile}.webhook-events.json`, 'utf8'))
+    : {};
+  assert.equal(savedWhileSecondRuns[event.id], undefined, 'the old failed alert does not save an outcome');
+
+  releaseSecondAlert();
+  const secondResult = await second;
+  assert.equal(secondResult.alert.ok, true);
+  assert.equal(fs.existsSync(claimFile), false);
+  const saved = JSON.parse(fs.readFileSync(`${queueFile}.webhook-events.json`, 'utf8'));
+  assert.equal(saved[event.id].outcome, 'ORDER_NOT_FOUND');
+});
+
+test('a late file claim does not act after another process saves the event outcome', async () => {
+  fs.writeFileSync(queueFile, JSON.stringify({
+    order_id: 'ORDER-WH-LATE-CLAIM-1',
+    capture_id: 'CAP-WH-LATE-CLAIM-1',
+    status: 'DELIVERED'
+  }) + '\n');
+  const event = {
+    id: 'WH-EVENT-LATE-CLAIM-1',
+    event_type: 'PAYMENT.CAPTURE.REFUNDED',
+    resource: {
+      id: 'REFUND-LATE-CLAIM-1',
+      links: [{ rel: 'up', href: 'https://api.paypal.com/v2/payments/captures/CAP-WH-LATE-CLAIM-1' }]
+    }
+  };
+  const env = {
+    RESEND_API_KEY: 're_test_webhook',
+    FULFILLMENT_SUPPORT_EMAIL: 'support@realworldcerts.com'
+  };
+  const eventsFile = `${queueFile}.webhook-events.json`;
+  const originalWriteFileSync = fs.writeFileSync;
+  let injectedSavedOutcome = false;
+  fs.writeFileSync = function patchedWriteFileSync(target, data, options) {
+    if (!injectedSavedOutcome && typeof target === 'string' && target.endsWith('.claim')) {
+      injectedSavedOutcome = true;
+      const saved = fs.existsSync(eventsFile)
+        ? JSON.parse(fs.readFileSync(eventsFile, 'utf8'))
+        : {};
+      saved['refund:REFUND-LATE-CLAIM-1'] = { outcome: 'REVOKED', recorded_at: new Date().toISOString() };
+      originalWriteFileSync.call(fs, eventsFile, `${JSON.stringify(saved, null, 2)}\n`);
+    }
+    return originalWriteFileSync.call(fs, target, data, options);
+  };
+
+  try {
+    const result = await processPayPalRevocationEvent(event, {
+      env,
+      queueFile,
+      fetchImpl: async () => { throw new Error('a saved event sends no email'); }
+    });
+
+    assert.equal(injectedSavedOutcome, true, 'the saved outcome is written after the initial read and before the claim write');
+    assert.equal(result.applied, false);
+    assert.equal(result.deduped, true);
+    assert.equal(result.reason, 'ALREADY_PROCESSED');
+    assert.equal(result.saved_outcome, 'REVOKED');
+    assert.equal(fs.existsSync(claimPathFor('refund:REFUND-LATE-CLAIM-1')), false, 'the late claim file is removed');
+    const rows = fs.readFileSync(queueFile, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+    assert.equal(
+      rows.filter((row) => row.order_id === 'ORDER-WH-LATE-CLAIM-1' && row.status === 'REFUNDED').length,
+      0,
+      'the late claim does not revoke the order'
+    );
+  } finally {
+    fs.writeFileSync = originalWriteFileSync;
+  }
+});
+
+test('different refund events for the same refund ID revoke only once', async () => {
+  fs.writeFileSync(queueFile, JSON.stringify({
+    order_id: 'ORDER-WH-REFUND-ID-1',
+    capture_id: 'CAP-WH-REFUND-ID-1',
+    status: 'DELIVERED'
+  }) + '\n');
+  const env = {
+    RESEND_API_KEY: 're_test_webhook',
+    FULFILLMENT_SUPPORT_EMAIL: 'support@realworldcerts.com'
+  };
+  const event = (id) => ({
+    id,
+    event_type: 'PAYMENT.CAPTURE.REFUNDED',
+    resource: {
+      id: 'REFUND-SAME-ID-1',
+      links: [{ rel: 'up', href: 'https://api.paypal.com/v2/payments/captures/CAP-WH-REFUND-ID-1' }]
+    }
+  });
+
+  const first = await processPayPalRevocationEvent(event('WH-REFUND-ID-A'), {
+    env,
+    queueFile,
+    fetchImpl: async () => { throw new Error('a successful revocation sends no email'); }
+  });
+  const second = await processPayPalRevocationEvent(event('WH-REFUND-ID-B'), {
+    env,
+    queueFile,
+    fetchImpl: async () => { throw new Error('a deduped event sends no email'); }
+  });
+
+  assert.equal(first.reason, 'REVOKED');
+  assert.equal(second.deduped, true);
+  assert.equal(second.reason, 'ALREADY_PROCESSED');
+  assert.equal(second.saved_outcome, 'REVOKED');
+  const rows = fs.readFileSync(queueFile, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+  assert.equal(
+    rows.filter((row) => row.order_id === 'ORDER-WH-REFUND-ID-1' && row.status === 'REFUNDED').length,
+    1,
+    'different events for the same refund ID revoke the order once'
+  );
+});
+
+test('different dispute events for the same dispute ID alert only once', async () => {
+  const sentEmails = [];
+  const env = {
+    RESEND_API_KEY: 're_test_webhook',
+    FULFILLMENT_SUPPORT_EMAIL: 'support@realworldcerts.com'
+  };
+  const fetchImpl = async (url, init) => {
+    if (!String(url).includes('api.resend.com')) throw new Error(`unexpected fetch: ${url}`);
+    sentEmails.push(JSON.parse(init.body));
+    return new Response(JSON.stringify({ id: `email-${sentEmails.length}` }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' }
+    });
+  };
+  const event = (id) => ({
+    id,
+    event_type: 'CUSTOMER.DISPUTE.CREATED',
+    resource: {
+      dispute_id: 'PP-D-SAME-ID-1',
+      disputed_transactions: [{ seller_transaction_id: 'CAP-WH-DISPUTE-ID-UNKNOWN' }]
+    }
+  });
+
+  const first = await processPayPalRevocationEvent(event('WH-DISPUTE-ID-A'), { env, queueFile, fetchImpl });
+  const second = await processPayPalRevocationEvent(event('WH-DISPUTE-ID-B'), { env, queueFile, fetchImpl });
+
+  assert.equal(first.reason, 'ORDER_NOT_FOUND');
+  assert.equal(first.alert.ok, true);
+  assert.equal(second.deduped, true);
+  assert.equal(second.reason, 'ALREADY_PROCESSED');
+  assert.equal(second.alert, undefined, 'a deduped dispute event does not alert again');
+  assert.equal(sentEmails.length, 1, 'different events for the same dispute ID send one alert');
+});
+
+test('different refund events without a refund ID dedupe by order', async () => {
+  fs.writeFileSync(queueFile, JSON.stringify({
+    order_id: 'ORDER-WH-ORDER-KEY-1',
+    capture_id: 'CAP-WH-ORDER-KEY-1',
+    status: 'DELIVERED'
+  }) + '\n');
+  const env = {
+    RESEND_API_KEY: 're_test_webhook',
+    FULFILLMENT_SUPPORT_EMAIL: 'support@realworldcerts.com'
+  };
+  const event = (id) => ({
+    id,
+    event_type: 'PAYMENT.CAPTURE.REFUNDED',
+    resource: {
+      links: [{ rel: 'up', href: 'https://api.paypal.com/v2/payments/captures/CAP-WH-ORDER-KEY-1' }]
+    }
+  });
+
+  const first = await processPayPalRevocationEvent(event('WH-ORDER-KEY-A'), {
+    env,
+    queueFile,
+    fetchImpl: async () => { throw new Error('a successful revocation sends no email'); }
+  });
+  const second = await processPayPalRevocationEvent(event('WH-ORDER-KEY-B'), {
+    env,
+    queueFile,
+    fetchImpl: async () => { throw new Error('a deduped event sends no email'); }
+  });
+
+  assert.equal(first.reason, 'REVOKED');
+  assert.equal(second.deduped, true);
+  assert.equal(second.reason, 'ALREADY_PROCESSED');
+  const rows = fs.readFileSync(queueFile, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+  assert.equal(
+    rows.filter((row) => row.order_id === 'ORDER-WH-ORDER-KEY-1' && row.status === 'REFUNDED').length,
+    1,
+    'events without a refund ID dedupe by order'
+  );
 });
 
 test('a webhook revocation alert retry reuses its idempotency key while a new event gets a new key', async () => {

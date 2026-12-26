@@ -873,6 +873,338 @@ test('Postgres saves a webhook event after its support alert and the repeat does
   assert.equal(saved.rows[0].outcome, 'QUEUE_WRITE_FAILED');
 });
 
+test('Postgres lets only one concurrent webhook revoke or alert for the same event', async (t) => {
+  const { db, client: baseClient } = await openMigratedDb(t);
+  await insertQueueRow(db, { orderId: 'ORD-WH-RACE-1', captureId: 'CAP-WH-RACE-1' });
+  let queueWrites = 0;
+  let emailRequests = 0;
+  const client = {
+    async query(text, params = []) {
+      if (/^\s*INSERT INTO fulfillment_queue\b/.test(String(text))) queueWrites += 1;
+      return baseClient.query(text, params);
+    }
+  };
+  const fetchImpl = async (url) => {
+    if (!String(url).includes('api.resend.com')) throw new Error(`unexpected fetch: ${url}`);
+    emailRequests += 1;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    return new Response(JSON.stringify({ id: `email-${emailRequests}` }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' }
+    });
+  };
+  const refundEvent = {
+    id: 'WH-PG-RACE-REFUND-1',
+    event_type: 'PAYMENT.CAPTURE.REFUNDED',
+    resource: {
+      id: 'REF-PG-RACE-1',
+      links: [{ rel: 'up', href: 'https://api.paypal.com/v2/payments/captures/CAP-WH-RACE-1' }]
+    }
+  };
+
+  const refundResults = await Promise.all([
+    processPayPalRevocationEvent(refundEvent, { env, client, fetchImpl, now: new Date('2026-12-22T11:00:00.000Z') }),
+    processPayPalRevocationEvent(refundEvent, { env, client, fetchImpl, now: new Date('2026-12-22T11:00:00.001Z') })
+  ]);
+  assert.equal(refundResults.filter((result) => result.reason === 'REVOKED').length, 1);
+  assert.equal(refundResults.filter((result) => result.deduped === true).length, 1);
+  assert.equal(queueWrites, 1, 'only one concurrent webhook writes a revocation');
+  assert.equal(emailRequests, 0);
+
+  const disputeEvent = {
+    id: 'WH-PG-RACE-DISPUTE-1',
+    event_type: 'CUSTOMER.DISPUTE.CREATED',
+    resource: {
+      dispute_id: 'PP-D-PG-RACE-1',
+      disputed_transactions: [{ seller_transaction_id: 'CAP-WH-PG-RACE-UNKNOWN' }]
+    }
+  };
+  const disputeResults = await Promise.all([
+    processPayPalRevocationEvent(disputeEvent, { env, client, fetchImpl, now: new Date('2026-12-22T11:05:00.000Z') }),
+    processPayPalRevocationEvent(disputeEvent, { env, client, fetchImpl, now: new Date('2026-12-22T11:05:00.001Z') })
+  ]);
+  assert.equal(disputeResults.filter((result) => result.alert?.ok === true).length, 1);
+  const skipped = disputeResults.find((result) => result.deduped === true);
+  assert.equal(skipped?.reason, 'ALREADY_PROCESSED');
+  assert.equal(skipped?.saved_outcome, 'PROCESSING');
+  assert.equal(emailRequests, 1, 'only one concurrent webhook sends the alert email');
+  const saved = await db.query(
+    "SELECT outcome FROM paypal_webhook_events WHERE event_id = 'WH-PG-RACE-DISPUTE-1'"
+  );
+  assert.equal(saved.rows[0].outcome, 'ORDER_NOT_FOUND');
+});
+
+test('Postgres recovers an expired PROCESSING webhook claim so a retry can revoke', async (t) => {
+  const { db, client } = await openMigratedDb(t);
+  await insertQueueRow(db, { orderId: 'ORD-WH-PG-EXPIRE-1', captureId: 'CAP-WH-PG-EXPIRE-1' });
+  await db.query(
+    `INSERT INTO paypal_webhook_events (event_id, outcome, claim_owner, claimed_at)
+     VALUES ('refund:REF-PG-EXPIRE-1', 'PROCESSING', 'stopped-process', now() - interval '1 hour')`
+  );
+  const event = {
+    id: 'WH-PG-EXPIRE-1',
+    event_type: 'PAYMENT.CAPTURE.REFUNDED',
+    resource: {
+      id: 'REF-PG-EXPIRE-1',
+      links: [{ rel: 'up', href: 'https://api.paypal.com/v2/payments/captures/CAP-WH-PG-EXPIRE-1' }]
+    }
+  };
+
+  const result = await processPayPalRevocationEvent(event, {
+    env,
+    client,
+    fetchImpl: async () => { throw new Error('a successful revocation sends no email'); }
+  });
+
+  assert.equal(result.reason, 'REVOKED');
+  const saved = await db.query(
+    "SELECT outcome, claim_owner, claimed_at FROM paypal_webhook_events WHERE event_id = 'refund:REF-PG-EXPIRE-1'"
+  );
+  assert.equal(saved.rows[0].outcome, 'REVOKED');
+  assert.equal(saved.rows[0].claim_owner, null);
+  assert.equal(saved.rows[0].claimed_at, null);
+  const row = (await db.query(
+    "SELECT status FROM fulfillment_queue WHERE order_id = 'ORD-WH-PG-EXPIRE-1'"
+  )).rows[0];
+  assert.equal(row.status, 'REFUNDED');
+});
+
+test('Postgres old request cannot complete a newer recovered webhook claim', async (t) => {
+  const { db, client } = await openMigratedDb(t);
+  const event = {
+    id: 'WH-PG-OWNER-COMPLETE-1',
+    event_type: 'PAYMENT.CAPTURE.REFUNDED',
+    resource: {
+      id: 'REF-PG-OWNER-COMPLETE-1',
+      links: [{ rel: 'up', href: 'https://api.paypal.com/v2/payments/captures/CAP-WH-PG-OWNER-COMPLETE-1' }]
+    }
+  };
+  let emailRequests = 0;
+  let markFirstAlertStarted;
+  const firstAlertStarted = new Promise((resolve) => { markFirstAlertStarted = resolve; });
+  let releaseFirstAlert;
+  const firstAlertGate = new Promise((resolve) => { releaseFirstAlert = resolve; });
+  const fetchImpl = async (url) => {
+    if (!String(url).includes('api.resend.com')) throw new Error(`unexpected fetch: ${url}`);
+    emailRequests += 1;
+    if (emailRequests === 1) {
+      markFirstAlertStarted();
+      await firstAlertGate;
+    }
+    return new Response(JSON.stringify({ id: `email-${emailRequests}` }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' }
+    });
+  };
+
+  const first = processPayPalRevocationEvent(event, { env, client, fetchImpl });
+  await firstAlertStarted;
+  await db.query(
+    "UPDATE paypal_webhook_events SET claimed_at = now() - interval '1 hour' WHERE event_id = 'refund:REF-PG-OWNER-COMPLETE-1'"
+  );
+  await insertQueueRow(db, {
+    orderId: 'ORD-WH-PG-OWNER-COMPLETE-1',
+    captureId: 'CAP-WH-PG-OWNER-COMPLETE-1'
+  });
+
+  const second = await processPayPalRevocationEvent(event, { env, client, fetchImpl });
+  assert.equal(second.reason, 'REVOKED');
+  releaseFirstAlert();
+  const firstResult = await first;
+  assert.equal(firstResult.reason, 'ORDER_NOT_FOUND');
+  assert.equal(firstResult.alert.ok, true);
+
+  const saved = await db.query(
+    "SELECT outcome FROM paypal_webhook_events WHERE event_id = 'refund:REF-PG-OWNER-COMPLETE-1'"
+  );
+  assert.equal(saved.rows[0].outcome, 'REVOKED', 'the old request does not overwrite the newer outcome');
+});
+
+test('Postgres old request cannot release a newer recovered webhook claim', async (t) => {
+  const { db, client } = await openMigratedDb(t);
+  const event = {
+    id: 'WH-PG-OWNER-RELEASE-1',
+    event_type: 'CUSTOMER.DISPUTE.CREATED',
+    resource: {
+      dispute_id: 'PP-D-PG-OWNER-RELEASE-1',
+      disputed_transactions: [{ seller_transaction_id: 'CAP-WH-PG-OWNER-RELEASE-UNKNOWN' }]
+    }
+  };
+  let emailRequests = 0;
+  let markFirstAlertStarted;
+  const firstAlertStarted = new Promise((resolve) => { markFirstAlertStarted = resolve; });
+  let releaseFirstAlert;
+  const firstAlertGate = new Promise((resolve) => { releaseFirstAlert = resolve; });
+  let markSecondAlertStarted;
+  const secondAlertStarted = new Promise((resolve) => { markSecondAlertStarted = resolve; });
+  let releaseSecondAlert;
+  const secondAlertGate = new Promise((resolve) => { releaseSecondAlert = resolve; });
+  const fetchImpl = async (url) => {
+    if (!String(url).includes('api.resend.com')) throw new Error(`unexpected fetch: ${url}`);
+    emailRequests += 1;
+    if (emailRequests === 1) {
+      markFirstAlertStarted();
+      await firstAlertGate;
+      return new Response(JSON.stringify({ message: 'temporary failure' }), {
+        status: 500,
+        headers: { 'content-type': 'application/json' }
+      });
+    }
+    markSecondAlertStarted();
+    await secondAlertGate;
+    return new Response(JSON.stringify({ id: 'email-second-ok' }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' }
+    });
+  };
+
+  const first = processPayPalRevocationEvent(event, { env, client, fetchImpl });
+  await firstAlertStarted;
+  const oldOwner = (await db.query(
+    "SELECT claim_owner FROM paypal_webhook_events WHERE event_id = 'dispute:PP-D-PG-OWNER-RELEASE-1'"
+  )).rows[0].claim_owner;
+  await db.query(
+    "UPDATE paypal_webhook_events SET claimed_at = now() - interval '1 hour' WHERE event_id = 'dispute:PP-D-PG-OWNER-RELEASE-1'"
+  );
+
+  const second = processPayPalRevocationEvent(event, { env, client, fetchImpl });
+  await secondAlertStarted;
+  const newOwner = (await db.query(
+    "SELECT claim_owner FROM paypal_webhook_events WHERE event_id = 'dispute:PP-D-PG-OWNER-RELEASE-1'"
+  )).rows[0].claim_owner;
+  assert.notEqual(newOwner, oldOwner, 'the recovered claim has a new owner');
+
+  releaseFirstAlert();
+  const firstResult = await first;
+  assert.equal(firstResult.alert.ok, false);
+  const afterOldRelease = await db.query(
+    "SELECT outcome, claim_owner FROM paypal_webhook_events WHERE event_id = 'dispute:PP-D-PG-OWNER-RELEASE-1'"
+  );
+  assert.equal(afterOldRelease.rows.length, 1, 'the old request does not release the newer claim');
+  assert.equal(afterOldRelease.rows[0].outcome, 'PROCESSING');
+  assert.equal(afterOldRelease.rows[0].claim_owner, newOwner);
+
+  releaseSecondAlert();
+  const secondResult = await second;
+  assert.equal(secondResult.alert.ok, true);
+  const saved = await db.query(
+    "SELECT outcome, claim_owner FROM paypal_webhook_events WHERE event_id = 'dispute:PP-D-PG-OWNER-RELEASE-1'"
+  );
+  assert.equal(saved.rows[0].outcome, 'ORDER_NOT_FOUND');
+  assert.equal(saved.rows[0].claim_owner, null);
+});
+
+test('Postgres dedupes different refund events for the same refund ID', async (t) => {
+  const { db, client } = await openMigratedDb(t);
+  await insertQueueRow(db, { orderId: 'ORD-WH-PG-REFUND-ID-1', captureId: 'CAP-WH-PG-REFUND-ID-1' });
+  const { fetchImpl } = emailCapture();
+  const event = (id) => ({
+    id,
+    event_type: 'PAYMENT.CAPTURE.REFUNDED',
+    create_time: '2026-12-22T10:00:00.000Z',
+    resource: {
+      id: 'REF-PG-SAME-ID-1',
+      status: 'COMPLETED',
+      amount: { value: '19.00', currency_code: 'USD' },
+      links: [
+        { rel: 'self', href: 'https://api.paypal.com/v2/payments/refunds/REF-PG-SAME-ID-1' },
+        { rel: 'up', href: 'https://api.paypal.com/v2/payments/captures/CAP-WH-PG-REFUND-ID-1' }
+      ]
+    }
+  });
+
+  const first = await processPayPalRevocationEvent(event('WH-PG-REFUND-ID-A'), {
+    env,
+    client,
+    fetchImpl,
+    now: new Date('2026-12-22T10:00:00.000Z')
+  });
+  const second = await processPayPalRevocationEvent(event('WH-PG-REFUND-ID-B'), {
+    env,
+    client,
+    fetchImpl,
+    now: new Date('2026-12-22T10:05:00.000Z')
+  });
+
+  assert.equal(first.reason, 'REVOKED');
+  assert.equal(second.deduped, true);
+  assert.equal(second.reason, 'ALREADY_PROCESSED');
+  assert.equal(second.saved_outcome, 'REVOKED');
+
+  const saved = await db.query(
+    "SELECT outcome FROM paypal_webhook_events WHERE event_id = 'refund:REF-PG-SAME-ID-1'"
+  );
+  assert.equal(saved.rows[0].outcome, 'REVOKED');
+  const row = (await db.query(
+    "SELECT status FROM fulfillment_queue WHERE order_id = 'ORD-WH-PG-REFUND-ID-1'"
+  )).rows[0];
+  assert.equal(row.status, 'REFUNDED');
+});
+
+test('Postgres dedupes different dispute events for the same dispute ID', async (t) => {
+  const { db, client } = await openMigratedDb(t);
+  const { sent, fetchImpl } = emailCapture();
+  const event = (id) => ({
+    id,
+    event_type: 'CUSTOMER.DISPUTE.CREATED',
+    resource: {
+      dispute_id: 'PP-D-PG-SAME-ID-1',
+      disputed_transactions: [{ seller_transaction_id: 'CAP-WH-PG-DISPUTE-ID-UNKNOWN' }]
+    }
+  });
+
+  const first = await processPayPalRevocationEvent(event('WH-PG-DISPUTE-ID-A'), { env, client, fetchImpl });
+  const second = await processPayPalRevocationEvent(event('WH-PG-DISPUTE-ID-B'), { env, client, fetchImpl });
+
+  assert.equal(first.reason, 'ORDER_NOT_FOUND');
+  assert.equal(first.alert.ok, true);
+  assert.equal(second.deduped, true);
+  assert.equal(second.reason, 'ALREADY_PROCESSED');
+  assert.equal(second.alert, undefined);
+  assert.equal(sent.length, 1);
+
+  const saved = await db.query(
+    "SELECT outcome FROM paypal_webhook_events WHERE event_id = 'dispute:PP-D-PG-SAME-ID-1'"
+  );
+  assert.equal(saved.rows[0].outcome, 'ORDER_NOT_FOUND');
+});
+
+test('Postgres dedupes different refund events without a refund ID by order', async (t) => {
+  const { db, client } = await openMigratedDb(t);
+  await insertQueueRow(db, { orderId: 'ORD-WH-PG-ORDER-KEY-1', captureId: 'CAP-WH-PG-ORDER-KEY-1' });
+  const { fetchImpl } = emailCapture();
+  const event = (id) => ({
+    id,
+    event_type: 'PAYMENT.CAPTURE.REFUNDED',
+    create_time: '2026-12-22T10:00:00.000Z',
+    resource: {
+      links: [{ rel: 'up', href: 'https://api.paypal.com/v2/payments/captures/CAP-WH-PG-ORDER-KEY-1' }]
+    }
+  });
+
+  const first = await processPayPalRevocationEvent(event('WH-PG-ORDER-KEY-A'), {
+    env,
+    client,
+    fetchImpl,
+    now: new Date('2026-12-22T10:00:00.000Z')
+  });
+  const second = await processPayPalRevocationEvent(event('WH-PG-ORDER-KEY-B'), {
+    env,
+    client,
+    fetchImpl,
+    now: new Date('2026-12-22T10:05:00.000Z')
+  });
+
+  assert.equal(first.reason, 'REVOKED');
+  assert.equal(second.deduped, true);
+  assert.equal(second.reason, 'ALREADY_PROCESSED');
+
+  const row = (await db.query(
+    "SELECT status FROM fulfillment_queue WHERE order_id = 'ORD-WH-PG-ORDER-KEY-1'"
+  )).rows[0];
+  assert.equal(row.status, 'REFUNDED');
+});
+
 test('Postgres throttles scan failures per source and clears the alerts after a successful scan', async (t) => {
   const { db, client } = await openMigratedDb(t);
   const { sent, fetchImpl } = emailCapture();

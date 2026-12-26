@@ -290,7 +290,8 @@ request actually takes over an expired claim, it logs
 `FINDING PAYPAL_WEBHOOK_EVENT_CLAIM_RECOVERED [warning]`; it does not log that
 warning for a claim that is still live or when the recovery attempt loses the
 race. Run `npm run db:migrate` to apply migration 011 for the claim owner and
-claim time columns.
+claim time columns. See `docs/PAYPAL_WEBHOOK_CLAIMS_RUNBOOK.md` for operator
+recovery steps.
 
 ### Scheduled refund and dispute reconciliation
 

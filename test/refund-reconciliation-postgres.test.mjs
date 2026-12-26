@@ -11,7 +11,7 @@ import {
   markRefundFindingResolved,
   reconcileRefundedAccess
 } from '../src/financial/refund-reconciliation.mjs';
-import { isOrderRevoked, openWebhookEventStore, processPayPalRevocationEvent } from '../src/financial/access-revocation.mjs';
+import { createPayPalRevocationEventProcessor, isOrderRevoked, processPayPalRevocationEvent } from '../src/financial/access-revocation.mjs';
 import {
   appendFulfillmentQueueEntry,
   createPostgresFulfillmentQueue
@@ -910,30 +910,20 @@ test('Postgres lets only one concurrent webhook revoke or alert for the same eve
     markFirstRefundClaimStarted();
     await refundClaimGate;
   };
-  const baseRefundStore = await openWebhookEventStore({ env, client });
-  const secondRefundStore = {
-    async claim(eventId) {
-      const claimed = await baseRefundStore.claim(eventId);
-      releaseRefundClaim();
-      return claimed;
-    },
-    complete: baseRefundStore.complete.bind(baseRefundStore),
-    release: baseRefundStore.release.bind(baseRefundStore)
-  };
-  const firstRefund = processPayPalRevocationEvent(refundEvent, {
+  const processFirstRefund = createPayPalRevocationEventProcessor({ beforeClaim: beforeRefundClaim });
+  const firstRefund = processFirstRefund(refundEvent, {
     env,
     client,
     fetchImpl,
-    now: new Date('2026-12-22T11:00:00.000Z'),
-    beforeClaim: beforeRefundClaim
+    now: new Date('2026-12-22T11:00:00.000Z')
   });
   await firstRefundClaimStarted;
-  const secondRefundPromise = processPayPalRevocationEvent(refundEvent, {
+  const processSecondRefund = createPayPalRevocationEventProcessor({ afterClaim: () => releaseRefundClaim() });
+  const secondRefundPromise = processSecondRefund(refundEvent, {
     env,
     client,
     fetchImpl,
-    now: new Date('2026-12-22T11:00:00.001Z'),
-    eventStore: secondRefundStore
+    now: new Date('2026-12-22T11:00:00.001Z')
   });
   const firstRefundResult = await firstRefund;
   const secondRefundResult = await secondRefundPromise;
@@ -959,30 +949,20 @@ test('Postgres lets only one concurrent webhook revoke or alert for the same eve
     markFirstDisputeClaimStarted();
     await disputeClaimGate;
   };
-  const baseDisputeStore = await openWebhookEventStore({ env, client });
-  const secondDisputeStore = {
-    async claim(eventId) {
-      const claimed = await baseDisputeStore.claim(eventId);
-      releaseDisputeClaim();
-      return claimed;
-    },
-    complete: baseDisputeStore.complete.bind(baseDisputeStore),
-    release: baseDisputeStore.release.bind(baseDisputeStore)
-  };
-  const firstDispute = processPayPalRevocationEvent(disputeEvent, {
+  const processFirstDispute = createPayPalRevocationEventProcessor({ beforeClaim: beforeDisputeClaim });
+  const firstDispute = processFirstDispute(disputeEvent, {
     env,
     client,
     fetchImpl,
-    now: new Date('2026-12-22T11:05:00.000Z'),
-    beforeClaim: beforeDisputeClaim
+    now: new Date('2026-12-22T11:05:00.000Z')
   });
   await firstDisputeClaimStarted;
-  const secondDisputePromise = processPayPalRevocationEvent(disputeEvent, {
+  const processSecondDispute = createPayPalRevocationEventProcessor({ afterClaim: () => releaseDisputeClaim() });
+  const secondDisputePromise = processSecondDispute(disputeEvent, {
     env,
     client,
     fetchImpl,
-    now: new Date('2026-12-22T11:05:00.001Z'),
-    eventStore: secondDisputeStore
+    now: new Date('2026-12-22T11:05:00.001Z')
   });
   const firstDisputeResult = await firstDispute;
   const secondDisputeResult = await secondDisputePromise;
@@ -1355,3 +1335,69 @@ test('Postgres alerts for a skipped dispute detail, keeps the scan successful, a
   assert.equal(cleared.rows[0].n, 0, 'a clean scan clears the disputes cooldown');
 });
 
+
+test('Postgres logs the recovery warning once for an expired claim', async (t) => {
+  const { db, client } = await openMigratedDb(t);
+  await insertQueueRow(db, { orderId: 'ORD-WH-PG-WARN-EXPIRE-1', captureId: 'CAP-WH-PG-WARN-EXPIRE-1' });
+  await db.query(
+    `INSERT INTO paypal_webhook_events (event_id, outcome, claim_owner, claimed_at)
+     VALUES ('refund:REF-PG-WARN-EXPIRE-1', 'PROCESSING', 'stopped-process', now() - interval '1 hour')`
+  );
+  const event = {
+    id: 'WH-PG-WARN-EXPIRE-1',
+    event_type: 'PAYMENT.CAPTURE.REFUNDED',
+    resource: {
+      id: 'REF-PG-WARN-EXPIRE-1',
+      links: [{ rel: 'up', href: 'https://api.paypal.com/v2/payments/captures/CAP-WH-PG-WARN-EXPIRE-1' }]
+    }
+  };
+  const originalWrite = process.stderr.write;
+  let stderr = '';
+  process.stderr.write = (chunk, ...args) => {
+    stderr += String(chunk);
+    return originalWrite.call(process.stderr, chunk, ...args);
+  };
+  try {
+    const result = await processPayPalRevocationEvent(event, {
+      env,
+      client,
+      fetchImpl: async () => { throw new Error('a successful revocation sends no email'); }
+    });
+    assert.equal(result.reason, 'REVOKED');
+  } finally {
+    process.stderr.write = originalWrite;
+  }
+  const warnings = stderr.match(/FINDING PAYPAL_WEBHOOK_EVENT_CLAIM_RECOVERED \[warning\]/g) || [];
+  assert.equal(warnings.length, 1, 'recovery logs one warning');
+});
+
+test('Postgres skips a live claim without logging a recovery warning', async (t) => {
+  const { db, client } = await openMigratedDb(t);
+  await db.query(
+    `INSERT INTO paypal_webhook_events (event_id, outcome, claim_owner, claimed_at)
+     VALUES ('refund:REF-PG-WARN-LIVE-1', 'PROCESSING', 'live-worker', now())`
+  );
+  const event = {
+    id: 'WH-PG-WARN-LIVE-1',
+    event_type: 'PAYMENT.CAPTURE.REFUNDED',
+    resource: {
+      id: 'REF-PG-WARN-LIVE-1',
+      links: [{ rel: 'up', href: 'https://api.paypal.com/v2/payments/captures/CAP-WH-PG-WARN-LIVE-1' }]
+    }
+  };
+  const originalWrite = process.stderr.write;
+  let stderr = '';
+  process.stderr.write = (chunk, ...args) => {
+    stderr += String(chunk);
+    return originalWrite.call(process.stderr, chunk, ...args);
+  };
+  try {
+    const result = await processPayPalRevocationEvent(event, { env, client });
+    assert.equal(result.deduped, true);
+    assert.equal(result.saved_outcome, 'PROCESSING');
+  } finally {
+    process.stderr.write = originalWrite;
+  }
+  const warnings = stderr.match(/FINDING PAYPAL_WEBHOOK_EVENT_CLAIM_RECOVERED \[warning\]/g) || [];
+  assert.equal(warnings.length, 0, 'a live claim does not log recovery');
+});

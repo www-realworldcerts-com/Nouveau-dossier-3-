@@ -289,7 +289,7 @@ function postgresWebhookEventStore(pg, ttlMs) {
   };
 }
 
-export async function openWebhookEventStore({ env = process.env, client = null, queueFile = null } = {}) {
+async function openWebhookEventStore({ env = process.env, client = null, queueFile = null } = {}) {
   const { useFile, file } = selectedStore(env, queueFile);
   const ttlMs = webhookClaimTtlMs(env);
   if (useFile) return fileWebhookEventStore(file, ttlMs);
@@ -424,14 +424,15 @@ export async function revokeAccessForPayPalEvent(evt, {
  * after the revocation or support alert succeeds, and released after a failed
  * alert so a retry can act.
  */
-export async function processPayPalRevocationEvent(evt, {
+async function processPayPalRevocationEventImpl(evt, {
   env = process.env,
   client = null,
   queueFile = null,
   now = new Date(),
-  fetchImpl = globalThis.fetch,
-  eventStore = null,
-  beforeClaim = null
+  fetchImpl = globalThis.fetch
+} = {}, {
+  beforeClaim = null,
+  afterClaim = null
 } = {}) {
   const type = String(evt?.event_type ?? '').trim().toUpperCase();
   if (!REVOCATION_EVENT_TYPES.has(type)) {
@@ -476,12 +477,13 @@ export async function processPayPalRevocationEvent(evt, {
     }
   }
   const dedupeKey = payPalWebhookEventKey(evt, { captureIds, orderIds, directOrderId });
-  const resolvedEventStore = eventStore || (dedupeKey ? await openWebhookEventStore({ env, client, queueFile }) : null);
+  const eventStore = dedupeKey ? await openWebhookEventStore({ env, client, queueFile }) : null;
   let eventClaim = null;
-  if (resolvedEventStore && dedupeKey) {
+  if (eventStore && dedupeKey) {
     try {
       await beforeClaim?.();
-      eventClaim = await resolvedEventStore.claim(dedupeKey);
+      eventClaim = await eventStore.claim(dedupeKey);
+      await afterClaim?.();
       if (!eventClaim.claimed) {
         return {
           applied: false,
@@ -542,7 +544,7 @@ export async function processPayPalRevocationEvent(evt, {
     const owner = eventClaim.owner;
     if (completed) {
       try {
-        const saved = await resolvedEventStore.complete(dedupeKey, owner, revocation.reason, [eventId]);
+        const saved = await eventStore.complete(dedupeKey, owner, revocation.reason, [eventId]);
         if (!saved) {
           process.stderr.write(
             `FINDING PAYPAL_WEBHOOK_EVENT_CLAIM_LOST [warning] Event ${eventId} is now owned by a newer claim. The old outcome is not saved.\n`
@@ -554,7 +556,7 @@ export async function processPayPalRevocationEvent(evt, {
           `${error?.message ?? error}. The claim is released so a repeat webhook can act again.\n`
         );
         try {
-          const released = await resolvedEventStore.release(dedupeKey, owner);
+          const released = await eventStore.release(dedupeKey, owner);
           if (!released) {
             process.stderr.write(
               `FINDING PAYPAL_WEBHOOK_EVENT_CLAIM_LOST [warning] Event ${eventId} is now owned by a newer claim. The old request cannot release it.\n`
@@ -569,7 +571,7 @@ export async function processPayPalRevocationEvent(evt, {
       }
     } else {
       try {
-        const released = await resolvedEventStore.release(dedupeKey, owner);
+        const released = await eventStore.release(dedupeKey, owner);
         if (!released) {
           process.stderr.write(
             `FINDING PAYPAL_WEBHOOK_EVENT_CLAIM_LOST [warning] Event ${eventId} is now owned by a newer claim. The old request cannot release it.\n`
@@ -584,6 +586,15 @@ export async function processPayPalRevocationEvent(evt, {
     }
   }
   return revocation;
+}
+
+export async function processPayPalRevocationEvent(evt, options = {}) {
+  return processPayPalRevocationEventImpl(evt, options, {});
+}
+
+export function createPayPalRevocationEventProcessor({ beforeClaim = null, afterClaim = null } = {}) {
+  return (evt, options = {}) =>
+    processPayPalRevocationEventImpl(evt, options, { beforeClaim, afterClaim });
 }
 
 /**

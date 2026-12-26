@@ -273,25 +273,15 @@ the refund ID, dispute ID, capture ID, or order ID when those are available,
 and the event ID only as a fallback, so two different PayPal events for the same
 refund, dispute or order cannot both revoke access or alert support. The claim
 is atomic: the first request inserts a `PROCESSING` row in
-`paypal_webhook_events` in Postgres (migration 010; run `npm run db:migrate`) or
-creates a claim file under `<queue file>.webhook-events.claims/` for a local
-queue. A repeated or concurrent webhook that cannot claim the event returns
+`paypal_webhook_events` in Postgres (migration 010; run `npm run db:migrate`).
+A repeated or concurrent webhook that cannot claim the event returns
 `accessRevocation.deduped: true` with `reason: 'ALREADY_PROCESSED'` and does
 not revoke access, send another email or alert support again. After the
-revocation succeeds or the support alert is sent, the claim outcome is saved in
-`paypal_webhook_events` or `<queue file>.webhook-events.json`. If the alert
-fails, the claim is released so a retry can act. If the event store cannot be
-claimed, saved or released, the webhook logs a warning. A claim left in
-`PROCESSING` can be recovered after 15 minutes (`PAYPAL_WEBHOOK_EVENT_CLAIM_TTL_MS`
-changes this). A claim younger than that limit is left alone, so a worker that
-is still running is not displaced. Each claim has an owner ID. A recovered claim
-gets a new owner ID, so the old request cannot complete or release it. When a
-request actually takes over an expired claim, it logs
-`FINDING PAYPAL_WEBHOOK_EVENT_CLAIM_RECOVERED [warning]`; it does not log that
-warning for a claim that is still live or when the recovery attempt loses the
-race. Run `npm run db:migrate` to apply migration 011 for the claim owner and
-claim time columns. See `docs/PAYPAL_WEBHOOK_CLAIMS_RUNBOOK.md` for operator
-recovery steps.
+revocation succeeds or the support alert is sent, the outcome is saved in
+`paypal_webhook_events`. If the alert fails, the row is released so a retry
+ can act. If the event store cannot be claimed, saved or released, the webhook
+logs a warning. A row left in `PROCESSING` blocks retries until it is removed;
+see `docs/PAYPAL_WEBHOOK_CLAIMS_RUNBOOK.md` for operator recovery steps.
 
 ### Scheduled refund and dispute reconciliation
 

@@ -2664,6 +2664,11 @@ if (args.check === true || args["config-check"] === true) {
         ok: true,
         summaryExtra: { verificationStatus: status }
       });
+      await writeMetricToBase44(base44, evt, {
+        kind: "access_revocation",
+        ok: accessRevocation?.reason === 'REVOKED' || accessRevocation?.alert?.ok === true,
+        summaryExtra: { accessRevocation }
+      });
     }
 
     let created = null;

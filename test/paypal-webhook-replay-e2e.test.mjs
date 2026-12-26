@@ -114,6 +114,8 @@ function installFetch({ sentEmails = [], resendStatus = 200 } = {}) {
 }
 
 test.after(async () => {
+    setPostgresPoolFactory();
+    resetPostgresRuntimeForTests();
     await db.close();
 });
 

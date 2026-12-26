@@ -475,11 +475,13 @@ they include `dispute_status` and `dispute_outcome` from PayPal (for example
 closed or seller-won dispute was not auto-revoked. `--no-alert` reports the
 findings without sending email. `--json` prints the full report. Refund alert
 emails include a Resend `Idempotency-Key` header built from the recipient,
-subject, text and, for a live-access alert, the previous successful alert time
-of the finding. A retry of the same failed alert reuses the key, so Resend does
-not send a duplicate email. A changed alert gets a new key, and each reminder
-cycle gets a new key from its previous alert time, so Resend's 24-hour
-idempotency window does not suppress a real reminder even when
+subject, text and the previous alert time: the finding's previous successful
+alert time for a live-access alert, the previous watchdog alert time for a
+watchdog alert, and the previous alert time of the failing sources for a
+scan-failure alert. A retry of the same failed alert reuses the key, so Resend
+does not send a duplicate email. A changed alert gets a new key, and each new
+alert cycle gets a new key from its previous alert time, so Resend's 24-hour
+idempotency window does not suppress a real reminder or repeat alert even when
 `REFUND_RECONCILIATION_ALERT_COOLDOWN_MS` is shorter than 24 hours.
 
 Support alerts are throttled per finding, using the finding's event timestamp

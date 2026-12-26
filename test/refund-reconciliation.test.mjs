@@ -764,6 +764,95 @@ test('a reminder with a short cooldown gets a new key while a retry reuses its k
   assert.equal(requests[4].headers['Idempotency-Key'], requests[3].headers['Idempotency-Key'], 'a retry of the same reminder reuses its key');
 });
 
+test('short-cooldown watchdog and scan-failure alerts get a new key per cycle while retries reuse the key', async () => {
+  const queueFile = path.join(tempDir(), 'fulfillment_queue.log');
+  fs.writeFileSync(queueFile, '');
+  const requests = [];
+  let failNext = false;
+  const fetchImpl = async (url, init) => {
+    requests.push({ headers: init.headers, body: JSON.parse(init.body) });
+    if (failNext) {
+      failNext = false;
+      return new Response(JSON.stringify({ message: 'alert down' }), {
+        status: 500,
+        headers: { 'content-type': 'application/json' }
+      });
+    }
+    return new Response(JSON.stringify({ id: `email-${requests.length}` }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' }
+    });
+  };
+  const env = {
+    RESEND_API_KEY: 're_test',
+    REFUND_RECONCILIATION_MISSED_RUN_MS: String(60 * 60 * 1000),
+    REFUND_RECONCILIATION_ALERT_COOLDOWN_MS: String(60 * 60 * 1000)
+  };
+  const keyAt = (index) => requests[index].headers['Idempotency-Key'];
+  const watchdog = (now) => checkRefundReconciliationWatchdog({
+    queueFile,
+    env,
+    fetchImpl,
+    now: new Date(now)
+  });
+
+  const firstWatchdog = await watchdog('2026-12-22T10:00:00Z');
+  assert.equal(firstWatchdog.alert.ok, true);
+  assert.equal(requests.length, 1);
+  assert.equal(keyAt(0).length, 64);
+
+  const secondWatchdog = await watchdog('2026-12-22T11:00:00Z');
+  assert.equal(secondWatchdog.alert.ok, true);
+  assert.equal(requests.length, 2);
+  assert.equal(requests[1].body.subject, requests[0].body.subject);
+  assert.equal(requests[1].body.text, requests[0].body.text);
+  assert.notEqual(keyAt(1), keyAt(0), 'a new watchdog alert cycle gets a new key');
+
+  failNext = true;
+  const failedWatchdog = await watchdog('2026-12-22T12:00:00Z');
+  assert.equal(failedWatchdog.alert.ok, false);
+  assert.equal(requests.length, 3);
+
+  const retriedWatchdog = await watchdog('2026-12-22T12:05:00Z');
+  assert.equal(retriedWatchdog.alert.ok, true);
+  assert.equal(requests.length, 4);
+  assert.equal(keyAt(3), keyAt(2), 'a retry of the failed watchdog alert reuses its key');
+
+  const refundsDown = {
+    searchTransactions: async () => { throw new Error('reporting down'); },
+    listDisputes: async () => ({ items: [] })
+  };
+  const scan = (now) => reconcileRefundedAccess({
+    paypal: refundsDown,
+    queueFile,
+    env,
+    fetchImpl,
+    now: new Date(now)
+  });
+
+  const firstScan = await scan('2026-12-22T10:05:00Z');
+  assert.equal(firstScan.scan_error_alert.ok, true);
+  assert.equal(requests.length, 5);
+  assert.equal(keyAt(4).length, 64);
+
+  const secondScan = await scan('2026-12-22T11:05:00Z');
+  assert.equal(secondScan.scan_error_alert.ok, true);
+  assert.equal(requests.length, 6);
+  assert.equal(requests[5].body.subject, requests[4].body.subject);
+  assert.equal(requests[5].body.text, requests[4].body.text);
+  assert.notEqual(keyAt(5), keyAt(4), 'a new scan-failure alert cycle gets a new key');
+
+  failNext = true;
+  const failedScan = await scan('2026-12-22T12:05:00Z');
+  assert.equal(failedScan.scan_error_alert.ok, false);
+  assert.equal(requests.length, 7);
+
+  const retriedScan = await scan('2026-12-22T12:10:00Z');
+  assert.equal(retriedScan.scan_error_alert.ok, true);
+  assert.equal(requests.length, 8);
+  assert.equal(keyAt(7), keyAt(6), 'a retry of the failed scan-failure alert reuses its key');
+});
+
 test('a queue row that becomes REFUNDED auto-resolves the stored finding', async () => {
   const queueFile = path.join(tempDir(), 'fulfillment_queue.log');
   fs.writeFileSync(queueFile, JSON.stringify({

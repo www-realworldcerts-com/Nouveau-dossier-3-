@@ -1071,7 +1071,7 @@ async function sendRunHealthAlert(runHealth, { env = process.env, fetchImpl = gl
 
 const scanFailureSources = (errors) => [...new Set(errors.map((item) => item.source))];
 
-async function sendScanFailureAlert(errors, { env = process.env, fetchImpl = globalThis.fetch } = {}) {
+async function sendScanFailureAlert(errors, { env = process.env, fetchImpl = globalThis.fetch, anchor = null } = {}) {
   const sources = scanFailureSources(errors).join(', ');
   const subject = `ACTION REQUIRED: refund reconciliation scan failed (${sources})`;
   const lines = errors.map((item) => `${item.source}: ${item.error}`);
@@ -1081,7 +1081,7 @@ async function sendScanFailureAlert(errors, { env = process.env, fetchImpl = glo
     'Check the PayPal API credentials and status, then run the reconciliation again.'
   ].join('\n\n');
   const to = supportAddress(env);
-  const result = await sendRefundAlertEmail({ to, subject, text }, { env, fetchImpl });
+  const result = await sendRefundAlertEmail({ to, subject, text, anchor }, { env, fetchImpl });
   return { to, ...result };
 }
 
@@ -1094,7 +1094,12 @@ async function maybeSendScanFailureAlert(errors, { env, fetchImpl, store, at, lo
     return !Number.isFinite(lastMs) || nowMs - lastMs >= cooldownMs;
   });
   if (!due.length) return { ok: true, skipped: 'THROTTLED' };
-  const result = await sendScanFailureAlert(due, { env, fetchImpl });
+  const previousAlertTimes = due
+    .map((item) => lastBySource[item.source] || null)
+    .filter(Boolean)
+    .sort();
+  const anchor = previousAlertTimes.length ? previousAlertTimes[previousAlertTimes.length - 1] : null;
+  const result = await sendScanFailureAlert(due, { env, fetchImpl, anchor });
   if (result.ok === true && store) {
     await store.saveScanFailureAlert(scanFailureSources(due), at);
   }
@@ -1345,7 +1350,7 @@ export async function checkRefundReconciliationWatchdog({
       'After the schedule is fixed, run the reconciliation with a larger --lookback-days value to cover the missing period.'
     ].join('\n\n');
     const to = supportAddress(env);
-    const result = await sendRefundAlertEmail({ to, subject, text }, { env, fetchImpl });
+    const result = await sendRefundAlertEmail({ to, subject, text, anchor: loaded?.lastAlertAt || null }, { env, fetchImpl });
     if (result.ok === true) await store.saveWatchdogAlert(at);
     return {
       stale: true,

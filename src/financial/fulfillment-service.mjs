@@ -287,7 +287,7 @@ async function enqueue(queue, entry) {
   }
 }
 
-export async function sendResendEmail({ to, subject, text, html, attachments = [] }, { fetchImpl = globalThis.fetch, apiKey, from } = {}) {
+export async function sendResendEmail({ to, subject, text, html, attachments = [], idempotencyKey = '' }, { fetchImpl = globalThis.fetch, apiKey, from } = {}) {
   if (!apiKey) return { ok: false, reason: 'MISSING_RESEND_API_KEY' };
   if (!from) return { ok: false, reason: 'MISSING_FULFILLMENT_FROM_EMAIL' };
   let response;
@@ -296,7 +296,8 @@ export async function sendResendEmail({ to, subject, text, html, attachments = [
       method: 'POST',
       headers: {
         authorization: `Bearer ${apiKey}`,
-        'content-type': 'application/json'
+        'content-type': 'application/json',
+        ...(idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : {})
       },
       body: JSON.stringify({ from, to: [to], subject, text, html, ...(attachments.length ? { attachments } : {}) }),
       signal: AbortSignal.timeout(15000)

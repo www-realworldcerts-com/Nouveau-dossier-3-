@@ -472,7 +472,10 @@ alert labels the summed value `total refund amount` and the CLI labels it
 they include `dispute_status` and `dispute_outcome` from PayPal (for example
 `status RESOLVED, outcome RESOLVED_SELLER_FAVOUR`), so support can see why a
 closed or seller-won dispute was not auto-revoked. `--no-alert` reports the
-findings without sending email. `--json` prints the full report.
+findings without sending email. `--json` prints the full report. Refund alert
+emails include a Resend `Idempotency-Key` header built from the recipient,
+subject and text, so a retry of the same alert does not send a duplicate email.
+A changed alert gets a new key, so a reminder uses a different key from the first alert.
 
 Support alerts are throttled per finding, using the finding's event timestamp
 from the fulfillment queue (`timestamp`) when it matches a queue row, or from
@@ -504,9 +507,11 @@ and `refund_currency`, migration 008 adds `dispute_status` and
 finding stays in state after its refund or dispute leaves the PayPal lookback
 window. Each run checks its current fulfillment queue row, and reminders
 continue on the cooldown until someone marks the finding resolved or the queue
-row is set to `REFUNDED`. A fixed finding is removed from state. Reminders also
-stop when a finding is no longer reported, or when someone marks the finding
-resolved:
+row is set to `REFUNDED`. When the queue row is `REFUNDED`, the next scan
+auto-resolves the stored finding by setting `resolved_at` and keeps the state
+row, so reminders stop without `--resolve`. This also covers auto-revoked
+findings. Reminders also stop when a finding is no longer reported, or when
+someone marks the finding resolved:
 
 ```bash
 npm run reconcile:refunds -- --resolve order:ORD-123

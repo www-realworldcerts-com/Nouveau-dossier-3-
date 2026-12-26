@@ -374,6 +374,44 @@ test('refund amount and currency stay in saved findings and reminder alerts', as
   assert.match(sent[1].text, /refund REF-PARTIAL \(1 of 2 refunds\); total refund amount -7\.50 USD/);
 });
 
+test('the alert lists each refund on its own line, including one with a missing amount', async () => {
+  const queueFile = path.join(tempDir(), 'fulfillment_queue.log');
+  fs.writeFileSync(queueFile, '');
+  const sent = [];
+  const report = await reconcileRefundedAccess({
+    paypal: fakePaypal({
+      refunds: [{
+        kind: 'refund',
+        refund_id: 'REF-LINE-1',
+        reference_id: 'CAP-LINES',
+        amount: '-7.50',
+        currency: 'USD',
+        created_at: '2026-12-20T09:00:00.000Z'
+      }, {
+        kind: 'refund',
+        refund_id: 'REF-LINE-MISSING',
+        reference_id: 'CAP-LINES',
+        created_at: '2026-12-20T09:05:00.000Z'
+      }]
+    }),
+    queueFile,
+    env: { RESEND_API_KEY: 're_test', REFUND_RECONCILIATION_MISSED_RUN_MS: String(10 * 365 * 86400000) },
+    fetchImpl: async (url, init) => {
+      sent.push(JSON.parse(init.body));
+      return new Response(JSON.stringify({ id: `email-${sent.length}` }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      });
+    }
+  });
+  assert.equal(report.live_access_count, 1);
+  assert.equal(report.live_access[0].refund_items.length, 2, 'the missing-amount refund is counted');
+  assert.equal(report.live_access[0].refund_amount, null, 'a missing amount leaves the total unknown');
+  assert.match(sent[0].text, /refund REF-LINE-1 \(1 of 2 refunds\)/);
+  assert.match(sent[0].text, /  - refund REF-LINE-1: -7\.50 USD on 2026-12-20T09:00:00\.000Z\n  - refund REF-LINE-MISSING: amount unknown on 2026-12-20T09:05:00\.000Z/);
+  assert.doesNotMatch(sent[0].text, /NaN/);
+});
+
 test('a saved refund total carries forward across scan windows without double counting', async () => {
   const queueFile = path.join(tempDir(), 'fulfillment_queue.log');
   fs.writeFileSync(queueFile, '');
@@ -587,6 +625,116 @@ test('a failed alert for a new refund keeps the old saved details so the next ru
   state = JSON.parse(fs.readFileSync(`${queueFile}.alerts.json`, 'utf8'));
   assert.equal(state['order:ORD-RETRY'].refund_amount, '-25.50');
   assert.equal(state['order:ORD-RETRY'].refund_items.length, 2);
+});
+
+test('refund alert emails send a stable idempotency key so retries do not duplicate', async () => {
+  const queueFile = path.join(tempDir(), 'fulfillment_queue.log');
+  fs.writeFileSync(queueFile, '');
+  const requests = [];
+  const base = {
+    queueFile,
+    env: { RESEND_API_KEY: 're_test', REFUND_RECONCILIATION_MISSED_RUN_MS: String(10 * 365 * 86400000) },
+    fetchImpl: async (url, init) => {
+      requests.push({ body: JSON.parse(init.body), headers: init.headers });
+      const status = requests.length === 1 ? 500 : 200;
+      return new Response(JSON.stringify(status === 200 ? { id: `email-${requests.length}` } : { message: 'alert down' }), {
+        status,
+        headers: { 'content-type': 'application/json' }
+      });
+    }
+  };
+  const refund = {
+    kind: 'refund',
+    refund_id: 'REF-IDEM',
+    reference_id: 'CAP-IDEM',
+    amount: '-19.00',
+    currency: 'USD',
+    created_at: '2026-12-20T09:00:00.000Z'
+  };
+
+  const failed = await reconcileRefundedAccess({
+    ...base,
+    paypal: fakePaypal({ refunds: [refund] }),
+    now: new Date('2026-12-20T09:05:00.000Z')
+  });
+  assert.equal(failed.alert.ok, false);
+
+  const retried = await reconcileRefundedAccess({
+    ...base,
+    paypal: fakePaypal({ refunds: [refund] }),
+    now: new Date('2026-12-20T09:10:00.000Z')
+  });
+  assert.equal(retried.alert.ok, true);
+  assert.equal(requests.length, 2);
+  assert.equal(requests[0].headers['Idempotency-Key'].length, 64);
+  assert.equal(requests[0].headers['Idempotency-Key'], requests[1].headers['Idempotency-Key'], 'a retry reuses the idempotency key');
+
+  const reminder = await reconcileRefundedAccess({
+    ...base,
+    paypal: fakePaypal({ refunds: [refund] }),
+    now: new Date('2026-12-21T09:10:00.000Z')
+  });
+  assert.equal(reminder.alert.reminder, true);
+  assert.equal(requests.length, 3);
+  assert.notEqual(requests[2].headers['Idempotency-Key'], requests[1].headers['Idempotency-Key'], 'a reminder gets its own idempotency key');
+});
+
+test('a queue row that becomes REFUNDED auto-resolves the stored finding', async () => {
+  const queueFile = path.join(tempDir(), 'fulfillment_queue.log');
+  fs.writeFileSync(queueFile, JSON.stringify({
+    order_id: 'ORD-AUTO',
+    capture_id: 'CAP-AUTO',
+    status: 'DELIVERED',
+    amount: 30,
+    currency: 'USD',
+    timestamp: '2026-12-20T09:00:00.000Z'
+  }) + '\n');
+  const sent = [];
+  const base = {
+    queueFile,
+    env: { RESEND_API_KEY: 're_test', REFUND_RECONCILIATION_MISSED_RUN_MS: String(10 * 365 * 86400000) },
+    fetchImpl: async (url, init) => {
+      sent.push(JSON.parse(init.body));
+      return new Response(JSON.stringify({ id: `email-${sent.length}` }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+  };
+  const partialRefund = {
+    kind: 'refund',
+    refund_id: 'REF-AUTO',
+    reference_id: 'CAP-AUTO',
+    amount: '-5.00',
+    currency: 'USD',
+    created_at: '2026-12-20T09:05:00.000Z'
+  };
+
+  const first = await reconcileRefundedAccess({
+    ...base,
+    paypal: fakePaypal({ refunds: [partialRefund] }),
+    now: new Date('2026-12-20T09:10:00.000Z')
+  });
+  assert.equal(first.live_access_count, 1);
+  assert.equal(first.alert.ok, true);
+  assert.equal(sent.length, 1);
+  let state = JSON.parse(fs.readFileSync(`${queueFile}.alerts.json`, 'utf8'));
+  assert.equal(state['order:ORD-AUTO'].resolved_at, null);
+
+  fs.appendFileSync(queueFile, JSON.stringify({
+    order_id: 'ORD-AUTO',
+    capture_id: 'CAP-AUTO',
+    status: 'REFUNDED',
+    access_revoked: true,
+    timestamp: '2026-12-20T09:20:00.000Z'
+  }) + '\n');
+  const resolved = await reconcileRefundedAccess({
+    ...base,
+    paypal: fakePaypal({ refunds: [partialRefund] }),
+    now: new Date('2026-12-20T09:25:00.000Z')
+  });
+  assert.equal(resolved.live_access_count, 0);
+  assert.equal(resolved.alert, null);
+  assert.equal(sent.length, 1, 'no alert is sent for an auto-resolved finding');
+  state = JSON.parse(fs.readFileSync(`${queueFile}.alerts.json`, 'utf8'));
+  assert.ok(state['order:ORD-AUTO'].resolved_at, 'the finding is marked resolved, not left open');
 });
 
 test('a persistent live-access finding alerts once per event timestamp window', async () => {
@@ -1722,7 +1870,6 @@ test('an unresolved Postgres finding reminds after it leaves the PayPal lookback
   let dbNowMs = Date.parse('2026-12-22T10:05:00.000Z');
   let queueStatus = 'DELIVERED';
   const state = new Map();
-  const deleted = [];
   const client = {
     async query(text, params = []) {
       const sql = String(text).replace(/\s+/g, ' ').trim();
@@ -1782,11 +1929,6 @@ test('an unresolved Postgres finding reminds after it leaves the PayPal lookback
         if (!row) return { rows: [] };
         row.resolved_at = new Date(dbNowMs).toISOString();
         return { rows: [{ fingerprint: params[0], resolved_at: row.resolved_at }] };
-      }
-      if (sql.startsWith('DELETE FROM refund_reconciliation_state WHERE fingerprint = $1')) {
-        deleted.push(params[0]);
-        state.delete(params[0]);
-        return { rows: [] };
       }
       throw new Error(`unexpected query: ${sql}`);
     }
@@ -1848,8 +1990,8 @@ test('an unresolved Postgres finding reminds after it leaves the PayPal lookback
     now: new Date(firstAt.getTime() + 72 * 60 * 60 * 1000)
   });
   assert.equal(fixed.live_access_count, 0);
-  assert.deepEqual(deleted, ['order:ORD-PERSIST']);
-  assert.equal(state.size, 0);
+  assert.equal(state.size, 1, 'a REFUNDED queue row keeps the resolved finding');
+  assert.ok(state.get('order:ORD-PERSIST').resolved_at);
 });
 
 test('the independent watchdog alerts support when the reconciliation schedule is stale', async () => {

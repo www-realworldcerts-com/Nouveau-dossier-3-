@@ -208,9 +208,48 @@ test('Postgres reminder continues for an unresolved finding after the PayPal loo
   });
   assert.equal(fixed.live_access_count, 0);
   const remaining = await db.query(
-    `SELECT fingerprint FROM refund_reconciliation_state WHERE fingerprint = 'order:ORD-REMIND'`
+    `SELECT resolved_at FROM refund_reconciliation_state WHERE fingerprint = 'order:ORD-REMIND'`
   );
-  assert.equal(remaining.rows.length, 0, 'a REFUNDED queue row removes the stored finding');
+  assert.equal(remaining.rows.length, 1, 'a REFUNDED queue row keeps the resolved finding');
+  assert.ok(remaining.rows[0].resolved_at);
+});
+
+test('Postgres auto-resolves a finding when its fulfillment_queue row becomes REFUNDED', async (t) => {
+  const { db, client } = await openMigratedDb(t);
+  await insertQueueRow(db, {
+    orderId: 'ORD-AUTO',
+    captureId: 'CAP-AUTO',
+    amount: 30,
+    currency: 'USD'
+  });
+  const { sent, fetchImpl } = emailCapture();
+
+  const first = await reconcileRefundedAccess({
+    paypal: fakePaypal({
+      refunds: [{ refund_id: 'REF-AUTO', reference_id: 'CAP-AUTO', amount: '-5.00', currency: 'USD' }]
+    }),
+    env,
+    client,
+    fetchImpl
+  });
+  assert.equal(first.live_access_count, 1);
+  assert.equal(first.alert.ok, true);
+  assert.equal(sent.length, 1);
+
+  await db.query(`UPDATE fulfillment_queue SET status = 'REFUNDED' WHERE order_id = 'ORD-AUTO'`);
+  const fixed = await reconcileRefundedAccess({
+    paypal: fakePaypal({}),
+    env,
+    client,
+    fetchImpl
+  });
+  assert.equal(fixed.live_access_count, 0);
+  assert.equal(fixed.alert, null);
+  assert.equal(sent.length, 1, 'no alert is sent for an auto-resolved finding');
+  const row = (await db.query(
+    `SELECT resolved_at FROM refund_reconciliation_state WHERE fingerprint = 'order:ORD-AUTO'`
+  )).rows[0];
+  assert.ok(row?.resolved_at, 'the finding is auto-resolved');
 });
 
 test('Postgres stores refund amount and currency on an unresolved finding and shows them in the alert', async (t) => {

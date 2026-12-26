@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -307,17 +308,6 @@ function fileAlertStateStore(file) {
       }
       if (changed) write(raw);
     },
-    async remove(fingerprints = []) {
-      const raw = read();
-      let changed = false;
-      for (const fingerprint of fingerprints) {
-        if (fingerprint in raw) {
-          delete raw[fingerprint];
-          changed = true;
-        }
-      }
-      if (changed) write(raw);
-    },
     async saveRun(at = new Date(), { clearScanFailureAlerts = true } = {}) {
       const raw = read();
       raw[FILE_RUN_STATE_KEY] = at.toISOString();
@@ -560,12 +550,6 @@ function postgresAlertStateStore(pg) {
         );
       }
     },
-    async remove(fingerprints = []) {
-      await ensureTable();
-      for (const fingerprint of fingerprints) {
-        await query('DELETE FROM refund_reconciliation_state WHERE fingerprint = $1', [fingerprint]);
-      }
-    },
     async saveRun(_at = new Date(), { clearScanFailureAlerts = true } = {}) {
       await ensureTable();
       // The database clock matches the now() returned by load and loadRunState.
@@ -729,7 +713,6 @@ function collectRefundItems(references) {
   for (const reference of references) {
     if ((reference?.kind || 'refund') !== 'refund') continue;
     const amountCents = parseRefundCents(reference?.refund_amount);
-    if (amountCents === null) continue;
     const key = refundItemKey(reference);
     if (items.has(key)) continue;
     items.set(key, {
@@ -756,6 +739,7 @@ function totalRefundAmount(items) {
   let cents = 0;
   let currency = null;
   for (const item of items) {
+    if (!Number.isFinite(item.amount_cents)) return { refund_amount: null, refund_currency: null };
     if (currency && item.currency && item.currency !== currency) {
       return { refund_amount: null, refund_currency: null };
     }
@@ -764,6 +748,13 @@ function totalRefundAmount(items) {
   }
   if (!items.length) return { refund_amount: null, refund_currency: null };
   return { refund_amount: formatRefundCents(cents), refund_currency: currency };
+}
+
+function formatRefundItemLine(item) {
+  const amount = Number.isFinite(item.amount_cents)
+    ? `${formatRefundCents(item.amount_cents)}${item.currency ? ` ${item.currency}` : ''}`
+    : 'amount unknown';
+  return `  - refund ${item.key || '(unknown)'}: ${amount}${item.created_at ? ` on ${item.created_at}` : ''}`;
 }
 
 /**
@@ -1004,6 +995,24 @@ function alertFingerprint(order) {
   return order.order_id ? `order:${order.order_id}` : `reference:${order.reference_id}`;
 }
 
+/** Same alert content gets the same key, so a Resend retry is de-duplicated. */
+function refundAlertIdempotencyKey({ to, subject, text }) {
+  return crypto.createHash('sha256')
+    .update(JSON.stringify([to, subject, text]))
+    .digest('hex');
+}
+
+function sendRefundAlertEmail({ to, subject, text }, { env, fetchImpl }) {
+  return sendResendEmail(
+    { to, subject, text, idempotencyKey: refundAlertIdempotencyKey({ to, subject, text }) },
+    {
+      fetchImpl,
+      apiKey: env.RESEND_API_KEY || '',
+      from: env.FULFILLMENT_FROM_EMAIL || 'billing@realworldcerts.com'
+    }
+  );
+}
+
 function alertCooldownMs(env) {
   const ms = Number(env.REFUND_RECONCILIATION_ALERT_COOLDOWN_MS);
   return Number.isFinite(ms) && ms >= 0 ? ms : DEFAULT_ALERT_COOLDOWN_MS;
@@ -1051,14 +1060,7 @@ async function sendRunHealthAlert(runHealth, { env = process.env, fetchImpl = gl
     'Check the Swarm Tick schedule and recent workflow runs. For a gap longer than the scan window, run the reconciliation with a larger --lookback-days value to cover the missing period.'
   ].join('\n\n');
   const to = supportAddress(env);
-  const result = await sendResendEmail(
-    { to, subject, text },
-    {
-      fetchImpl,
-      apiKey: env.RESEND_API_KEY || '',
-      from: env.FULFILLMENT_FROM_EMAIL || 'billing@realworldcerts.com'
-    }
-  );
+  const result = await sendRefundAlertEmail({ to, subject, text }, { env, fetchImpl });
   return { to, ...result };
 }
 
@@ -1074,14 +1076,7 @@ async function sendScanFailureAlert(errors, { env = process.env, fetchImpl = glo
     'Check the PayPal API credentials and status, then run the reconciliation again.'
   ].join('\n\n');
   const to = supportAddress(env);
-  const result = await sendResendEmail(
-    { to, subject, text },
-    {
-      fetchImpl,
-      apiKey: env.RESEND_API_KEY || '',
-      from: env.FULFILLMENT_FROM_EMAIL || 'billing@realworldcerts.com'
-    }
-  );
+  const result = await sendRefundAlertEmail({ to, subject, text }, { env, fetchImpl });
   return { to, ...result };
 }
 
@@ -1122,9 +1117,7 @@ async function sendLiveAccessAlert(orders, { env = process.env, fetchImpl = glob
       ? `; total refund amount ${order.refund_amount}${order.refund_currency ? ` ${order.refund_currency}` : ''}`
       : '';
     const refundLines = refundCount > 1
-      ? (order.refund_items || []).map((item) =>
-          `  - refund ${item.key || '(unknown)'}: ${formatRefundCents(item.amount_cents)}${item.currency ? ` ${item.currency}` : ''}${item.created_at ? ` on ${item.created_at}` : ''}`
-        ).join('\n')
+      ? (order.refund_items || []).map(formatRefundItemLine).join('\n')
       : '';
     const finding = alertFingerprint(order);
     const base = !order.order_id
@@ -1139,14 +1132,7 @@ async function sendLiveAccessAlert(orders, { env = process.env, fetchImpl = glob
     'After the finding is handled, stop reminders with: npm run reconcile:refunds -- --resolve <finding>. Marking a finding resolved only stops reminders; it does not revoke access.'
   ].join('\n\n');
   const to = supportAddress(env);
-  const result = await sendResendEmail(
-    { to, subject, text },
-    {
-      fetchImpl,
-      apiKey: env.RESEND_API_KEY || '',
-      from: env.FULFILLMENT_FROM_EMAIL || 'billing@realworldcerts.com'
-    }
-  );
+  const result = await sendRefundAlertEmail({ to, subject, text }, { env, fetchImpl });
   return { to, ...result };
 }
 
@@ -1232,8 +1218,8 @@ async function maybeSendLiveAccessAlert(orders, { env, fetchImpl, store, at, loa
 
 /**
  * Rebuild unresolved findings stored in state that are no longer in the PayPal
- * lookback window. A stored finding stays live until its fulfillment queue row
- * is REFUNDED; a resolved finding keeps its state row but stops reminding.
+ * lookback window. A stored finding is auto-resolved when its fulfillment queue
+ * row is REFUNDED; a resolved finding keeps its state row but stops reminding.
  */
 function persistedLiveAccessFindings({ state = {}, entries = [], current = [], fixed = new Set() }) {
   const byOrder = new Map();
@@ -1246,53 +1232,47 @@ function persistedLiveAccessFindings({ state = {}, entries = [], current = [], f
   }
   const currentFingerprints = new Set(current.map(alertFingerprint));
   const kept = [];
-  const removed = [];
+  const autoResolve = [];
   for (const [fingerprint, stored] of Object.entries(state)) {
     if (!stored) continue;
     let finding = null;
+    let queueRow = null;
     if (stored.order_id || fingerprint.startsWith('order:')) {
       const orderId = String(stored.order_id || fingerprint.slice('order:'.length)).trim();
       if (!orderId) continue;
-      const row = byOrder.get(orderId);
-      if (row && isRefundedStatus(row.status)) {
-        removed.push(fingerprint);
-        continue;
-      }
+      queueRow = byOrder.get(orderId) || null;
       finding = {
         ...findingDetails(stored),
         order_id: orderId,
         reference_id: null,
-        capture_id: row?.capture_id ?? stored.capture_id ?? null,
-        status: row ? queueEntryStatus(row) : (stored.status || null),
+        capture_id: queueRow?.capture_id ?? stored.capture_id ?? null,
+        status: queueRow ? queueEntryStatus(queueRow) : (stored.status || null),
         kind: stored.kind || 'refund'
       };
     } else if (stored.reference_id || fingerprint.startsWith('reference:')) {
       const referenceId = String(stored.reference_id || fingerprint.slice('reference:'.length)).trim();
       if (!referenceId) continue;
-      const row = byCapture.get(referenceId);
-      if (row && isRefundedStatus(row.status)) {
-        removed.push(fingerprint);
-        continue;
-      }
+      queueRow = byCapture.get(referenceId) || null;
       finding = {
         ...findingDetails(stored),
         order_id: null,
         reference_id: referenceId,
         capture_id: null,
-        status: row ? queueEntryStatus(row) : 'NO_QUEUE_ROW',
+        status: queueRow ? queueEntryStatus(queueRow) : 'NO_QUEUE_ROW',
         kind: stored.kind || 'refund'
       };
     }
     if (!finding) continue;
-    if (fixed.has(fingerprint)) {
-      removed.push(fingerprint);
+    const queueRefunded = queueRow && isRefundedStatus(queueRow.status);
+    if (queueRefunded || fixed.has(fingerprint)) {
+      if (!stored.resolved_at) autoResolve.push(fingerprint);
       continue;
     }
     finding.event_at = stored.last_event_at || null;
     if (currentFingerprints.has(fingerprint) || stored.resolved_at) continue;
     kept.push(finding);
   }
-  return { kept, removed };
+  return { kept, autoResolve };
 }
 
 /**
@@ -1353,14 +1333,7 @@ export async function checkRefundReconciliationWatchdog({
       'After the schedule is fixed, run the reconciliation with a larger --lookback-days value to cover the missing period.'
     ].join('\n\n');
     const to = supportAddress(env);
-    const result = await sendResendEmail(
-      { to, subject, text },
-      {
-        fetchImpl,
-        apiKey: env.RESEND_API_KEY || '',
-        from: env.FULFILLMENT_FROM_EMAIL || 'billing@realworldcerts.com'
-      }
-    );
+    const result = await sendRefundAlertEmail({ to, subject, text }, { env, fetchImpl });
     if (result.ok === true) await store.saveWatchdogAlert(at);
     return {
       stale: true,
@@ -1489,8 +1462,10 @@ export async function reconcileRefundedAccess({
       current: currentWithHistory,
       fixed: revokedFindings
     });
-    if (alertSupport && alertStateStore && persisted.removed.length) {
-      await alertStateStore.remove(persisted.removed);
+    if (alertStateStore && persisted.autoResolve.length) {
+      for (const fingerprint of persisted.autoResolve) {
+        await alertStateStore.markResolved(fingerprint, clockAt);
+      }
     }
     const liveAccess = [...currentWithHistory, ...persisted.kept];
     const alert = alertSupport && liveAccess.length

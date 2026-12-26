@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import path from 'node:path';
 
 import { getPostgresClient } from '../data/postgres-store.mjs';
@@ -64,6 +65,66 @@ async function orderIdForCaptureInPostgres(pg, captureId) {
     [captureId]
   );
   return result?.rows?.[0]?.order_id ? String(result.rows[0].order_id) : null;
+}
+
+function fileWebhookEventStore(queueFile) {
+  const eventsFile = `${queueFile}.webhook-events.json`;
+  const read = () => {
+    if (!fs.existsSync(eventsFile)) return {};
+    try {
+      const parsed = JSON.parse(fs.readFileSync(eventsFile, 'utf8'));
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+    } catch {
+      return {};
+    }
+  };
+  return {
+    async load(eventId) {
+      const saved = read()[eventId];
+      return saved && typeof saved === 'object' ? saved : null;
+    },
+    async save(eventId, outcome) {
+      const events = read();
+      events[eventId] = { outcome: String(outcome ?? 'UNKNOWN'), recorded_at: new Date().toISOString() };
+      fs.mkdirSync(path.dirname(eventsFile), { recursive: true });
+      fs.writeFileSync(eventsFile, `${JSON.stringify(events, null, 2)}\n`);
+    }
+  };
+}
+
+function postgresWebhookEventStore(pg) {
+  return {
+    async load(eventId) {
+      const result = await pg.query(
+        'SELECT outcome FROM paypal_webhook_events WHERE event_id = $1',
+        [eventId]
+      );
+      const row = result?.rows?.[0];
+      return row ? { outcome: row.outcome ?? null } : null;
+    },
+    async save(eventId, outcome) {
+      await pg.query(
+        `INSERT INTO paypal_webhook_events (event_id, outcome)
+         VALUES ($1, $2)
+         ON CONFLICT (event_id) DO UPDATE SET
+           outcome = EXCLUDED.outcome,
+           recorded_at = now()`,
+        [eventId, String(outcome ?? 'UNKNOWN')]
+      );
+    }
+  };
+}
+
+async function openWebhookEventStore({ env = process.env, client = null, queueFile = null } = {}) {
+  const { useFile, file } = selectedStore(env, queueFile);
+  if (useFile) return fileWebhookEventStore(file);
+  try {
+    const pg = client || await getPostgresClient(env);
+    if (pg) return postgresWebhookEventStore(pg);
+  } catch {
+    // A saved-event check must not stop a refund or dispute revocation.
+  }
+  return null;
 }
 
 /**
@@ -179,6 +240,97 @@ export async function revokeAccessForPayPalEvent(evt, {
     revoked_at: revokedAt,
     event_type: type
   };
+}
+
+/**
+ * Handle a verified PayPal refund or dispute webhook once per saved event ID.
+ * A repeat event returns `deduped: true` without a second revocation, email
+ * or support alert. The event ID is saved only after the revocation succeeds,
+ * or after the support alert succeeds, so a failed alert can retry.
+ */
+export async function processPayPalRevocationEvent(evt, {
+  env = process.env,
+  client = null,
+  queueFile = null,
+  now = new Date(),
+  fetchImpl = globalThis.fetch
+} = {}) {
+  const type = String(evt?.event_type ?? '').trim().toUpperCase();
+  if (!REVOCATION_EVENT_TYPES.has(type)) {
+    return { applied: false, reason: 'NOT_A_REFUND_EVENT', orderIds: [] };
+  }
+  const eventId = evt?.id ? String(evt.id).trim() : null;
+  const eventStore = eventId ? await openWebhookEventStore({ env, client, queueFile }) : null;
+  if (eventStore) {
+    try {
+      const saved = await eventStore.load(eventId);
+      if (saved) {
+        return {
+          applied: false,
+          deduped: true,
+          reason: 'ALREADY_PROCESSED',
+          orderIds: [],
+          event_type: type,
+          saved_outcome: saved.outcome ?? null
+        };
+      }
+    } catch (error) {
+      process.stderr.write(
+        `FINDING PAYPAL_WEBHOOK_EVENT_STORE_READ_FAILED [warning] Could not read saved event ${eventId}: ` +
+        `${error?.message ?? error}. The webhook continues without event dedupe.\n`
+      );
+    }
+  }
+
+  let revocation;
+  try {
+    revocation = await revokeAccessForPayPalEvent(evt, { env, client, queueFile, now });
+  } catch (err) {
+    revocation = {
+      applied: false,
+      reason: 'REVOCATION_FAILED',
+      error: String(err?.message ?? err).slice(0, 300),
+      orderIds: []
+    };
+  }
+
+  if (!['NOT_A_REFUND_EVENT', 'REVOKED'].includes(revocation.reason)) {
+    process.stderr.write(
+      `FINDING ACCESS_NOT_REVOKED [critical] A verified ${evt?.event_type ?? 'refund'} ` +
+      `could not revoke access (${revocation.reason})` +
+      `${revocation.capture_ids?.length ? ` for capture ${revocation.capture_ids.join(', ')}` : ''}. ` +
+      'Revoke the order by hand and check the fulfillment queue.\n'
+    );
+    try {
+      revocation.alert = await alertRevocationFailure(evt, revocation, { env, fetchImpl });
+    } catch (err) {
+      revocation.alert = {
+        ok: false,
+        reason: 'ALERT_FAILED',
+        error: String(err?.message ?? err).slice(0, 300)
+      };
+    }
+    if (revocation.alert.ok !== true) {
+      process.stderr.write(
+        `FINDING ACCESS_REVOCATION_ALERT_NOT_SENT [critical] Support was not emailed about the failed revocation ` +
+        `(${revocation.reason}): ${revocation.alert.reason ?? 'unknown'}.\n`
+      );
+    }
+  }
+
+  const completed = revocation.reason === 'REVOKED'
+    || (revocation.alert && revocation.alert.ok === true);
+  if (eventId && eventStore && completed) {
+    try {
+      await eventStore.save(eventId, revocation.reason);
+    } catch (error) {
+      process.stderr.write(
+        `FINDING PAYPAL_WEBHOOK_EVENT_STORE_WRITE_FAILED [warning] Could not save event ${eventId}: ` +
+        `${error?.message ?? error}. A repeat webhook can act again.\n`
+      );
+    }
+  }
+  return revocation;
 }
 
 /**

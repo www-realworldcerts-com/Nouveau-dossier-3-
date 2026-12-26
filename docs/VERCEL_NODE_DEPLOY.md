@@ -267,6 +267,17 @@ When a refund succeeds:
    `FINDING ACCESS_REVOCATION_ALERT_NOT_SENT [critical]`; revoke and notify the
    buyer by hand.
 
+A verified PayPal refund or dispute webhook (refund, capture reversal or
+created dispute) is handled once per event ID. The event ID is saved in
+`paypal_webhook_events` in Postgres (migration 010; run `npm run db:migrate`)
+or in `<queue file>.webhook-events.json` for a local queue. A repeated webhook
+with a saved event ID returns `accessRevocation.deduped: true` with
+`reason: 'ALREADY_PROCESSED'` and does not revoke access again, send another
+email or alert support again. The event ID is saved only after the revocation
+succeeds or the support alert is sent, so a failed alert can retry. If the
+saved event store cannot be read or written, the webhook logs a warning and
+still tries the revocation.
+
 ### Scheduled refund and dispute reconciliation
 
 A verified refund or dispute webhook can fail to write the `REFUNDED` row.

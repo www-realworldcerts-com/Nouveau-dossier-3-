@@ -11,7 +11,7 @@ import {
   markRefundFindingResolved,
   reconcileRefundedAccess
 } from '../src/financial/refund-reconciliation.mjs';
-import { isOrderRevoked } from '../src/financial/access-revocation.mjs';
+import { isOrderRevoked, processPayPalRevocationEvent } from '../src/financial/access-revocation.mjs';
 import {
   appendFulfillmentQueueEntry,
   createPostgresFulfillmentQueue
@@ -774,6 +774,53 @@ test('Postgres run-health gap alert retry reuses its key and a clean scan keeps 
   assert.equal(nextCycle.run_health.alert.ok, true);
   assert.equal(requests.length, 3);
   assert.notEqual(requests[2].headers['Idempotency-Key'], requests[1].headers['Idempotency-Key'], 'a new gap cycle gets a new key');
+});
+
+test('Postgres saves a PayPal webhook event ID and skips a repeated refund webhook', async (t) => {
+  const { db, client } = await openMigratedDb(t);
+  await insertQueueRow(db, { orderId: 'ORD-WH-PG-1', captureId: 'CAP-WH-PG-1' });
+  const { fetchImpl } = emailCapture();
+  const event = {
+    id: 'WH-PG-EVENT-1',
+    event_type: 'PAYMENT.CAPTURE.REFUNDED',
+    create_time: '2026-12-22T10:00:00.000Z',
+    resource: {
+      id: 'REF-PG-1',
+      status: 'COMPLETED',
+      amount: { value: '19.00', currency_code: 'USD' },
+      links: [
+        { rel: 'self', href: 'https://api.paypal.com/v2/payments/refunds/REF-PG-1' },
+        { rel: 'up', href: 'https://api.paypal.com/v2/payments/captures/CAP-WH-PG-1' }
+      ]
+    }
+  };
+
+  const first = await processPayPalRevocationEvent(event, {
+    env,
+    client,
+    fetchImpl,
+    now: new Date('2026-12-22T10:00:00.000Z')
+  });
+  assert.equal(first.applied, true);
+  assert.equal(first.reason, 'REVOKED');
+  const second = await processPayPalRevocationEvent(event, {
+    env,
+    client,
+    fetchImpl,
+    now: new Date('2026-12-22T10:05:00.000Z')
+  });
+  assert.equal(second.deduped, true);
+  assert.equal(second.reason, 'ALREADY_PROCESSED');
+
+  const saved = await db.query(
+    "SELECT outcome FROM paypal_webhook_events WHERE event_id = 'WH-PG-EVENT-1'"
+  );
+  assert.equal(saved.rows[0].outcome, 'REVOKED');
+  const row = (await db.query(
+    "SELECT status, payload FROM fulfillment_queue WHERE order_id = 'ORD-WH-PG-1'"
+  )).rows[0];
+  assert.equal(row.status, 'REFUNDED');
+  assert.equal(row.payload.revoked_at, '2026-12-22T10:00:00.000Z', 'a repeated webhook does not write a second revocation');
 });
 
 test('Postgres throttles scan failures per source and clears the alerts after a successful scan', async (t) => {

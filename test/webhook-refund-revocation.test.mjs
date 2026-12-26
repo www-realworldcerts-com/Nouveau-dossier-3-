@@ -5,7 +5,7 @@ import path from 'node:path';
 import { Readable } from 'node:stream';
 import test from 'node:test';
 
-import { alertRevocationFailure, isOrderRevoked, revokeAccessForPayPalEvent } from '../src/financial/access-revocation.mjs';
+import { alertRevocationFailure, isOrderRevoked, processPayPalRevocationEvent, revokeAccessForPayPalEvent } from '../src/financial/access-revocation.mjs';
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'webhook-revoke-'));
 const queueFile = path.join(dir, 'fulfillment_queue.log');
@@ -293,6 +293,100 @@ test('a revocation record write failure alerts support with the order id and eve
   assert.match(sentEmails[0].text, /PAYMENT\.CAPTURE\.REFUNDED/);
   assert.match(sentEmails[0].text, /WH-REFUND-WRITEFAIL-1/);
   assert.match(sentEmails[0].text, /QUEUE_WRITE_FAILED/);
+});
+
+test('a repeated refund or dispute webhook reuses the saved event ID and does not revoke or alert twice', async () => {
+  fs.writeFileSync(queueFile, JSON.stringify({
+    order_id: 'ORDER-WH-EVENT-REFUND-1',
+    capture_id: 'CAP-WH-EVENT-REFUND-1',
+    status: 'DELIVERED'
+  }) + '\n');
+  const sentEmails = [];
+  const fetchImpl = async (url, init) => {
+    if (String(url).includes('api.resend.com')) {
+      sentEmails.push(JSON.parse(init.body));
+      return new Response(JSON.stringify({ id: `email-${sentEmails.length}` }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      });
+    }
+    throw new Error(`unexpected fetch: ${url}`);
+  };
+  const env = {
+    RESEND_API_KEY: 're_test_webhook',
+    FULFILLMENT_SUPPORT_EMAIL: 'support@realworldcerts.com'
+  };
+  const refundEvent = {
+    id: 'WH-EVENT-REFUND-1',
+    event_type: 'PAYMENT.CAPTURE.REFUNDED',
+    create_time: '2026-12-22T10:00:00.000Z',
+    resource: {
+      id: 'REFUND-EVENT-1',
+      status: 'COMPLETED',
+      amount: { value: '19.00', currency_code: 'USD' },
+      links: [
+        { rel: 'self', href: 'https://api.paypal.com/v2/payments/refunds/REFUND-EVENT-1' },
+        { rel: 'up', href: 'https://api.paypal.com/v2/payments/captures/CAP-WH-EVENT-REFUND-1' }
+      ]
+    }
+  };
+
+  const firstRefund = await processPayPalRevocationEvent(refundEvent, {
+    env,
+    queueFile,
+    fetchImpl,
+    now: new Date('2026-12-22T10:00:00.000Z')
+  });
+  const secondRefund = await processPayPalRevocationEvent(refundEvent, {
+    env,
+    queueFile,
+    fetchImpl,
+    now: new Date('2026-12-22T10:05:00.000Z')
+  });
+  assert.equal(firstRefund.applied, true);
+  assert.equal(firstRefund.reason, 'REVOKED');
+  assert.equal(secondRefund.applied, false);
+  assert.equal(secondRefund.deduped, true);
+  assert.equal(secondRefund.reason, 'ALREADY_PROCESSED');
+  assert.equal(secondRefund.saved_outcome, 'REVOKED');
+  const rows = fs.readFileSync(queueFile, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+  assert.equal(
+    rows.filter((row) => row.order_id === 'ORDER-WH-EVENT-REFUND-1' && row.status === 'REFUNDED').length,
+    1,
+    'a repeated refund webhook does not revoke the order twice'
+  );
+
+  const disputeEvent = {
+    id: 'WH-EVENT-DISPUTE-1',
+    event_type: 'CUSTOMER.DISPUTE.CREATED',
+    create_time: '2026-12-22T10:10:00.000Z',
+    resource: {
+      dispute_id: 'PP-D-EVENT-1',
+      disputed_transactions: [{ seller_transaction_id: 'CAP-WH-EVENT-DISPUTE-UNKNOWN' }]
+    }
+  };
+  const firstDispute = await processPayPalRevocationEvent(disputeEvent, {
+    env,
+    queueFile,
+    fetchImpl,
+    now: new Date('2026-12-22T10:10:00.000Z')
+  });
+  const secondDispute = await processPayPalRevocationEvent(disputeEvent, {
+    env,
+    queueFile,
+    fetchImpl,
+    now: new Date('2026-12-22T10:15:00.000Z')
+  });
+  assert.equal(firstDispute.reason, 'ORDER_NOT_FOUND');
+  assert.equal(firstDispute.alert.ok, true);
+  assert.equal(secondDispute.deduped, true);
+  assert.equal(secondDispute.reason, 'ALREADY_PROCESSED');
+  assert.equal(secondDispute.alert, undefined);
+  assert.equal(sentEmails.length, 1, 'a repeated dispute webhook does not send a second email');
+
+  const saved = JSON.parse(fs.readFileSync(`${queueFile}.webhook-events.json`, 'utf8'));
+  assert.equal(saved['WH-EVENT-REFUND-1'].outcome, 'REVOKED');
+  assert.equal(saved['WH-EVENT-DISPUTE-1'].outcome, 'ORDER_NOT_FOUND');
 });
 
 test('a webhook revocation alert retry reuses its idempotency key while a new event gets a new key', async () => {

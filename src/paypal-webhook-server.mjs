@@ -33,7 +33,7 @@ import {
 import { enforceAuthorityProtocol } from "./authority.mjs";
 import { addSecurityHeaders, validateRequest } from "./security-middleware.mjs";
 import { courseMaterialFor, escapeHtml, fulfillPaidOrder, verifyAccessToken } from "./financial/fulfillment-service.mjs";
-import { alertRevocationFailure, isOrderRevoked, revokeAccessForPayPalEvent } from "./financial/access-revocation.mjs";
+import { isOrderRevoked, processPayPalRevocationEvent } from "./financial/access-revocation.mjs";
 import { isCourseSellable } from "./sales/course-content.mjs";
 import { fulfillVerifiedWebhookEvent } from "./financial/webhook-fulfillment.mjs";
 import { loadCourseCatalog, productsFromCatalog, storefrontPricePayload } from "./sales/course-catalog.mjs";
@@ -2628,10 +2628,10 @@ if (args.check === true || args["config-check"] === true) {
     }
 
     // A refund or chargeback made in PayPal never runs the admin script. Stop
-    // that buyer's access link here, from the same verified event.
+    // that buyer's access link here, once per saved event ID.
     let accessRevocation;
     try {
-      accessRevocation = await revokeAccessForPayPalEvent(evt);
+      accessRevocation = await processPayPalRevocationEvent(evt);
     } catch (err) {
       accessRevocation = {
         applied: false,
@@ -2639,29 +2639,6 @@ if (args.check === true || args["config-check"] === true) {
         error: truncate(err?.message ?? String(err), 300),
         orderIds: []
       };
-    }
-    if (!["NOT_A_REFUND_EVENT", "REVOKED"].includes(accessRevocation.reason)) {
-      process.stderr.write(
-        `FINDING ACCESS_NOT_REVOKED [critical] A verified ${evt?.event_type ?? "refund"} ` +
-        `could not revoke access (${accessRevocation.reason})` +
-        `${accessRevocation.capture_ids?.length ? ` for capture ${accessRevocation.capture_ids.join(", ")}` : ""}. ` +
-        "Revoke the order by hand and check the fulfillment queue.\n"
-      );
-      try {
-        accessRevocation.alert = await alertRevocationFailure(evt, accessRevocation);
-      } catch (err) {
-        accessRevocation.alert = {
-          ok: false,
-          reason: "ALERT_FAILED",
-          error: truncate(err?.message ?? String(err), 300)
-        };
-      }
-      if (accessRevocation.alert.ok !== true) {
-        process.stderr.write(
-          `FINDING ACCESS_REVOCATION_ALERT_NOT_SENT [critical] Support was not emailed about the failed revocation ` +
-          `(${accessRevocation.reason}): ${accessRevocation.alert.reason ?? "unknown"}.\n`
-        );
-      }
     }
 
     const revenueCfg = getRevenueConfigFromEnv();

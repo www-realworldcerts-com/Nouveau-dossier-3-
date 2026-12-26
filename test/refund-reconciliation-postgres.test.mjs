@@ -723,6 +723,59 @@ test('Postgres watchdog alerts support when the reconciliation schedule is stale
   assert.equal(sent.length, 2, 'a fresh scan sends no alert');
 });
 
+test('Postgres run-health gap alert retry reuses its key and a clean scan keeps the anchor', async (t) => {
+  const { db, client } = await openMigratedDb(t);
+  const requests = [];
+  let failNext = true;
+  const fetchImpl = async (url, init) => {
+    requests.push({ headers: init.headers, body: JSON.parse(init.body) });
+    if (failNext) {
+      failNext = false;
+      return new Response(JSON.stringify({ message: 'alert down' }), {
+        status: 500,
+        headers: { 'content-type': 'application/json' }
+      });
+    }
+    return new Response(JSON.stringify({ id: `email-${requests.length}` }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' }
+    });
+  };
+  await db.query(
+    `INSERT INTO refund_reconciliation_runs (job, last_success_at)
+     VALUES ('refund_reconciliation', now() - interval '2 hours')`
+  );
+
+  const failed = await reconcileRefundedAccess({ paypal: fakePaypal({}), env, client, fetchImpl });
+  assert.equal(failed.run_health.alert.ok, false);
+  const retried = await reconcileRefundedAccess({ paypal: fakePaypal({}), env, client, fetchImpl });
+  assert.equal(retried.run_health.alert.ok, true);
+  assert.equal(requests.length, 2);
+  assert.equal(requests[1].headers['Idempotency-Key'], requests[0].headers['Idempotency-Key'], 'a retry reuses the gap alert key');
+  const anchor = await db.query(
+    `SELECT count(*)::int AS n FROM refund_reconciliation_watchdog
+     WHERE job = 'refund_reconciliation_run_health_anchor'`
+  );
+  assert.equal(anchor.rows[0].n, 1, 'a sent gap alert stores the run-health anchor');
+
+  const clean = await reconcileRefundedAccess({ paypal: fakePaypal({}), env, client, fetchImpl });
+  assert.equal(clean.run_health.alert, null);
+  const kept = await db.query(
+    `SELECT count(*)::int AS n FROM refund_reconciliation_watchdog
+     WHERE job = 'refund_reconciliation_run_health_anchor'`
+  );
+  assert.equal(kept.rows[0].n, 1, 'a clean scan keeps the run-health anchor');
+
+  await db.query(
+    `UPDATE refund_reconciliation_runs SET last_success_at = now() - interval '2 hours'
+     WHERE job = 'refund_reconciliation'`
+  );
+  const nextCycle = await reconcileRefundedAccess({ paypal: fakePaypal({}), env, client, fetchImpl });
+  assert.equal(nextCycle.run_health.alert.ok, true);
+  assert.equal(requests.length, 3);
+  assert.notEqual(requests[2].headers['Idempotency-Key'], requests[1].headers['Idempotency-Key'], 'a new gap cycle gets a new key');
+});
+
 test('Postgres throttles scan failures per source and clears the alerts after a successful scan', async (t) => {
   const { db, client } = await openMigratedDb(t);
   const { sent, fetchImpl } = emailCapture();

@@ -196,6 +196,7 @@ function fileFulfillmentQueue(file) {
 const FILE_RUN_STATE_KEY = '__last_success_at';
 const FILE_WATCHDOG_ALERT_KEY = '__watchdog_alert_at';
 const FILE_WATCHDOG_ANCHOR_KEY = '__watchdog_anchor_at';
+const FILE_RUN_HEALTH_ANCHOR_KEY = '__run_health_anchor_at';
 const FILE_SCAN_FAILURE_ALERT_PREFIX = '__scan_failure_alert_at:';
 const FILE_SCAN_FAILURE_ANCHOR_PREFIX = '__scan_failure_anchor_at:';
 
@@ -265,7 +266,15 @@ function fileAlertStateStore(file) {
           scanFailureAnchorAt[key.slice(FILE_SCAN_FAILURE_ANCHOR_PREFIX.length)] = value;
         }
       }
-      return { entries, now: at.toISOString(), lastSuccessAt, lastAlertAt, scanFailureAlertAt, scanFailureAnchorAt };
+      return {
+        entries,
+        now: at.toISOString(),
+        lastSuccessAt,
+        lastAlertAt,
+        runHealthAnchorAt: fileStamp(raw, FILE_RUN_HEALTH_ANCHOR_KEY),
+        scanFailureAlertAt,
+        scanFailureAnchorAt
+      };
     },
     async loadRunState(at = new Date()) {
       const raw = read();
@@ -309,10 +318,11 @@ function fileAlertStateStore(file) {
       }
       if (changed) write(raw);
     },
-    async saveRun(at = new Date(), { clearScanFailureAlerts = true } = {}) {
+    async saveRun(at = new Date(), { clearScanFailureAlerts = true, runHealthAlertSent = false } = {}) {
       const raw = read();
       raw[FILE_RUN_STATE_KEY] = at.toISOString();
       delete raw[FILE_WATCHDOG_ALERT_KEY];
+      if (runHealthAlertSent) raw[FILE_RUN_HEALTH_ANCHOR_KEY] = at.toISOString();
       if (clearScanFailureAlerts) {
         for (const key of Object.keys(raw)) {
           if (!key.startsWith(FILE_SCAN_FAILURE_ALERT_PREFIX)) continue;
@@ -389,6 +399,7 @@ const CREATE_WATCHDOG_ALERT_TABLE = `CREATE TABLE IF NOT EXISTS refund_reconcili
 )`;
 const RUN_JOB = 'refund_reconciliation';
 const RUN_WATCHDOG_ANCHOR_JOB = 'refund_reconciliation_watchdog_anchor';
+const RUN_HEALTH_ANCHOR_JOB = 'refund_reconciliation_run_health_anchor';
 const RUN_SCAN_FAILURE_JOB_PREFIX = 'refund_reconciliation_scan_failure:';
 const RUN_SCAN_FAILURE_ANCHOR_JOB_PREFIX = 'refund_reconciliation_scan_failure_anchor:';
 const RUN_LOCK_KEY = 'refund_reconciliation_run';
@@ -490,6 +501,7 @@ function postgresAlertStateStore(pg) {
         now: clockNow ? new Date(clockNow).toISOString() : at.toISOString(),
         lastSuccessAt,
         lastAlertAt: await loadAlertTime(RUN_JOB),
+        runHealthAnchorAt: await loadAlertTime(RUN_HEALTH_ANCHOR_JOB),
         scanFailureAlertAt,
         scanFailureAnchorAt
       };
@@ -576,7 +588,7 @@ function postgresAlertStateStore(pg) {
         );
       }
     },
-    async saveRun(_at = new Date(), { clearScanFailureAlerts = true } = {}) {
+    async saveRun(_at = new Date(), { clearScanFailureAlerts = true, runHealthAlertSent = false } = {}) {
       await ensureTable();
       // The database clock matches the now() returned by load and loadRunState.
       const result = await query(
@@ -615,6 +627,7 @@ function postgresAlertStateStore(pg) {
           [RUN_JOB]
         );
       }
+      if (runHealthAlertSent) await saveAlertTime(RUN_HEALTH_ANCHOR_JOB);
       const stamp = result?.rows?.[0]?.last_success_at;
       return stamp ? new Date(stamp).toISOString() : null;
     },
@@ -1058,9 +1071,16 @@ function refundAlertIdempotencyKey({ to, subject, text, anchor = null }) {
     .digest('hex');
 }
 
-function sendRefundAlertEmail({ to, subject, text, anchor = null }, { env, fetchImpl }) {
+// idempotencyText keeps the key stable when only the alert text moves, such as
+// the rounded gap in a run gap or watchdog retry.
+function sendRefundAlertEmail({ to, subject, text, anchor = null, idempotencyText = null }, { env, fetchImpl }) {
   return sendResendEmail(
-    { to, subject, text, idempotencyKey: refundAlertIdempotencyKey({ to, subject, text, anchor }) },
+    {
+      to,
+      subject,
+      text,
+      idempotencyKey: refundAlertIdempotencyKey({ to, subject, text: idempotencyText ?? text, anchor })
+    },
     {
       fetchImpl,
       apiKey: env.RESEND_API_KEY || '',
@@ -1101,7 +1121,7 @@ function formatGap(ms) {
   return `${Math.round(hours / 24)} days`;
 }
 
-async function sendRunHealthAlert(runHealth, { env = process.env, fetchImpl = globalThis.fetch } = {}) {
+async function sendRunHealthAlert(runHealth, { env = process.env, fetchImpl = globalThis.fetch, anchor = null } = {}) {
   const reasons = [];
   if (runHealth.missed_run) {
     reasons.push(`No scheduled refund reconciliation run succeeded for ${formatGap(runHealth.gap_ms)} (last success: ${runHealth.last_success_at}).`);
@@ -1116,7 +1136,10 @@ async function sendRunHealthAlert(runHealth, { env = process.env, fetchImpl = gl
     'Check the Swarm Tick schedule and recent workflow runs. For a gap longer than the scan window, run the reconciliation with a larger --lookback-days value to cover the missing period.'
   ].join('\n\n');
   const to = supportAddress(env);
-  const result = await sendRefundAlertEmail({ to, subject, text }, { env, fetchImpl });
+  const result = await sendRefundAlertEmail(
+    { to, subject, text, anchor, idempotencyText: 'refund reconciliation run gap' },
+    { env, fetchImpl }
+  );
   return { to, ...result };
 }
 
@@ -1416,7 +1439,16 @@ export async function checkRefundReconciliationWatchdog({
       'After the schedule is fixed, run the reconciliation with a larger --lookback-days value to cover the missing period.'
     ].join('\n\n');
     const to = supportAddress(env);
-    const result = await sendRefundAlertEmail({ to, subject, text, anchor: loaded?.lastAlertAnchorAt || loaded?.lastAlertAt || null }, { env, fetchImpl });
+    const result = await sendRefundAlertEmail(
+      {
+        to,
+        subject,
+        text,
+        anchor: loaded?.lastAlertAnchorAt || loaded?.lastAlertAt || null,
+        idempotencyText: 'refund reconciliation watchdog'
+      },
+      { env, fetchImpl }
+    );
     if (result.ok === true) await store.saveWatchdogAlert(at);
     return {
       stale: true,
@@ -1591,7 +1623,10 @@ export async function reconcileRefundedAccess({
       })
       : null;
     if (alertSupport && alertStateStore && !loaded.errors.length) {
-      const saveRun = () => alertStateStore.saveRun(clockAt, { clearScanFailureAlerts: !scanFailures.length });
+      const saveRun = (options = {}) => alertStateStore.saveRun(clockAt, {
+        clearScanFailureAlerts: !scanFailures.length,
+        ...options
+      });
       const gapProblem = runHealth.missed_run || runHealth.gap_exceeds_lookback;
       if (gapProblem) {
         if (alertState?.lastAlertAt) {
@@ -1600,9 +1635,13 @@ export async function reconcileRefundedAccess({
           runHealth.alert = { ok: true, skipped: 'ALREADY_ALERTED' };
           await saveRun();
         } else {
-          const runAlert = await sendRunHealthAlert(runHealth, { env, fetchImpl });
+          const runAlert = await sendRunHealthAlert(runHealth, {
+            env,
+            fetchImpl,
+            anchor: alertState?.runHealthAnchorAt
+          });
           runHealth.alert = runAlert;
-          if (runAlert.ok === true) await saveRun();
+          if (runAlert.ok === true) await saveRun({ runHealthAlertSent: true });
         }
       } else {
         await saveRun();

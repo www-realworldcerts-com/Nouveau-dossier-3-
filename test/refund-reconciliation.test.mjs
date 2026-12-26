@@ -1050,6 +1050,61 @@ test('a watchdog alert after its alert time is cleared gets a new key while the 
   assert.equal(keyAt(4), keyAt(3), 'a retry of the failed watchdog alert reuses its key');
 });
 
+test('a watchdog alert retry reuses its key when the rounded gap changes between the failed send and the retry', async () => {
+  const queueFile = path.join(tempDir(), 'fulfillment_queue.log');
+  fs.writeFileSync(queueFile, '');
+  const stateFile = `${queueFile}.alerts.json`;
+  fs.writeFileSync(stateFile, JSON.stringify({
+    __last_success_at: '2026-12-22T10:00:00.000Z'
+  }));
+  const requests = [];
+  let failNext = true;
+  const fetchImpl = async (url, init) => {
+    requests.push({ headers: init.headers, body: JSON.parse(init.body) });
+    if (failNext) {
+      failNext = false;
+      return new Response(JSON.stringify({ message: 'alert down' }), {
+        status: 500,
+        headers: { 'content-type': 'application/json' }
+      });
+    }
+    return new Response(JSON.stringify({ id: `email-${requests.length}` }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' }
+    });
+  };
+  const env = {
+    RESEND_API_KEY: 're_test',
+    REFUND_RECONCILIATION_MISSED_RUN_MS: String(60 * 60 * 1000),
+    REFUND_RECONCILIATION_ALERT_COOLDOWN_MS: String(60 * 60 * 1000)
+  };
+  const watchdog = (now) => checkRefundReconciliationWatchdog({
+    queueFile,
+    env,
+    fetchImpl,
+    now: new Date(now)
+  });
+  const keyAt = (index) => requests[index].headers['Idempotency-Key'];
+
+  const failed = await watchdog('2026-12-22T12:05:00Z');
+  assert.equal(failed.alert.ok, false);
+  assert.equal(requests.length, 1);
+  assert.match(requests[0].body.text, /last successful scan was 2 hours ago/);
+
+  const retried = await watchdog('2026-12-22T12:35:00Z');
+  assert.equal(retried.alert.ok, true);
+  assert.equal(requests.length, 2);
+  assert.equal(requests[1].body.subject, requests[0].body.subject);
+  assert.match(requests[1].body.text, /last successful scan was 3 hours ago/);
+  assert.notEqual(requests[1].body.text, requests[0].body.text, 'the rounded gap changed between the failed send and the retry');
+  assert.equal(keyAt(1), keyAt(0), 'a retry with changed gap text reuses its key');
+
+  const nextCycle = await watchdog('2026-12-22T13:36:00Z');
+  assert.equal(nextCycle.alert.ok, true);
+  assert.equal(requests.length, 3);
+  assert.notEqual(keyAt(2), keyAt(1), 'a new watchdog cooldown cycle gets a new key');
+});
+
 test('a live-access finding with an invalid event time throttles, reminds, and reuses retry keys', async () => {
   const queueFile = path.join(tempDir(), 'fulfillment_queue.log');
   fs.writeFileSync(queueFile, [
@@ -1356,6 +1411,73 @@ test('alerts support when a scheduled run is missed or the scan gap exceeds the 
   assert.equal(sent.length, 3);
   assert.match(sent[2].subject, /scan window/);
   assert.match(sent[2].text, /90-day scan window, so some refunds or disputes were not scanned/);
+});
+
+test('a run-health gap alert retry reuses its key when the gap text changes, and a new cycle gets a new key', async () => {
+  const queueFile = path.join(tempDir(), 'fulfillment_queue.log');
+  fs.writeFileSync(queueFile, '');
+  const stateFile = `${queueFile}.alerts.json`;
+  fs.writeFileSync(stateFile, JSON.stringify({
+    __last_success_at: '2026-12-22T10:00:00.000Z'
+  }));
+  const requests = [];
+  let failNext = true;
+  const fetchImpl = async (url, init) => {
+    requests.push({ headers: init.headers, body: JSON.parse(init.body) });
+    if (failNext) {
+      failNext = false;
+      return new Response(JSON.stringify({ message: 'alert down' }), {
+        status: 500,
+        headers: { 'content-type': 'application/json' }
+      });
+    }
+    return new Response(JSON.stringify({ id: `email-${requests.length}` }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' }
+    });
+  };
+  const env = {
+    RESEND_API_KEY: 're_test',
+    REFUND_RECONCILIATION_MISSED_RUN_MS: String(60 * 60 * 1000)
+  };
+  const run = (now) => reconcileRefundedAccess({
+    paypal: fakePaypal({}),
+    queueFile,
+    env,
+    fetchImpl,
+    now: new Date(now)
+  });
+  const keyAt = (index) => requests[index].headers['Idempotency-Key'];
+
+  const failed = await run('2026-12-22T12:05:00Z');
+  assert.equal(failed.run_health.alert.ok, false);
+  assert.equal(requests.length, 1);
+  let state = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+  assert.equal(state.__last_success_at, '2026-12-22T10:00:00.000Z', 'a failed gap alert does not update the run state');
+  assert.equal(state.__run_health_anchor_at, undefined, 'a failed gap alert stores no anchor');
+
+  const retried = await run('2026-12-22T12:35:00Z');
+  assert.equal(retried.run_health.alert.ok, true);
+  assert.equal(requests.length, 2);
+  assert.equal(requests[1].body.subject, requests[0].body.subject);
+  assert.notEqual(requests[1].body.text, requests[0].body.text, 'the rounded gap changed between tries');
+  assert.equal(keyAt(1), keyAt(0), 'a retry with changed gap text reuses its key');
+
+  state = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+  assert.equal(state.__run_health_anchor_at, '2026-12-22T12:35:00.000Z');
+  assert.equal(state.__last_success_at, '2026-12-22T12:35:00.000Z');
+
+  const clean = await run('2026-12-22T12:45:00Z');
+  assert.equal(clean.run_health.alert, null);
+  state = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+  assert.equal(state.__run_health_anchor_at, '2026-12-22T12:35:00.000Z', 'a clean scan keeps the run-health anchor');
+
+  const nextCycle = await run('2026-12-22T14:00:00Z');
+  assert.equal(nextCycle.run_health.alert.ok, true);
+  assert.equal(requests.length, 3);
+  assert.notEqual(keyAt(2), keyAt(0), 'a new gap cycle gets a new key');
+  state = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+  assert.equal(state.__run_health_anchor_at, '2026-12-22T14:00:00.000Z');
 });
 
 test('the catch-up scan starts one day before the last success and is capped at 90 days', async () => {

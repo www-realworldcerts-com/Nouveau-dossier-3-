@@ -342,8 +342,14 @@ second subject and its email say that some refunds or disputes were not
 scanned. The JSON report has `run_health` with `last_success_at`, `gap_ms`,
 `scan_window_days`, `missed_run`, `gap_exceeds_lookback` and `alert`; the CLI
 prints `RUN GAP:` and `schedule alert: sent`. A failed gap alert is retried on the next run because
-`last_success_at` is updated only after the alert succeeds. A gap alert does
-not change the exit code `2` rule, and a failed alert exits `1` with
+`last_success_at` is updated only after the alert succeeds. A separate run-health anchor
+time is stored in `refund_reconciliation_watchdog` in Postgres (job
+`refund_reconciliation_run_health_anchor`) or under `__run_health_anchor_at` in
+`<queue file>.alerts.json`. The gap alert idempotency key is built from the
+recipient, subject and this anchor, not the changing gap text, so a retry
+reuses its key even when the rounded gap in the email text changes. Each new
+gap cycle gets a new key. A clean scan keeps the run-health anchor. A gap
+alert does not change the exit code `2` rule, and a failed alert exits `1` with
 `FINDING REFUND_RECONCILIATION_RUN_ALERT_NOT_SENT [critical]`. `--no-alert`
 reports a gap without emailing or updating the run state.
 
@@ -362,11 +368,13 @@ stored in `refund_reconciliation_watchdog` in Postgres (migration 006) or under
 `__watchdog_alert_at` in `<queue file>.alerts.json`. A separate watchdog anchor
 time is stored in `refund_reconciliation_watchdog` in Postgres (job
 `refund_reconciliation_watchdog_anchor`) or under `__watchdog_anchor_at` in
-`<queue file>.alerts.json`. The watchdog alert idempotency key uses this anchor,
-so each new cooldown cycle gets a new key even when the alert text is unchanged,
-while a retry of the same failed send reuses its key. While the cooldown holds,
-the report has `alert.skipped: 'THROTTLED'` and the CLI prints `cooldown`. A
-successful scan clears the watchdog alert time but keeps the anchor. When the watchdog already
+`<queue file>.alerts.json`. The watchdog alert idempotency key is built from
+the recipient, subject and this anchor, not the gap text, so a retry of the
+same failed send reuses its key even when the rounded gap in the email text
+changes. Each new cooldown cycle gets a new key even when the alert text is
+unchanged. While the cooldown holds, the report has
+`alert.skipped: 'THROTTLED'` and the CLI prints `cooldown`. A successful scan
+clears the watchdog alert time but keeps the anchor. When the watchdog already
 emailed about the outage, the next successful scan does not send its own gap
 alert: `run_health.alert` has `skipped: 'ALREADY_ALERTED'` and the CLI prints
 `schedule alert: skipped (watchdog already alerted)`. The subject starts with
@@ -488,9 +496,10 @@ they include `dispute_status` and `dispute_outcome` from PayPal (for example
 closed or seller-won dispute was not auto-revoked. `--no-alert` reports the
 findings without sending email. `--json` prints the full report. Refund alert
 emails include a Resend `Idempotency-Key` header built from the recipient,
-subject, text and the previous alert time: the finding's previous successful
+subject, the alert text (except for run gap and watchdog alerts) and the previous alert time: the finding's previous successful
 alert time for a live-access alert, the stored watchdog anchor time for a
-watchdog alert (a successful scan does not clear it), and the stored
+watchdog alert (a successful scan does not clear it), the stored run-health
+anchor time for a gap alert (a clean scan does not clear it), and the stored
 scan-failure anchor time of the failing sources for a scan-failure alert (a
 clean scan does not clear that anchor). A retry of the same failed alert reuses
 the key, so Resend

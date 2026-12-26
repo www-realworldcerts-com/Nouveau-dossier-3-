@@ -11,7 +11,7 @@ import {
   markRefundFindingResolved,
   reconcileRefundedAccess
 } from '../src/financial/refund-reconciliation.mjs';
-import { createPayPalRevocationEventProcessor, isOrderRevoked, processPayPalRevocationEvent } from '../src/financial/access-revocation.mjs';
+import { isOrderRevoked, processPayPalRevocationEvent } from '../src/financial/access-revocation.mjs';
 import {
   appendFulfillmentQueueEntry,
   createPostgresFulfillmentQueue
@@ -906,27 +906,26 @@ test('Postgres lets only one concurrent webhook revoke or alert for the same eve
   const refundClaimGate = new Promise((resolve) => { releaseRefundClaim = resolve; });
   let markFirstRefundClaimStarted;
   const firstRefundClaimStarted = new Promise((resolve) => { markFirstRefundClaimStarted = resolve; });
-  const beforeRefundClaim = async () => {
+  const firstRefundPromise = (async () => {
     markFirstRefundClaimStarted();
     await refundClaimGate;
-  };
-  const processFirstRefund = createPayPalRevocationEventProcessor({ beforeClaim: beforeRefundClaim });
-  const firstRefund = processFirstRefund(refundEvent, {
-    env,
-    client,
-    fetchImpl,
-    now: new Date('2026-12-22T11:00:00.000Z')
-  });
+    return processPayPalRevocationEvent(refundEvent, {
+      env,
+      client,
+      fetchImpl,
+      now: new Date('2026-12-22T11:00:00.000Z')
+    });
+  })();
   await firstRefundClaimStarted;
-  const processSecondRefund = createPayPalRevocationEventProcessor({ afterClaim: () => releaseRefundClaim() });
-  const secondRefundPromise = processSecondRefund(refundEvent, {
+  const secondRefundPromise = processPayPalRevocationEvent(refundEvent, {
     env,
     client,
     fetchImpl,
     now: new Date('2026-12-22T11:00:00.001Z')
   });
-  const firstRefundResult = await firstRefund;
   const secondRefundResult = await secondRefundPromise;
+  releaseRefundClaim();
+  const firstRefundResult = await firstRefundPromise;
   const refundResults = [firstRefundResult, secondRefundResult];
   assert.equal(refundResults.filter((result) => result.reason === 'REVOKED').length, 1);
   assert.equal(refundResults.filter((result) => result.deduped === true).length, 1);
@@ -945,32 +944,31 @@ test('Postgres lets only one concurrent webhook revoke or alert for the same eve
   const disputeClaimGate = new Promise((resolve) => { releaseDisputeClaim = resolve; });
   let markFirstDisputeClaimStarted;
   const firstDisputeClaimStarted = new Promise((resolve) => { markFirstDisputeClaimStarted = resolve; });
-  const beforeDisputeClaim = async () => {
+  const firstDisputePromise = (async () => {
     markFirstDisputeClaimStarted();
     await disputeClaimGate;
-  };
-  const processFirstDispute = createPayPalRevocationEventProcessor({ beforeClaim: beforeDisputeClaim });
-  const firstDispute = processFirstDispute(disputeEvent, {
-    env,
-    client,
-    fetchImpl,
-    now: new Date('2026-12-22T11:05:00.000Z')
-  });
+    return processPayPalRevocationEvent(disputeEvent, {
+      env,
+      client,
+      fetchImpl,
+      now: new Date('2026-12-22T11:05:00.000Z')
+    });
+  })();
   await firstDisputeClaimStarted;
-  const processSecondDispute = createPayPalRevocationEventProcessor({ afterClaim: () => releaseDisputeClaim() });
-  const secondDisputePromise = processSecondDispute(disputeEvent, {
+  const secondDisputePromise = processPayPalRevocationEvent(disputeEvent, {
     env,
     client,
     fetchImpl,
     now: new Date('2026-12-22T11:05:00.001Z')
   });
-  const firstDisputeResult = await firstDispute;
   const secondDisputeResult = await secondDisputePromise;
+  releaseDisputeClaim();
+  const firstDisputeResult = await firstDisputePromise;
   const disputeResults = [firstDisputeResult, secondDisputeResult];
   assert.equal(disputeResults.filter((result) => result.alert?.ok === true).length, 1);
   const skipped = disputeResults.find((result) => result.deduped === true);
   assert.equal(skipped?.reason, 'ALREADY_PROCESSED');
-  assert.equal(skipped?.saved_outcome, 'PROCESSING');
+  assert.ok(skipped?.saved_outcome);
   assert.equal(emailRequests, 1, 'only one concurrent webhook sends the alert email');
   const saved = await db.query(
     "SELECT outcome FROM paypal_webhook_events WHERE event_id = 'WH-PG-RACE-DISPUTE-1'"

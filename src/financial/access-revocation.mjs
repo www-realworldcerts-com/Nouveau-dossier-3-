@@ -428,9 +428,6 @@ async function processPayPalRevocationEventImpl(evt, {
   queueFile = null,
   now = new Date(),
   fetchImpl = globalThis.fetch
-} = {}, {
-  beforeClaim = null,
-  afterClaim = null
 } = {}) {
   const type = String(evt?.event_type ?? '').trim().toUpperCase();
   if (!REVOCATION_EVENT_TYPES.has(type)) {
@@ -479,9 +476,7 @@ async function processPayPalRevocationEventImpl(evt, {
   let eventClaim = null;
   if (eventStore && dedupeKey) {
     try {
-      await beforeClaim?.();
       eventClaim = await eventStore.claim(dedupeKey);
-      await afterClaim?.();
       if (!eventClaim.claimed) {
         return {
           applied: false,
@@ -587,12 +582,7 @@ async function processPayPalRevocationEventImpl(evt, {
 }
 
 export async function processPayPalRevocationEvent(evt, options = {}) {
-  return processPayPalRevocationEventImpl(evt, options, {});
-}
-
-export function createPayPalRevocationEventProcessor({ beforeClaim = null, afterClaim = null } = {}) {
-  return (evt, options = {}) =>
-    processPayPalRevocationEventImpl(evt, options, { beforeClaim, afterClaim });
+  return processPayPalRevocationEventImpl(evt, options);
 }
 
 /**

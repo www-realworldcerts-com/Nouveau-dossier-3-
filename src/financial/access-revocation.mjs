@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import path from 'node:path';
 
 import { getPostgresClient } from '../data/postgres-store.mjs';
@@ -29,6 +30,13 @@ const REVOCATION_EVENT_TYPES = new Set([
   'PAYMENT.CAPTURE.REVERSED',
   'CUSTOMER.DISPUTE.CREATED'
 ]);
+const DEFAULT_WEBHOOK_CLAIM_TTL_MS = 15 * 60 * 1000;
+
+function webhookClaimTtlMs(env) {
+  const value = Number(env?.PAYPAL_WEBHOOK_EVENT_CLAIM_TTL_MS);
+  return Number.isFinite(value) && value > 0 ? value : DEFAULT_WEBHOOK_CLAIM_TTL_MS;
+}
+
 export function isRevokedRecord(entry) {
   return isRefundedStatus(entry?.status);
 }
@@ -90,6 +98,120 @@ export function payPalWebhookEventKey(evt, { captureIds = [], orderIds = new Set
   return eventId ? `event:${eventId}` : null;
 }
 
+function fileWebhookEventStore(queueFile, ttlMs) {
+  const eventsFile = `${queueFile}.webhook-events.json`;
+  const claimsDir = `${queueFile}.webhook-events.claims`;
+  const read = () => {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(eventsFile, 'utf8'));
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+    } catch {
+      return {};
+    }
+  };
+  const claimFileFor = (eventId) => path.join(
+    claimsDir,
+    `${crypto.createHash('sha256').update(eventId).digest('hex')}.claim`
+  );
+  const readClaim = (claimFile) => {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(claimFile, 'utf8'));
+      return parsed && typeof parsed === 'object' ? parsed : null;
+    } catch {
+      return null;
+    }
+  };
+  return {
+    async claim(eventId) {
+      const saved = read()[eventId];
+      if (saved && typeof saved === 'object') return { claimed: false, saved };
+      fs.mkdirSync(claimsDir, { recursive: true });
+      const owner = crypto.randomUUID();
+      const claimFile = claimFileFor(eventId);
+      let recovered = false;
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        try {
+          fs.writeFileSync(
+            claimFile,
+            JSON.stringify({ event_id: eventId, owner, claimed_at: new Date().toISOString() }),
+            { flag: 'wx' }
+          );
+          const savedAfterClaim = read()[eventId];
+          if (savedAfterClaim && typeof savedAfterClaim === 'object') {
+            if (readClaim(claimFile)?.owner === owner) {
+              try {
+                fs.unlinkSync(claimFile);
+              } catch {
+                // A leftover claim file is harmless because the saved outcome wins.
+              }
+            }
+            return { claimed: false, saved: savedAfterClaim };
+          }
+          if (recovered) {
+            process.stderr.write(
+              `FINDING PAYPAL_WEBHOOK_EVENT_CLAIM_RECOVERED [warning] Recovered an expired PROCESSING claim for ${eventId}.\n`
+            );
+          }
+          return { claimed: true, owner };
+        } catch (error) {
+          if (error?.code !== 'EEXIST') throw error;
+        }
+        const existing = readClaim(claimFile);
+        const claimedAt = Date.parse(existing?.claimed_at ?? '');
+        if (Number.isFinite(claimedAt) && Date.now() - claimedAt < ttlMs) {
+          return { claimed: false, saved: { outcome: 'PROCESSING' } };
+        }
+        const staleFile = `${claimFile}.stale-${crypto.randomUUID()}`;
+        try {
+          fs.renameSync(claimFile, staleFile);
+          recovered = true;
+        } catch (error) {
+          if (error?.code === 'ENOENT') continue;
+          throw error;
+        }
+        try {
+          fs.unlinkSync(staleFile);
+        } catch {
+          // The stale claim file is out of the way. A failed cleanup is harmless.
+        }
+      }
+      return { claimed: false, saved: { outcome: 'PROCESSING' } };
+    },
+    async complete(eventId, owner, outcome, aliases = []) {
+      const claimFile = claimFileFor(eventId);
+      if (readClaim(claimFile)?.owner !== owner) return false;
+      const events = read();
+      const savedOutcome = { outcome: String(outcome ?? 'UNKNOWN'), recorded_at: new Date().toISOString() };
+      events[eventId] = savedOutcome;
+      for (const alias of aliases || []) {
+        const key = String(alias ?? '').trim();
+        if (key && key !== eventId) events[key] = { ...savedOutcome };
+      }
+      fs.mkdirSync(path.dirname(eventsFile), { recursive: true });
+      fs.writeFileSync(eventsFile, `${JSON.stringify(events, null, 2)}\n`);
+      if (readClaim(claimFile)?.owner === owner) {
+        try {
+          fs.unlinkSync(claimFile);
+        } catch (error) {
+          if (error?.code !== 'ENOENT') throw error;
+        }
+      }
+      return true;
+    },
+    async release(eventId, owner) {
+      const claimFile = claimFileFor(eventId);
+      if (readClaim(claimFile)?.owner !== owner) return false;
+      try {
+        fs.unlinkSync(claimFile);
+      } catch (error) {
+        if (error?.code === 'ENOENT') return false;
+        throw error;
+      }
+      return true;
+    }
+  };
+}
+
 function postgresWebhookEventStore(pg) {
   async function loadSaved(eventId) {
     const result = await pg.query(
@@ -101,6 +223,7 @@ function postgresWebhookEventStore(pg) {
   }
   return {
     async claim(eventId) {
+      const owner = crypto.randomUUID();
       const result = await pg.query(
         `INSERT INTO paypal_webhook_events (event_id, outcome)
          VALUES ($1, 'PROCESSING')
@@ -108,7 +231,7 @@ function postgresWebhookEventStore(pg) {
          RETURNING event_id`,
         [eventId]
       );
-      if (result?.rows?.length) return { claimed: true };
+      if (result?.rows?.length) return { claimed: true, owner };
       let saved = null;
       try {
         saved = await loadSaved(eventId);
@@ -117,7 +240,7 @@ function postgresWebhookEventStore(pg) {
       }
       return { claimed: false, saved };
     },
-    async complete(eventId, outcome, aliases = []) {
+    async complete(eventId, owner, outcome, aliases = []) {
       const savedOutcome = String(outcome ?? 'UNKNOWN');
       const result = await pg.query(
         `UPDATE paypal_webhook_events
@@ -140,7 +263,7 @@ function postgresWebhookEventStore(pg) {
       }
       return true;
     },
-    async release(eventId) {
+    async release(eventId, owner) {
       const result = await pg.query(
         `DELETE FROM paypal_webhook_events
           WHERE event_id = $1 AND outcome = 'PROCESSING'
@@ -152,13 +275,15 @@ function postgresWebhookEventStore(pg) {
   };
 }
 
-async function openWebhookEventStore({ env = process.env, client = null } = {}) {
+async function openWebhookEventStore({ env = process.env, client = null, queueFile = null } = {}) {
+  const ttlMs = webhookClaimTtlMs(env);
   try {
     const pg = client || await getPostgresClient(env);
     if (pg) return postgresWebhookEventStore(pg);
   } catch {
     // A saved-event check must not stop a refund or dispute revocation.
   }
+  if (queueFile) return fileWebhookEventStore(queueFile, ttlMs);
   return null;
 }
 
@@ -334,7 +459,7 @@ async function processPayPalRevocationEventImpl(evt, {
     }
   }
   const dedupeKey = payPalWebhookEventKey(evt, { captureIds, orderIds, directOrderId });
-  const eventStore = dedupeKey ? await openWebhookEventStore({ env, client }) : null;
+  const eventStore = dedupeKey ? await openWebhookEventStore({ env, client, queueFile }) : null;
   let eventClaim = null;
   if (eventStore && dedupeKey) {
     try {
@@ -396,16 +521,17 @@ async function processPayPalRevocationEventImpl(evt, {
 
   const completed = revocation.reason === 'REVOKED' || revocation.alert?.ok === true;
   if (eventClaim?.claimed) {
+    const owner = eventClaim.owner;
     if (completed) {
       try {
-        await eventStore.complete(dedupeKey, revocation.reason, [eventId]);
+        await eventStore.complete(dedupeKey, owner, revocation.reason, [eventId]);
       } catch (error) {
         process.stderr.write(
           `FINDING PAYPAL_WEBHOOK_EVENT_STORE_WRITE_FAILED [warning] Could not save event ${eventId}: ` +
           `${error?.message ?? error}. The claim is released so a repeat webhook can act again.\n`
         );
         try {
-          await eventStore.release(dedupeKey);
+          await eventStore.release(dedupeKey, owner);
         } catch (releaseError) {
           process.stderr.write(
             `FINDING PAYPAL_WEBHOOK_EVENT_CLAIM_NOT_RELEASED [critical] Could not release event ${eventId}: ` +
@@ -415,7 +541,7 @@ async function processPayPalRevocationEventImpl(evt, {
       }
     } else {
       try {
-        await eventStore.release(dedupeKey);
+        await eventStore.release(dedupeKey, owner);
       } catch (error) {
         process.stderr.write(
           `FINDING PAYPAL_WEBHOOK_EVENT_CLAIM_NOT_RELEASED [critical] Could not release event ${eventId}: ` +

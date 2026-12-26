@@ -294,3 +294,40 @@ test('a revocation record write failure alerts support with the order id and eve
   assert.match(sentEmails[0].text, /WH-REFUND-WRITEFAIL-1/);
   assert.match(sentEmails[0].text, /QUEUE_WRITE_FAILED/);
 });
+
+test('a webhook revocation alert retry reuses its idempotency key while a new event gets a new key', async () => {
+  const headers = [];
+  const env = {
+    RESEND_API_KEY: 're_test_webhook',
+    FULFILLMENT_FROM_EMAIL: 'billing@realworldcerts.com',
+    FULFILLMENT_SUPPORT_EMAIL: 'support@realworldcerts.com'
+  };
+  const revocation = {
+    reason: 'QUEUE_WRITE_FAILED',
+    unrevoked_order_ids: ['ORDER-WH-RETRY-1'],
+    capture_ids: ['CAP-WH-RETRY-1']
+  };
+  const evt = {
+    id: 'WH-REFUND-RETRY-1',
+    event_type: 'PAYMENT.CAPTURE.REFUNDED'
+  };
+  const fetchImpl = async (url, init) => {
+    headers.push(init.headers);
+    return new Response(JSON.stringify({ id: 'email-wh-retry' }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' }
+    });
+  };
+
+  const first = await alertRevocationFailure(evt, revocation, { env, fetchImpl });
+  const retry = await alertRevocationFailure(evt, revocation, { env, fetchImpl });
+  const other = await alertRevocationFailure({ ...evt, id: 'WH-REFUND-RETRY-2' }, revocation, { env, fetchImpl });
+
+  assert.equal(first.ok, true);
+  assert.equal(retry.ok, true);
+  assert.equal(other.ok, true);
+  assert.equal(headers.length, 3);
+  assert.equal(headers[0]['Idempotency-Key'].length, 64);
+  assert.equal(headers[1]['Idempotency-Key'], headers[0]['Idempotency-Key'], 'a webhook retry reuses the alert key');
+  assert.notEqual(headers[2]['Idempotency-Key'], headers[0]['Idempotency-Key'], 'a different event gets a new key');
+});

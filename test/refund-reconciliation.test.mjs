@@ -853,6 +853,299 @@ test('short-cooldown watchdog and scan-failure alerts get a new key per cycle wh
   assert.equal(keyAt(7), keyAt(6), 'a retry of the failed scan-failure alert reuses its key');
 });
 
+test('a scan-failure alert after a clean scan gets a new key and a retry reuses its key', async () => {
+  const queueFile = path.join(tempDir(), 'fulfillment_queue.log');
+  fs.writeFileSync(queueFile, '');
+  const stateFile = `${queueFile}.alerts.json`;
+  const requests = [];
+  let failNext = false;
+  const fetchImpl = async (url, init) => {
+    requests.push({ headers: init.headers, body: JSON.parse(init.body) });
+    if (failNext) {
+      failNext = false;
+      return new Response(JSON.stringify({ message: 'alert down' }), {
+        status: 500,
+        headers: { 'content-type': 'application/json' }
+      });
+    }
+    return new Response(JSON.stringify({ id: `email-${requests.length}` }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' }
+    });
+  };
+  const env = {
+    RESEND_API_KEY: 're_test',
+    REFUND_RECONCILIATION_ALERT_COOLDOWN_MS: String(60 * 60 * 1000),
+    REFUND_RECONCILIATION_MISSED_RUN_MS: String(10 * 365 * 86400000)
+  };
+  const refundsDown = {
+    searchTransactions: async () => { throw new Error('reporting down'); },
+    listDisputes: async () => ({ items: [] })
+  };
+  const run = (paypal, now) => reconcileRefundedAccess({
+    paypal,
+    queueFile,
+    env,
+    fetchImpl,
+    now: new Date(now)
+  });
+  const keyAt = (index) => requests[index].headers['Idempotency-Key'];
+
+  const first = await run(refundsDown, '2026-12-22T10:05:00Z');
+  assert.equal(first.scan_error_alert.ok, true);
+  assert.equal(requests.length, 1);
+
+  const clean = await run(fakePaypal({}), '2026-12-22T10:15:00Z');
+  assert.equal(clean.errors.length, 0);
+  assert.equal(requests.length, 1, 'a clean scan sends no alert');
+  const afterClean = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+  assert.equal(afterClean['__scan_failure_alert_at:refunds'], undefined, 'a clean scan clears the alert time');
+  assert.equal(afterClean['__scan_failure_anchor_at:refunds'], '2026-12-22T10:05:00.000Z', 'a clean scan keeps the alert anchor');
+
+  const repeated = await run(refundsDown, '2026-12-22T10:25:00Z');
+  assert.equal(repeated.scan_error_alert.ok, true);
+  assert.equal(requests.length, 2);
+  assert.equal(requests[1].body.subject, requests[0].body.subject);
+  assert.equal(requests[1].body.text, requests[0].body.text);
+  assert.notEqual(keyAt(1), keyAt(0), 'a repeat failure after a clean scan gets a new key');
+
+  failNext = true;
+  const failed = await run(refundsDown, '2026-12-22T11:25:00Z');
+  assert.equal(failed.scan_error_alert.ok, false);
+  assert.equal(requests.length, 3);
+
+  const retried = await run(refundsDown, '2026-12-22T11:30:00Z');
+  assert.equal(retried.scan_error_alert.ok, true);
+  assert.equal(requests.length, 4);
+  assert.equal(keyAt(3), keyAt(2), 'a retry of the failed scan-failure alert reuses its key');
+});
+
+test('a clean scan keeps an old scan-failure alert time as anchor so a later identical alert gets a new key', async () => {
+  const requests = [];
+  const fetchImpl = async (url, init) => {
+    requests.push({ headers: init.headers, body: JSON.parse(init.body) });
+    return new Response(JSON.stringify({ id: `email-${requests.length}` }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' }
+    });
+  };
+  const env = { RESEND_API_KEY: 're_test' };
+  const refundsDown = {
+    searchTransactions: async () => { throw new Error('reporting down'); },
+    listDisputes: async () => ({ items: [] })
+  };
+
+  const freshQueue = path.join(tempDir(), 'fulfillment_queue.log');
+  fs.writeFileSync(freshQueue, '');
+  const first = await reconcileRefundedAccess({
+    paypal: refundsDown,
+    queueFile: freshQueue,
+    env,
+    fetchImpl,
+    now: new Date('2026-12-22T10:25:00Z')
+  });
+  assert.equal(first.scan_error_alert.ok, true);
+  assert.equal(requests.length, 1);
+  const oldKey = requests[0].headers['Idempotency-Key'];
+
+  const queueFile = path.join(tempDir(), 'fulfillment_queue.log');
+  fs.writeFileSync(queueFile, '');
+  fs.writeFileSync(`${queueFile}.alerts.json`, JSON.stringify({
+    __last_success_at: '2026-12-22T10:00:00.000Z',
+    '__scan_failure_alert_at:refunds': '2026-12-22T10:05:00.000Z'
+  }));
+  const clean = await reconcileRefundedAccess({
+    paypal: fakePaypal({}),
+    queueFile,
+    env,
+    fetchImpl,
+    now: new Date('2026-12-22T10:15:00Z')
+  });
+  assert.equal(clean.errors.length, 0);
+  assert.equal(requests.length, 1);
+  const afterClean = JSON.parse(fs.readFileSync(`${queueFile}.alerts.json`, 'utf8'));
+  assert.equal(afterClean['__scan_failure_alert_at:refunds'], undefined, 'the clean scan clears the alert time');
+  assert.equal(afterClean['__scan_failure_anchor_at:refunds'], '2026-12-22T10:05:00.000Z', 'the clean scan keeps the old alert time as anchor');
+
+  const repeated = await reconcileRefundedAccess({
+    paypal: refundsDown,
+    queueFile,
+    env,
+    fetchImpl,
+    now: new Date('2026-12-22T10:25:00Z')
+  });
+  assert.equal(repeated.scan_error_alert.ok, true);
+  assert.equal(requests.length, 2);
+  assert.equal(requests[1].body.subject, requests[0].body.subject);
+  assert.equal(requests[1].body.text, requests[0].body.text);
+  assert.notEqual(requests[1].headers['Idempotency-Key'], oldKey, 'a later identical alert inside 24 hours gets a new key');
+});
+
+test('a watchdog alert after its alert time is cleared gets a new key while the text is unchanged', async () => {
+  const queueFile = path.join(tempDir(), 'fulfillment_queue.log');
+  fs.writeFileSync(queueFile, '');
+  const stateFile = `${queueFile}.alerts.json`;
+  const requests = [];
+  let failNext = false;
+  const fetchImpl = async (url, init) => {
+    requests.push({ headers: init.headers, body: JSON.parse(init.body) });
+    if (failNext) {
+      failNext = false;
+      return new Response(JSON.stringify({ message: 'alert down' }), {
+        status: 500,
+        headers: { 'content-type': 'application/json' }
+      });
+    }
+    return new Response(JSON.stringify({ id: `email-${requests.length}` }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' }
+    });
+  };
+  const env = {
+    RESEND_API_KEY: 're_test',
+    REFUND_RECONCILIATION_MISSED_RUN_MS: String(60 * 60 * 1000),
+    REFUND_RECONCILIATION_ALERT_COOLDOWN_MS: String(60 * 60 * 1000)
+  };
+  const watchdog = (now) => checkRefundReconciliationWatchdog({
+    queueFile,
+    env,
+    fetchImpl,
+    now: new Date(now)
+  });
+  const keyAt = (index) => requests[index].headers['Idempotency-Key'];
+
+  const first = await watchdog('2026-12-22T10:00:00Z');
+  assert.equal(first.alert.ok, true);
+  assert.equal(requests.length, 1);
+  let state = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+  assert.equal(state.__watchdog_anchor_at, '2026-12-22T10:00:00.000Z');
+
+  const second = await watchdog('2026-12-22T11:00:00Z');
+  assert.equal(second.alert.ok, true);
+  assert.equal(requests.length, 2);
+  assert.equal(requests[1].body.subject, requests[0].body.subject);
+  assert.equal(requests[1].body.text, requests[0].body.text);
+  assert.notEqual(keyAt(1), keyAt(0), 'a new watchdog cooldown cycle gets a new key with the same text');
+
+  state = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+  delete state.__watchdog_alert_at;
+  fs.writeFileSync(stateFile, JSON.stringify(state));
+
+  const afterClear = await watchdog('2026-12-22T12:00:00Z');
+  assert.equal(afterClear.alert.ok, true);
+  assert.equal(requests.length, 3);
+  assert.equal(requests[2].body.subject, requests[1].body.subject);
+  assert.equal(requests[2].body.text, requests[1].body.text);
+  assert.notEqual(keyAt(2), keyAt(0), 'a cleared alert time does not reuse the first key');
+  assert.notEqual(keyAt(2), keyAt(1), 'a watchdog alert after the alert time is cleared gets a new key');
+
+  failNext = true;
+  const failed = await watchdog('2026-12-22T13:00:00Z');
+  assert.equal(failed.alert.ok, false);
+  assert.equal(requests.length, 4);
+
+  const retried = await watchdog('2026-12-22T13:05:00Z');
+  assert.equal(retried.alert.ok, true);
+  assert.equal(requests.length, 5);
+  assert.equal(keyAt(4), keyAt(3), 'a retry of the failed watchdog alert reuses its key');
+});
+
+test('a live-access finding with an invalid event time throttles, reminds, and reuses retry keys', async () => {
+  const queueFile = path.join(tempDir(), 'fulfillment_queue.log');
+  fs.writeFileSync(queueFile, [
+    { order_id: 'ORD-NO-TIME', capture_id: 'CAP-NO-TIME', status: 'DELIVERED', amount: 19, currency: 'USD' },
+    { order_id: 'ORD-HAS-TIME', capture_id: 'CAP-HAS-TIME', status: 'DELIVERED', amount: 19, currency: 'USD', timestamp: '2026-12-20T09:00:00.000Z' }
+  ].map((row) => JSON.stringify(row)).join('\n') + '\n');
+  const stateFile = `${queueFile}.alerts.json`;
+  const requests = [];
+  let failNext = false;
+  const fetchImpl = async (url, init) => {
+    requests.push({ headers: init.headers, body: JSON.parse(init.body) });
+    if (failNext) {
+      failNext = false;
+      return new Response(JSON.stringify({ message: 'alert down' }), {
+        status: 500,
+        headers: { 'content-type': 'application/json' }
+      });
+    }
+    return new Response(JSON.stringify({ id: `email-${requests.length}` }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' }
+    });
+  };
+  const paypal = {
+    searchTransactions: async () => ({
+      transaction_details: [
+        {
+          transaction_info: {
+            transaction_id: 'REF-NO-TIME',
+            transaction_status: 'S',
+            transaction_event_code: 'T1107',
+            paypal_reference_id: 'CAP-NO-TIME',
+            transaction_initiation_date: 'not-a-date',
+            transaction_amount: { value: '-5.00', currency_code: 'USD' }
+          }
+        },
+        {
+          transaction_info: {
+            transaction_id: 'REF-HAS-TIME',
+            transaction_status: 'S',
+            transaction_event_code: 'T1107',
+            paypal_reference_id: 'CAP-HAS-TIME',
+            transaction_initiation_date: '2026-12-20T09:00:00Z',
+            transaction_amount: { value: '-5.00', currency_code: 'USD' }
+          }
+        }
+      ]
+    }),
+    listDisputes: async () => ({ items: [] })
+  };
+  const env = {
+    RESEND_API_KEY: 're_test',
+    REFUND_RECONCILIATION_MISSED_RUN_MS: String(10 * 365 * 86400000),
+    REFUND_RECONCILIATION_ALERT_COOLDOWN_MS: String(60 * 60 * 1000)
+  };
+  const run = (now) => reconcileRefundedAccess({
+    paypal,
+    queueFile,
+    env,
+    fetchImpl,
+    now: new Date(now)
+  });
+  const keyAt = (index) => requests[index].headers['Idempotency-Key'];
+
+  const first = await run('2026-12-22T10:05:00Z');
+  assert.equal(first.live_access_count, 2);
+  assert.equal(first.alert.ok, true);
+  assert.equal(requests.length, 1);
+  let state = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+  assert.equal(state['order:ORD-NO-TIME'].last_event_at, '2026-12-22T10:05:00.000Z', 'the first alert time becomes the fallback event time');
+  assert.equal(state['order:ORD-HAS-TIME'].last_event_at, '2026-12-20T09:00:00.000Z');
+
+  const throttled = await run('2026-12-22T10:20:00Z');
+  assert.equal(throttled.alert.skipped, 'THROTTLED');
+  assert.equal(requests.length, 1, 'the finding without an event time does not send a duplicate inside the cooldown');
+
+  const reminder = await run('2026-12-22T11:05:00Z');
+  assert.equal(reminder.alert.reminder, true);
+  assert.equal(requests.length, 2);
+  assert.match(requests[1].body.subject, /ACTION REQUIRED \(REMINDER\)/);
+  assert.notEqual(keyAt(1), keyAt(0), 'the reminder gets a new key');
+
+  failNext = true;
+  const failed = await run('2026-12-22T12:05:00Z');
+  assert.equal(failed.alert.ok, false);
+  assert.equal(requests.length, 3);
+
+  const retried = await run('2026-12-22T12:10:00Z');
+  assert.equal(retried.alert.ok, true);
+  assert.equal(retried.alert.reminder, true);
+  assert.equal(requests.length, 4);
+  assert.equal(requests[3].body.subject, requests[2].body.subject);
+  assert.equal(requests[3].body.text, requests[2].body.text);
+  assert.equal(keyAt(3), keyAt(2), 'a retry of the failed reminder reuses its key');
+});
+
 test('a queue row that becomes REFUNDED auto-resolves the stored finding', async () => {
   const queueFile = path.join(tempDir(), 'fulfillment_queue.log');
   fs.writeFileSync(queueFile, JSON.stringify({

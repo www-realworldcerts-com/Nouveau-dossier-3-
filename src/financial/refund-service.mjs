@@ -1,5 +1,14 @@
+import crypto from 'node:crypto';
+
 import { capturedOrderDetails, DEFAULT_SUPPORT_EMAIL, escapeHtml, sendResendEmail } from './fulfillment-service.mjs';
 import { isRefundedStatus } from '../real/fulfillment/PostgresFulfillmentQueue.mjs';
+
+/** Same revocation alert content gets the same Resend key, so a retry is de-duplicated. */
+export function refundAlertIdempotencyKey({ to, subject, text }) {
+  return crypto.createHash('sha256')
+    .update(JSON.stringify([to, subject, text]))
+    .digest('hex');
+}
 
 function asDate(value) {
   if (value instanceof Date) return value;
@@ -316,19 +325,21 @@ async function recordRefund({
       `FINDING ACCESS_NOT_REVOKED [critical] Refund ${refundResult.id ?? details.orderId} succeeded, ` +
       `but order ${details.orderId} was not recorded as revoked (${error}). ${actionRequired}\n`
     );
+    const alertMessage = revocationFailureAlert({
+      orderId: details.orderId,
+      captureId: details.captureId,
+      refundId: refundResult.id ?? null,
+      productName,
+      amount: details.amount,
+      currency: details.currency,
+      reason,
+      error
+    });
     revocationAlert = await sendResendEmail(
       {
         to: supportEmail,
-        ...revocationFailureAlert({
-          orderId: details.orderId,
-          captureId: details.captureId,
-          refundId: refundResult.id ?? null,
-          productName,
-          amount: details.amount,
-          currency: details.currency,
-          reason,
-          error
-        })
+        ...alertMessage,
+        idempotencyKey: refundAlertIdempotencyKey({ to: supportEmail, ...alertMessage })
       },
       { fetchImpl, apiKey: emailApiKey, from: emailFrom }
     );

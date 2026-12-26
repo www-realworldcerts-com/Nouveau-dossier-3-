@@ -343,6 +343,43 @@ test('an admin refund stops when PayPal already shows the refund and still revok
   assert.equal(queue.peek().reason, 'customer_request');
 });
 
+test('manual refund revocation alerts reuse one idempotency key on retry', async () => {
+  const requests = [];
+  let attempts = 0;
+  const options = {
+    order: paidOrder(),
+    product: { id: 'course-1', name: 'Risk Management' },
+    queue: async () => {
+      attempts += 1;
+      throw new Error('database unavailable');
+    },
+    refundImpl: async () => ({ ok: true, id: 'REF-RETRY-KEY', status: 'COMPLETED' }),
+    emailApiKey: 're_test',
+    emailFrom: 'billing@realworldcerts.com',
+    supportEmail: 'support@realworldcerts.com',
+    fetchImpl: async (url, init) => {
+      requests.push({ headers: init.headers, body: JSON.parse(init.body) });
+      return new Response(JSON.stringify({ id: `email-${requests.length}` }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      });
+    }
+  };
+
+  const first = await refundPaidOrder(options);
+  assert.equal(first.revocation_alert.ok, true);
+  const second = await refundPaidOrder(options);
+  assert.equal(second.revocation_alert.ok, true);
+  assert.equal(attempts, 4);
+
+  const alerts = requests.filter((request) => request.body.to.includes('support@realworldcerts.com'));
+  assert.equal(alerts.length, 2);
+  assert.equal(alerts[0].body.subject, alerts[1].body.subject);
+  assert.equal(alerts[0].body.text, alerts[1].body.text);
+  assert.equal(alerts[0].headers['Idempotency-Key'].length, 64);
+  assert.equal(alerts[0].headers['Idempotency-Key'], alerts[1].headers['Idempotency-Key'], 'an operator retry reuses the alert key');
+});
+
 test('isWithinRefundWindow reflects the 7-day boundary', () => {
   const now = new Date('2026-12-20T12:00:00Z');
   const recent = new Date(now.getTime() - 6 * 24 * 60 * 60 * 1000);

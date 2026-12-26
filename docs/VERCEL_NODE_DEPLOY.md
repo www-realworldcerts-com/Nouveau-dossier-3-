@@ -359,9 +359,14 @@ older than `REFUND_RECONCILIATION_MISSED_RUN_MS` (default 90 minutes). One
 outage sends at most one watchdog email per
 `REFUND_RECONCILIATION_ALERT_COOLDOWN_MS` (default 24 hours). The alert time is
 stored in `refund_reconciliation_watchdog` in Postgres (migration 006) or under
-`__watchdog_alert_at` in `<queue file>.alerts.json`. While the cooldown holds,
+`__watchdog_alert_at` in `<queue file>.alerts.json`. A separate watchdog anchor
+time is stored in `refund_reconciliation_watchdog` in Postgres (job
+`refund_reconciliation_watchdog_anchor`) or under `__watchdog_anchor_at` in
+`<queue file>.alerts.json`. The watchdog alert idempotency key uses this anchor,
+so each new cooldown cycle gets a new key even when the alert text is unchanged,
+while a retry of the same failed send reuses its key. While the cooldown holds,
 the report has `alert.skipped: 'THROTTLED'` and the CLI prints `cooldown`. A
-successful scan clears the watchdog alert state. When the watchdog already
+successful scan clears the watchdog alert time but keeps the anchor. When the watchdog already
 emailed about the outage, the next successful scan does not send its own gap
 alert: `run_health.alert` has `skipped: 'ALREADY_ALERTED'` and the CLI prints
 `schedule alert: skipped (watchdog already alerted)`. The subject starts with
@@ -400,6 +405,14 @@ separately from the watchdog alert time: in Postgres they are rows named
 run as already alerted by the watchdog and does not suppress the stale-run
 watchdog email. A scan clears all scan-failure alert times only when it has no
 scan failures and no skipped dispute details, so a new failure can email again.
+Beside each alert time, the job stores an alert anchor time per source, and a
+clean scan does not clear it. When a clean scan clears an alert time that has no
+anchor yet, it keeps that alert time as the anchor. In Postgres the anchor is a
+row named `refund_reconciliation_scan_failure_anchor:<source>` in
+`refund_reconciliation_watchdog`, and in `<queue file>.alerts.json` it is a key
+named `__scan_failure_anchor_at:<source>`. The alert idempotency key uses this
+anchor, so a repeat failure after a clean scan or after a short cooldown gets a
+new key, while a retry of the same failed send reuses its key.
 The `disputes` cooldown holds across skipped dispute detail calls, because the
 scan still records each successful run.
 
@@ -476,9 +489,11 @@ closed or seller-won dispute was not auto-revoked. `--no-alert` reports the
 findings without sending email. `--json` prints the full report. Refund alert
 emails include a Resend `Idempotency-Key` header built from the recipient,
 subject, text and the previous alert time: the finding's previous successful
-alert time for a live-access alert, the previous watchdog alert time for a
-watchdog alert, and the previous alert time of the failing sources for a
-scan-failure alert. A retry of the same failed alert reuses the key, so Resend
+alert time for a live-access alert, the stored watchdog anchor time for a
+watchdog alert (a successful scan does not clear it), and the stored
+scan-failure anchor time of the failing sources for a scan-failure alert (a
+clean scan does not clear that anchor). A retry of the same failed alert reuses
+the key, so Resend
 does not send a duplicate email. A changed alert gets a new key, and each new
 alert cycle gets a new key from its previous alert time, so Resend's 24-hour
 idempotency window does not suppress a real reminder or repeat alert even when
@@ -487,8 +502,11 @@ idempotency window does not suppress a real reminder or repeat alert even when
 Support alerts are throttled per finding, using the finding's event timestamp
 from the fulfillment queue (`timestamp`) when it matches a queue row, or from
 PayPal (the refund `transaction_initiation_date` or dispute `create_time`) when
-no queue row matches. The workflow runner clock is not used for new-event
-throttling. A finding is keyed as `order:<orderId>` when it matches a queue
+no queue row matches. When a finding has no usable event timestamp (the queue
+row has no `timestamp` and PayPal has no valid date), the time of its first
+successful alert is saved as `last_event_at` instead, so it uses the same
+cooldown, reminder and idempotency key rules as a finding with a timestamp.
+The workflow runner clock is not used for new-event throttling. A finding is keyed as `order:<orderId>` when it matches a queue
 row, or `reference:<captureId>` when no queue row matches. When a later scan
 finds a new refund transaction for a saved finding, the finding event time
 advances to that refund's PayPal timestamp and the job sends a new alert with

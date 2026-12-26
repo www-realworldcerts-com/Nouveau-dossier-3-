@@ -2,7 +2,7 @@ import path from 'node:path';
 
 import { getPostgresClient } from '../data/postgres-store.mjs';
 import { DEFAULT_SUPPORT_EMAIL, sendResendEmail } from './fulfillment-service.mjs';
-import { revocationFailureAlert } from './refund-service.mjs';
+import { refundAlertIdempotencyKey, revocationFailureAlert } from './refund-service.mjs';
 import {
   appendFulfillmentQueueEntry,
   createPostgresFulfillmentQueue,
@@ -207,7 +207,11 @@ export async function alertRevocationFailure(evt, revocation, {
   });
   const to = supportEmail || env.FULFILLMENT_SUPPORT_EMAIL || DEFAULT_SUPPORT_EMAIL;
   const result = await sendResendEmail(
-    { to, ...message },
+    {
+      to,
+      ...message,
+      idempotencyKey: refundAlertIdempotencyKey({ to, ...message })
+    },
     {
       fetchImpl,
       apiKey: emailApiKey ?? (env.RESEND_API_KEY || ''),

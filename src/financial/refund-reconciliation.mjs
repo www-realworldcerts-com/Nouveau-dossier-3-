@@ -195,7 +195,9 @@ function fileFulfillmentQueue(file) {
 
 const FILE_RUN_STATE_KEY = '__last_success_at';
 const FILE_WATCHDOG_ALERT_KEY = '__watchdog_alert_at';
+const FILE_WATCHDOG_ANCHOR_KEY = '__watchdog_anchor_at';
 const FILE_SCAN_FAILURE_ALERT_PREFIX = '__scan_failure_alert_at:';
+const FILE_SCAN_FAILURE_ANCHOR_PREFIX = '__scan_failure_anchor_at:';
 
 const fileStamp = (raw, key) => (typeof raw[key] === 'string' ? raw[key] : null);
 
@@ -234,12 +236,6 @@ function fileAlertStateStore(file) {
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, `${JSON.stringify(state, null, 2)}\n`);
   };
-  const saveAlertAt = (key, at) => {
-    const raw = read();
-    raw[key] = at.toISOString();
-    write(raw);
-    return raw[key];
-  };
   return {
     async load(at = new Date()) {
       const raw = read();
@@ -260,18 +256,23 @@ function fileAlertStateStore(file) {
       const lastSuccessAt = fileStamp(raw, FILE_RUN_STATE_KEY);
       const lastAlertAt = fileStamp(raw, FILE_WATCHDOG_ALERT_KEY);
       const scanFailureAlertAt = {};
+      const scanFailureAnchorAt = {};
       for (const [key, value] of Object.entries(raw)) {
         if (key.startsWith(FILE_SCAN_FAILURE_ALERT_PREFIX) && typeof value === 'string') {
           scanFailureAlertAt[key.slice(FILE_SCAN_FAILURE_ALERT_PREFIX.length)] = value;
         }
+        if (key.startsWith(FILE_SCAN_FAILURE_ANCHOR_PREFIX) && typeof value === 'string') {
+          scanFailureAnchorAt[key.slice(FILE_SCAN_FAILURE_ANCHOR_PREFIX.length)] = value;
+        }
       }
-      return { entries, now: at.toISOString(), lastSuccessAt, lastAlertAt, scanFailureAlertAt };
+      return { entries, now: at.toISOString(), lastSuccessAt, lastAlertAt, scanFailureAlertAt, scanFailureAnchorAt };
     },
     async loadRunState(at = new Date()) {
       const raw = read();
       return {
         lastSuccessAt: fileStamp(raw, FILE_RUN_STATE_KEY),
         lastAlertAt: fileStamp(raw, FILE_WATCHDOG_ALERT_KEY),
+        lastAlertAnchorAt: fileStamp(raw, FILE_WATCHDOG_ANCHOR_KEY),
         now: at.toISOString()
       };
     },
@@ -314,18 +315,31 @@ function fileAlertStateStore(file) {
       delete raw[FILE_WATCHDOG_ALERT_KEY];
       if (clearScanFailureAlerts) {
         for (const key of Object.keys(raw)) {
-          if (key.startsWith(FILE_SCAN_FAILURE_ALERT_PREFIX)) delete raw[key];
+          if (!key.startsWith(FILE_SCAN_FAILURE_ALERT_PREFIX)) continue;
+          const source = key.slice(FILE_SCAN_FAILURE_ALERT_PREFIX.length);
+          const anchorKey = `${FILE_SCAN_FAILURE_ANCHOR_PREFIX}${source}`;
+          if (typeof raw[anchorKey] !== 'string' && typeof raw[key] === 'string') {
+            raw[anchorKey] = raw[key];
+          }
+          delete raw[key];
         }
       }
       write(raw);
       return raw[FILE_RUN_STATE_KEY];
     },
     async saveWatchdogAlert(at = new Date()) {
-      return saveAlertAt(FILE_WATCHDOG_ALERT_KEY, at);
+      const raw = read();
+      raw[FILE_WATCHDOG_ALERT_KEY] = at.toISOString();
+      raw[FILE_WATCHDOG_ANCHOR_KEY] = at.toISOString();
+      write(raw);
+      return raw[FILE_WATCHDOG_ALERT_KEY];
     },
     async saveScanFailureAlert(sources, at = new Date()) {
       const raw = read();
-      for (const source of sources) raw[`${FILE_SCAN_FAILURE_ALERT_PREFIX}${source}`] = at.toISOString();
+      for (const source of sources) {
+        raw[`${FILE_SCAN_FAILURE_ALERT_PREFIX}${source}`] = at.toISOString();
+        raw[`${FILE_SCAN_FAILURE_ANCHOR_PREFIX}${source}`] = at.toISOString();
+      }
       write(raw);
     },
     async markResolved(fingerprint, at = new Date()) {
@@ -374,7 +388,9 @@ const CREATE_WATCHDOG_ALERT_TABLE = `CREATE TABLE IF NOT EXISTS refund_reconcili
   last_alert_at timestamptz NOT NULL
 )`;
 const RUN_JOB = 'refund_reconciliation';
+const RUN_WATCHDOG_ANCHOR_JOB = 'refund_reconciliation_watchdog_anchor';
 const RUN_SCAN_FAILURE_JOB_PREFIX = 'refund_reconciliation_scan_failure:';
+const RUN_SCAN_FAILURE_ANCHOR_JOB_PREFIX = 'refund_reconciliation_scan_failure_anchor:';
 const RUN_LOCK_KEY = 'refund_reconciliation_run';
 const RUN_WATCHDOG_LOCK_KEY = 'refund_reconciliation_watchdog';
 
@@ -461,12 +477,21 @@ function postgresAlertStateStore(pg) {
       for (const row of scanResult?.rows ?? []) {
         scanFailureAlertAt[row.job.slice(RUN_SCAN_FAILURE_JOB_PREFIX.length)] = new Date(row.last_alert_at).toISOString();
       }
+      const anchorResult = await query(
+        'SELECT job, last_alert_at FROM refund_reconciliation_watchdog WHERE job LIKE $1',
+        [`${RUN_SCAN_FAILURE_ANCHOR_JOB_PREFIX}%`]
+      );
+      const scanFailureAnchorAt = {};
+      for (const row of anchorResult?.rows ?? []) {
+        scanFailureAnchorAt[row.job.slice(RUN_SCAN_FAILURE_ANCHOR_JOB_PREFIX.length)] = new Date(row.last_alert_at).toISOString();
+      }
       return {
         entries,
         now: clockNow ? new Date(clockNow).toISOString() : at.toISOString(),
         lastSuccessAt,
         lastAlertAt: await loadAlertTime(RUN_JOB),
-        scanFailureAlertAt
+        scanFailureAlertAt,
+        scanFailureAnchorAt
       };
     },
     async loadRunState(at = new Date()) {
@@ -485,6 +510,7 @@ function postgresAlertStateStore(pg) {
       return {
         lastSuccessAt: row?.last_success_at ? new Date(row.last_success_at).toISOString() : null,
         lastAlertAt: alertRow?.last_alert_at ? new Date(alertRow.last_alert_at).toISOString() : null,
+        lastAlertAnchorAt: await loadAlertTime(RUN_WATCHDOG_ANCHOR_JOB),
         now: stateNow ? new Date(stateNow).toISOString() : at.toISOString()
       };
     },
@@ -563,6 +589,22 @@ function postgresAlertStateStore(pg) {
         [RUN_JOB]
       );
       if (clearScanFailureAlerts) {
+        const cleared = await query(
+          'SELECT job, last_alert_at FROM refund_reconciliation_watchdog WHERE job LIKE $1',
+          [`${RUN_SCAN_FAILURE_JOB_PREFIX}%`]
+        );
+        for (const row of cleared?.rows ?? []) {
+          const source = row.job.slice(RUN_SCAN_FAILURE_JOB_PREFIX.length);
+          await query(
+            `INSERT INTO refund_reconciliation_watchdog (job, last_alert_at)
+             VALUES ($1, $2::timestamptz)
+             ON CONFLICT (job) DO NOTHING`,
+            [
+              `${RUN_SCAN_FAILURE_ANCHOR_JOB_PREFIX}${source}`,
+              new Date(row.last_alert_at).toISOString()
+            ]
+          );
+        }
         await query(
           'DELETE FROM refund_reconciliation_watchdog WHERE job = $1 OR job LIKE $2',
           [RUN_JOB, `${RUN_SCAN_FAILURE_JOB_PREFIX}%`]
@@ -577,11 +619,14 @@ function postgresAlertStateStore(pg) {
       return stamp ? new Date(stamp).toISOString() : null;
     },
     async saveWatchdogAlert() {
-      return saveAlertTime(RUN_JOB);
+      const alertAt = await saveAlertTime(RUN_JOB);
+      await saveAlertTime(RUN_WATCHDOG_ANCHOR_JOB);
+      return alertAt;
     },
     async saveScanFailureAlert(sources) {
       for (const source of sources) {
         await saveAlertTime(`${RUN_SCAN_FAILURE_JOB_PREFIX}${source}`);
+        await saveAlertTime(`${RUN_SCAN_FAILURE_ANCHOR_JOB_PREFIX}${source}`);
       }
     },
     async markResolved(fingerprint) {
@@ -995,6 +1040,12 @@ function alertFingerprint(order) {
   return order.order_id ? `order:${order.order_id}` : `reference:${order.reference_id}`;
 }
 
+/** Latest ISO time from the list, or null when none is set. */
+function latestAlertStamp(stamps) {
+  const valid = stamps.filter(Boolean).sort();
+  return valid.length ? valid[valid.length - 1] : null;
+}
+
 /**
  * Same alert content and alert cycle get the same key, so a Resend retry is
  * de-duplicated. The anchor is the previous successful alert time of the
@@ -1089,16 +1140,17 @@ async function maybeSendScanFailureAlert(errors, { env, fetchImpl, store, at, lo
   const nowMs = Date.parse(loadedState?.now || '') || at.getTime();
   const cooldownMs = alertCooldownMs(env);
   const lastBySource = loadedState?.scanFailureAlertAt || {};
+  // A clean scan clears the alert times but keeps these anchors, so a repeat
+  // failure after recovery still gets a new idempotency key.
+  const anchorBySource = loadedState?.scanFailureAnchorAt || {};
   const due = errors.filter((item) => {
     const lastMs = Date.parse(lastBySource[item.source] || '');
     return !Number.isFinite(lastMs) || nowMs - lastMs >= cooldownMs;
   });
   if (!due.length) return { ok: true, skipped: 'THROTTLED' };
-  const previousAlertTimes = due
-    .map((item) => lastBySource[item.source] || null)
-    .filter(Boolean)
-    .sort();
-  const anchor = previousAlertTimes.length ? previousAlertTimes[previousAlertTimes.length - 1] : null;
+  const anchor = latestAlertStamp(
+    due.map((item) => anchorBySource[item.source] || lastBySource[item.source])
+  );
   const result = await sendScanFailureAlert(due, { env, fetchImpl, anchor });
   if (result.ok === true && store) {
     await store.saveScanFailureAlert(scanFailureSources(due), at);
@@ -1181,6 +1233,16 @@ function eventTimeMs(order) {
   return Date.parse(order.event_at || '');
 }
 
+/** Save a usable event time so a finding without one still gets state. */
+function savedFindingEventTime(order, entry, at) {
+  if (Number.isFinite(eventTimeMs(order))) return order;
+  const storedMs = Date.parse(entry?.last_event_at || '');
+  return {
+    ...order,
+    event_at: Number.isFinite(storedMs) ? entry.last_event_at : at.toISOString()
+  };
+}
+
 /** True when the saved finding does not yet count the current refunds. */
 function hasNewRefund(order, entry) {
   if (!entry || (order.kind || 'refund') === 'dispute') return false;
@@ -1197,24 +1259,28 @@ async function maybeSendLiveAccessAlert(orders, { env, fetchImpl, store, at, loa
   const to = supportAddress(env);
   let reminder = false;
   let anchor = null;
+  let state = {};
   if (store) {
     const loaded = loadedState || await store.load(at);
-    const state = loaded?.entries ?? {};
+    state = loaded?.entries ?? {};
     const stateNowMs = Date.parse(loaded?.now || '') || at.getTime();
     const cooldownMs = alertCooldownMs(env);
-    const previousAlertTimes = orders
-      .map((order) => state[alertFingerprint(order)])
-      .map((entry) => entry?.updated_at || entry?.last_event_at || null)
-      .filter(Boolean)
-      .sort();
-    anchor = previousAlertTimes.length ? previousAlertTimes[previousAlertTimes.length - 1] : null;
+    anchor = latestAlertStamp(orders.map((order) => {
+      const entry = state[alertFingerprint(order)];
+      return entry?.updated_at || entry?.last_event_at;
+    }));
     let newEventDue = false;
     let reminderDue = false;
     for (const order of orders) {
       const entry = state[alertFingerprint(order)];
       const eventMs = eventTimeMs(order);
       const lastEventMs = Date.parse(entry?.last_event_at || '');
-      if (!entry || hasNewRefund(order, entry) || !Number.isFinite(eventMs) || !Number.isFinite(lastEventMs) || eventMs - lastEventMs >= cooldownMs) {
+      // A missing or invalid event time cannot advance. It alerts on first
+      // sight, a new refund, or a due reminder, and its first alert time is
+      // saved so later runs throttle and keep a stable alert cycle.
+      const advanced = Number.isFinite(eventMs)
+        && (!Number.isFinite(lastEventMs) || eventMs - lastEventMs >= cooldownMs);
+      if (!entry || hasNewRefund(order, entry) || advanced) {
         newEventDue = true;
         continue;
       }
@@ -1227,7 +1293,7 @@ async function maybeSendLiveAccessAlert(orders, { env, fetchImpl, store, at, loa
   }
   const result = await sendLiveAccessAlert(orders, { env, fetchImpl, reminder, anchor });
   if (result.ok === true && store) {
-    const toSave = orders.filter((order) => Number.isFinite(eventTimeMs(order)));
+    const toSave = orders.map((order) => savedFindingEventTime(order, state[alertFingerprint(order)], at));
     if (toSave.length) await store.save(toSave, at);
   }
   return reminder ? { ...result, reminder: true } : result;
@@ -1350,7 +1416,7 @@ export async function checkRefundReconciliationWatchdog({
       'After the schedule is fixed, run the reconciliation with a larger --lookback-days value to cover the missing period.'
     ].join('\n\n');
     const to = supportAddress(env);
-    const result = await sendRefundAlertEmail({ to, subject, text, anchor: loaded?.lastAlertAt || null }, { env, fetchImpl });
+    const result = await sendRefundAlertEmail({ to, subject, text, anchor: loaded?.lastAlertAnchorAt || loaded?.lastAlertAt || null }, { env, fetchImpl });
     if (result.ok === true) await store.saveWatchdogAlert(at);
     return {
       stale: true,

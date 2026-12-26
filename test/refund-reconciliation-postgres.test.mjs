@@ -758,6 +758,10 @@ test('Postgres throttles scan failures per source and clears the alerts after a 
     `SELECT count(*)::int AS n FROM refund_reconciliation_watchdog WHERE job LIKE 'refund_reconciliation_scan_failure:%'`
   );
   assert.equal(cleared.rows[0].n, 0);
+  const anchors = await db.query(
+    `SELECT count(*)::int AS n FROM refund_reconciliation_watchdog WHERE job LIKE 'refund_reconciliation_scan_failure_anchor:%'`
+  );
+  assert.equal(anchors.rows[0].n, 2, 'a clean scan keeps the scan-failure anchors');
 });
 
 test('Postgres alerts for a skipped dispute detail, keeps the scan successful, and clears the alert on a clean scan', async (t) => {

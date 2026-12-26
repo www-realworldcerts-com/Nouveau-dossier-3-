@@ -91,11 +91,9 @@ export function payPalWebhookEventKey(evt, { captureIds = [], orderIds = new Set
   const direct = String(directOrderId ?? evt?.resource?.supplementary_data?.related_ids?.order_id ?? '').trim();
   if (direct) return `order:${direct}`;
   const orderIdList = [...orderIds].map((value) => String(value ?? '').trim()).filter(Boolean).sort();
-  if (orderIdList.length === 1) return `order:${orderIdList[0]}`;
-  if (orderIdList.length > 1) return `orders:${orderIdList.join(',')}`;
+  if (orderIdList.length) return `order${orderIdList.length === 1 ? '' : 's'}:${orderIdList.join(',')}`;
   const captureList = [...new Set((captureIds || []).map((value) => String(value ?? '').trim()).filter(Boolean))].sort();
-  if (captureList.length === 1) return `capture:${captureList[0]}`;
-  if (captureList.length > 1) return `captures:${captureList.join(',')}`;
+  if (captureList.length) return `capture${captureList.length === 1 ? '' : 's'}:${captureList.join(',')}`;
   const eventId = String(evt?.id ?? '').trim();
   return eventId ? `event:${eventId}` : null;
 }
@@ -624,9 +622,7 @@ export async function alertRevocationFailure(evt, revocation, {
   const to = supportEmail || env.FULFILLMENT_SUPPORT_EMAIL || DEFAULT_SUPPORT_EMAIL;
   const eventId = evt?.id ? String(evt.id).trim() : '';
   const idempotencyKey = eventId
-    ? crypto.createHash('sha256')
-        .update(JSON.stringify(['paypal-webhook-support-alert', to, eventId]))
-        .digest('hex')
+    ? crypto.createHash('sha256').update(JSON.stringify([to, eventId])).digest('hex')
     : refundAlertIdempotencyKey({ to, ...message });
   const result = await sendResendEmail(
     {

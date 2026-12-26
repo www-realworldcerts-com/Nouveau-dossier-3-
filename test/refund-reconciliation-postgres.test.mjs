@@ -1401,3 +1401,129 @@ test('Postgres skips a live claim without logging a recovery warning', async (t)
   const warnings = stderr.match(/FINDING PAYPAL_WEBHOOK_EVENT_CLAIM_RECOVERED \[warning\]/g) || [];
   assert.equal(warnings.length, 0, 'a live claim does not log recovery');
 });
+
+test('Postgres recovers a claim after a worker process is killed', async (t) => {
+  const { spawn } = await import('node:child_process');
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pg-crash-'));
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+  const migrationsDir = path.resolve('db/migrations');
+  const event = {
+    id: 'WH-PG-CRASH-1',
+    event_type: 'CUSTOMER.DISPUTE.CREATED',
+    resource: {
+      dispute_id: 'PP-D-CRASH-1',
+      disputed_transactions: [{ seller_transaction_id: 'CAP-WH-PG-CRASH-UNKNOWN' }]
+    }
+  };
+  const env = {
+    ...process.env,
+    DATABASE_URL: 'postgres://test',
+    PAYPAL_WEBHOOK_EVENT_CLAIM_TTL_MS: '1',
+    RESEND_API_KEY: 're_test_webhook',
+    FULFILLMENT_SUPPORT_EMAIL: 'support@realworldcerts.com',
+    PG_DATA_DIR: dataDir,
+    MIGRATIONS_DIR: migrationsDir,
+    EVENT_JSON: JSON.stringify(event)
+  };
+
+  const firstScript = `
+const { PGlite } = await import('@electric-sql/pglite');
+const fs = await import('node:fs');
+const path = await import('node:path');
+const { processPayPalRevocationEvent } = await import('./src/financial/access-revocation.mjs');
+const db = new PGlite(process.env.PG_DATA_DIR);
+await db.waitReady;
+const migrationsDir = process.env.MIGRATIONS_DIR;
+const files = fs.readdirSync(migrationsDir).filter((name) => /^\\d+_.*\\.up\\.sql$/.test(name)).sort();
+for (const name of files) await db.exec(fs.readFileSync(path.join(migrationsDir, name), 'utf8'));
+const client = { query: (text, params = []) => db.query(text, params) };
+const event = JSON.parse(process.env.EVENT_JSON);
+const workerEnv = { ...process.env };
+const fetchImpl = async () => {
+  process.stdout.write('ALERT_STARTED\\n');
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  await new Promise((resolve) => setTimeout(resolve, 100000));
+  return new Response(JSON.stringify({ id: 'msg' }), { status: 200, headers: { 'content-type': 'application/json' } });
+};
+processPayPalRevocationEvent(event, { env: workerEnv, client, fetchImpl }).catch((error) => {
+  process.stderr.write(String(error?.stack ?? error) + '\\n');
+});
+await new Promise(() => {});
+`;
+
+  const first = spawn(process.execPath, ['--input-type=module', '--eval', firstScript], {
+    env,
+    stdio: ['ignore', 'pipe', 'pipe']
+  });
+  let firstStdout = '';
+  let firstStderr = '';
+  let killed = false;
+  first.stdout.on('data', (chunk) => {
+    firstStdout += String(chunk);
+    if (!killed && firstStdout.includes('ALERT_STARTED')) {
+      killed = true;
+      setTimeout(() => first.kill('SIGKILL'), 50);
+    }
+  });
+  first.stderr.on('data', (chunk) => { firstStderr += String(chunk); });
+  await new Promise((resolve, reject) => {
+    first.on('exit', () => resolve());
+    setTimeout(() => {
+      first.kill('SIGKILL');
+      reject(new Error('first worker did not start an alert'));
+    }, 15000);
+  });
+  await new Promise((resolve) => setTimeout(resolve, 100));
+
+  const secondScript = `
+const { PGlite } = await import('@electric-sql/pglite');
+const fs = await import('node:fs');
+const path = await import('node:path');
+const { processPayPalRevocationEvent } = await import('./src/financial/access-revocation.mjs');
+const db = new PGlite(process.env.PG_DATA_DIR);
+await db.waitReady;
+const migrationsDir = process.env.MIGRATIONS_DIR;
+const files = fs.readdirSync(migrationsDir).filter((name) => /^\\d+_.*\\.up\\.sql$/.test(name)).sort();
+for (const name of files) await db.exec(fs.readFileSync(path.join(migrationsDir, name), 'utf8'));
+const client = { query: (text, params = []) => db.query(text, params) };
+const event = JSON.parse(process.env.EVENT_JSON);
+const workerEnv = { ...process.env };
+const fetchImpl = async () => new Response(JSON.stringify({ id: 'msg' }), { status: 200, headers: { 'content-type': 'application/json' } });
+const result = await processPayPalRevocationEvent(event, { env: workerEnv, client, fetchImpl });
+process.stdout.write('RESULT ' + JSON.stringify(result) + '\\n');
+await db.close();
+`;
+
+  const second = spawn(process.execPath, ['--input-type=module', '--eval', secondScript], {
+    env,
+    stdio: ['ignore', 'pipe', 'pipe']
+  });
+  let secondStdout = '';
+  let secondStderr = '';
+  second.stdout.on('data', (chunk) => { secondStdout += String(chunk); });
+  second.stderr.on('data', (chunk) => { secondStderr += String(chunk); });
+  const secondExit = await new Promise((resolve) => {
+    second.on('exit', (code) => resolve(code));
+    setTimeout(() => {
+      second.kill('SIGKILL');
+      resolve(-1);
+    }, 30000);
+  });
+  assert.equal(secondExit, 0, secondStderr);
+  const match = secondStdout.match(/RESULT (.*)/);
+  assert.ok(match, secondStdout);
+  const result = JSON.parse(match[1]);
+  assert.equal(result.alert?.ok, true, secondStdout + '\n' + secondStderr);
+  const warnings = secondStderr.match(/FINDING PAYPAL_WEBHOOK_EVENT_CLAIM_RECOVERED \[warning\]/g) || [];
+  assert.equal(warnings.length, 1, 'the second worker recovers the expired claim once');
+
+  const verifyDb = new (await import('@electric-sql/pglite')).PGlite(dataDir);
+  await verifyDb.waitReady;
+  const saved = await verifyDb.query(
+    "SELECT outcome, claim_owner, claimed_at FROM paypal_webhook_events WHERE event_id = 'dispute:PP-D-CRASH-1'"
+  );
+  await verifyDb.close();
+  assert.equal(saved.rows[0].outcome, result.reason);
+  assert.equal(saved.rows[0].claim_owner, null);
+  assert.equal(saved.rows[0].claimed_at, null);
+});

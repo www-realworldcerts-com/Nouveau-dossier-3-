@@ -70,7 +70,6 @@ async function orderIdForCaptureInPostgres(pg, captureId) {
 function fileWebhookEventStore(queueFile) {
   const eventsFile = `${queueFile}.webhook-events.json`;
   const read = () => {
-    if (!fs.existsSync(eventsFile)) return {};
     try {
       const parsed = JSON.parse(fs.readFileSync(eventsFile, 'utf8'));
       return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
@@ -106,9 +105,7 @@ function postgresWebhookEventStore(pg) {
       await pg.query(
         `INSERT INTO paypal_webhook_events (event_id, outcome)
          VALUES ($1, $2)
-         ON CONFLICT (event_id) DO UPDATE SET
-           outcome = EXCLUDED.outcome,
-           recorded_at = now()`,
+         ON CONFLICT (event_id) DO NOTHING`,
         [eventId, String(outcome ?? 'UNKNOWN')]
       );
     }
@@ -259,7 +256,7 @@ export async function processPayPalRevocationEvent(evt, {
   if (!REVOCATION_EVENT_TYPES.has(type)) {
     return { applied: false, reason: 'NOT_A_REFUND_EVENT', orderIds: [] };
   }
-  const eventId = evt?.id ? String(evt.id).trim() : null;
+  const eventId = String(evt?.id ?? '').trim() || null;
   const eventStore = eventId ? await openWebhookEventStore({ env, client, queueFile }) : null;
   if (eventStore) {
     try {
@@ -294,7 +291,7 @@ export async function processPayPalRevocationEvent(evt, {
     };
   }
 
-  if (!['NOT_A_REFUND_EVENT', 'REVOKED'].includes(revocation.reason)) {
+  if (revocation.reason !== 'REVOKED') {
     process.stderr.write(
       `FINDING ACCESS_NOT_REVOKED [critical] A verified ${evt?.event_type ?? 'refund'} ` +
       `could not revoke access (${revocation.reason})` +
@@ -318,8 +315,7 @@ export async function processPayPalRevocationEvent(evt, {
     }
   }
 
-  const completed = revocation.reason === 'REVOKED'
-    || (revocation.alert && revocation.alert.ok === true);
+  const completed = revocation.reason === 'REVOKED' || revocation.alert?.ok === true;
   if (eventId && eventStore && completed) {
     try {
       await eventStore.save(eventId, revocation.reason);

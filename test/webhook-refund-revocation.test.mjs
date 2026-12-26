@@ -295,15 +295,17 @@ test('a revocation record write failure alerts support with the order id and eve
   assert.match(sentEmails[0].text, /QUEUE_WRITE_FAILED/);
 });
 
-test('a repeated refund or dispute webhook reuses the saved event ID and does not revoke or alert twice', async () => {
+test('a repeated refund or dispute webhook reuses the saved event ID and does not revoke, email or alert twice', async () => {
   fs.writeFileSync(queueFile, JSON.stringify({
     order_id: 'ORDER-WH-EVENT-REFUND-1',
     capture_id: 'CAP-WH-EVENT-REFUND-1',
     status: 'DELIVERED'
   }) + '\n');
   const sentEmails = [];
+  let emailRequests = 0;
   const fetchImpl = async (url, init) => {
     if (String(url).includes('api.resend.com')) {
+      emailRequests += 1;
       sentEmails.push(JSON.parse(init.body));
       return new Response(JSON.stringify({ id: `email-${sentEmails.length}` }), {
         status: 200,
@@ -355,6 +357,7 @@ test('a repeated refund or dispute webhook reuses the saved event ID and does no
     1,
     'a repeated refund webhook does not revoke the order twice'
   );
+  assert.equal(emailRequests, 0, 'a successful refund sends no email and its repeat sends none');
 
   const disputeEvent = {
     id: 'WH-EVENT-DISPUTE-1',
@@ -381,8 +384,9 @@ test('a repeated refund or dispute webhook reuses the saved event ID and does no
   assert.equal(firstDispute.alert.ok, true);
   assert.equal(secondDispute.deduped, true);
   assert.equal(secondDispute.reason, 'ALREADY_PROCESSED');
-  assert.equal(secondDispute.alert, undefined);
+  assert.equal(secondDispute.alert, undefined, 'a repeated dispute webhook does not alert support again');
   assert.equal(sentEmails.length, 1, 'a repeated dispute webhook does not send a second email');
+  assert.equal(emailRequests, 1, 'a repeated dispute webhook makes one email request in total');
 
   const saved = JSON.parse(fs.readFileSync(`${queueFile}.webhook-events.json`, 'utf8'));
   assert.equal(saved['WH-EVENT-REFUND-1'].outcome, 'REVOKED');

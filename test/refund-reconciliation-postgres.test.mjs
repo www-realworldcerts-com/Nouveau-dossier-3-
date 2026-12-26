@@ -823,6 +823,56 @@ test('Postgres saves a PayPal webhook event ID and skips a repeated refund webho
   assert.equal(row.payload.revoked_at, '2026-12-22T10:00:00.000Z', 'a repeated webhook does not write a second revocation');
 });
 
+test('Postgres saves a webhook event after its support alert and the repeat does not revoke or alert again', async (t) => {
+  const { db, client: baseClient } = await openMigratedDb(t);
+  await insertQueueRow(db, { orderId: 'ORD-WH-PG-ALERT-1', captureId: 'CAP-WH-PG-ALERT-1' });
+  let queueQueries = 0;
+  let emailRequests = 0;
+  const client = {
+    async query(text, params = []) {
+      const sql = String(text);
+      if (sql.includes('fulfillment_queue')) queueQueries += 1;
+      if (/^\s*INSERT INTO fulfillment_queue\b/.test(sql)) throw new Error('connection lost');
+      return baseClient.query(text, params);
+    }
+  };
+  const fetchImpl = async (url, init) => {
+    if (!String(url).includes('api.resend.com')) throw new Error(`unexpected fetch: ${url}`);
+    emailRequests += 1;
+    return new Response(JSON.stringify({ id: `email-${emailRequests}` }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' }
+    });
+  };
+  const event = {
+    id: 'WH-PG-EVENT-ALERT-1',
+    event_type: 'PAYMENT.CAPTURE.REFUNDED',
+    resource: {
+      id: 'REF-PG-ALERT-1',
+      links: [{ rel: 'up', href: 'https://api.paypal.com/v2/payments/captures/CAP-WH-PG-ALERT-1' }]
+    }
+  };
+
+  const first = await processPayPalRevocationEvent(event, { env, client, fetchImpl });
+  assert.equal(first.reason, 'QUEUE_WRITE_FAILED');
+  assert.equal(first.alert.ok, true);
+  assert.equal(emailRequests, 1);
+  assert.ok(queueQueries > 0, 'the first webhook tried to revoke');
+  const queueQueriesAfterFirst = queueQueries;
+
+  const second = await processPayPalRevocationEvent(event, { env, client, fetchImpl });
+  assert.equal(second.deduped, true);
+  assert.equal(second.reason, 'ALREADY_PROCESSED');
+  assert.equal(second.saved_outcome, 'QUEUE_WRITE_FAILED');
+  assert.equal(second.alert, undefined, 'a repeated webhook does not alert support again');
+  assert.equal(queueQueries, queueQueriesAfterFirst, 'a repeated webhook does not attempt to revoke again');
+  assert.equal(emailRequests, 1, 'a repeated webhook does not send a second email');
+  const saved = await db.query(
+    "SELECT outcome FROM paypal_webhook_events WHERE event_id = 'WH-PG-EVENT-ALERT-1'"
+  );
+  assert.equal(saved.rows[0].outcome, 'QUEUE_WRITE_FAILED');
+});
+
 test('Postgres throttles scan failures per source and clears the alerts after a successful scan', async (t) => {
   const { db, client } = await openMigratedDb(t);
   const { sent, fetchImpl } = emailCapture();

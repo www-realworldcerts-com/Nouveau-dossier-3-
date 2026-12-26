@@ -461,8 +461,9 @@ refunds, for example `refund REF-AMOUNT (1 of 2 refunds); total refund amount
 -25.50 USD` in the email and `refund REF-AMOUNT (1 of 2 refunds) — total
 refund -25.50 USD` in the CLI, so support does not read the total as the amount
 of the single refund id shown. When an order has more than one refund, the
-email also lists each refund on its own line with its id, amount and date, so
-support can verify the total. The saved finding keeps each counted refund
+email also lists each refund on its own line with its id, amount and date, and
+shows `amount unknown` when a refund has no amount. A missing amount leaves the
+total unknown, so support can verify the total. The saved finding keeps each counted refund
 transaction in `refund_items` (key, amount in cents, currency and PayPal
 timestamp), so the item count gives the number of refunds, a refund that leaves
 the scan window still counts, and a refund seen again in a later window is not
@@ -474,8 +475,12 @@ they include `dispute_status` and `dispute_outcome` from PayPal (for example
 closed or seller-won dispute was not auto-revoked. `--no-alert` reports the
 findings without sending email. `--json` prints the full report. Refund alert
 emails include a Resend `Idempotency-Key` header built from the recipient,
-subject and text, so a retry of the same alert does not send a duplicate email.
-A changed alert gets a new key, so a reminder uses a different key from the first alert.
+subject, text and, for a live-access alert, the previous successful alert time
+of the finding. A retry of the same failed alert reuses the key, so Resend does
+not send a duplicate email. A changed alert gets a new key, and each reminder
+cycle gets a new key from its previous alert time, so Resend's 24-hour
+idempotency window does not suppress a real reminder even when
+`REFUND_RECONCILIATION_ALERT_COOLDOWN_MS` is shorter than 24 hours.
 
 Support alerts are throttled per finding, using the finding's event timestamp
 from the fulfillment queue (`timestamp`) when it matches a queue row, or from

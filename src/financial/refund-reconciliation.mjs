@@ -995,16 +995,21 @@ function alertFingerprint(order) {
   return order.order_id ? `order:${order.order_id}` : `reference:${order.reference_id}`;
 }
 
-/** Same alert content gets the same key, so a Resend retry is de-duplicated. */
-function refundAlertIdempotencyKey({ to, subject, text }) {
+/**
+ * Same alert content and alert cycle get the same key, so a Resend retry is
+ * de-duplicated. The anchor is the previous successful alert time of the
+ * finding: a retry keeps it, and the next reminder cycle gets a new one, so a
+ * short cooldown does not let Resend suppress a real reminder.
+ */
+function refundAlertIdempotencyKey({ to, subject, text, anchor = null }) {
   return crypto.createHash('sha256')
-    .update(JSON.stringify([to, subject, text]))
+    .update(JSON.stringify([to, subject, text, anchor ?? null]))
     .digest('hex');
 }
 
-function sendRefundAlertEmail({ to, subject, text }, { env, fetchImpl }) {
+function sendRefundAlertEmail({ to, subject, text, anchor = null }, { env, fetchImpl }) {
   return sendResendEmail(
-    { to, subject, text, idempotencyKey: refundAlertIdempotencyKey({ to, subject, text }) },
+    { to, subject, text, idempotencyKey: refundAlertIdempotencyKey({ to, subject, text, anchor }) },
     {
       fetchImpl,
       apiKey: env.RESEND_API_KEY || '',
@@ -1096,7 +1101,7 @@ async function maybeSendScanFailureAlert(errors, { env, fetchImpl, store, at, lo
   return result;
 }
 
-async function sendLiveAccessAlert(orders, { env = process.env, fetchImpl = globalThis.fetch, reminder = false } = {}) {
+async function sendLiveAccessAlert(orders, { env = process.env, fetchImpl = globalThis.fetch, reminder = false, anchor = null } = {}) {
   const count = orders.length;
   const prefix = reminder ? 'ACTION REQUIRED (REMINDER)' : 'ACTION REQUIRED';
   const subject = `${prefix}: ${count} refunded or disputed order${count === 1 ? '' : 's'} still ${count === 1 ? 'has' : 'have'} live access`;
@@ -1132,7 +1137,7 @@ async function sendLiveAccessAlert(orders, { env = process.env, fetchImpl = glob
     'After the finding is handled, stop reminders with: npm run reconcile:refunds -- --resolve <finding>. Marking a finding resolved only stops reminders; it does not revoke access.'
   ].join('\n\n');
   const to = supportAddress(env);
-  const result = await sendRefundAlertEmail({ to, subject, text }, { env, fetchImpl });
+  const result = await sendRefundAlertEmail({ to, subject, text, anchor }, { env, fetchImpl });
   return { to, ...result };
 }
 
@@ -1186,11 +1191,18 @@ function hasNewRefund(order, entry) {
 async function maybeSendLiveAccessAlert(orders, { env, fetchImpl, store, at, loadedState = null }) {
   const to = supportAddress(env);
   let reminder = false;
+  let anchor = null;
   if (store) {
     const loaded = loadedState || await store.load(at);
     const state = loaded?.entries ?? {};
     const stateNowMs = Date.parse(loaded?.now || '') || at.getTime();
     const cooldownMs = alertCooldownMs(env);
+    const previousAlertTimes = orders
+      .map((order) => state[alertFingerprint(order)])
+      .map((entry) => entry?.updated_at || entry?.last_event_at || null)
+      .filter(Boolean)
+      .sort();
+    anchor = previousAlertTimes.length ? previousAlertTimes[previousAlertTimes.length - 1] : null;
     let newEventDue = false;
     let reminderDue = false;
     for (const order of orders) {
@@ -1208,7 +1220,7 @@ async function maybeSendLiveAccessAlert(orders, { env, fetchImpl, store, at, loa
     if (!newEventDue && !reminderDue) return { to, ok: true, skipped: 'THROTTLED' };
     reminder = !newEventDue && reminderDue;
   }
-  const result = await sendLiveAccessAlert(orders, { env, fetchImpl, reminder });
+  const result = await sendLiveAccessAlert(orders, { env, fetchImpl, reminder, anchor });
   if (result.ok === true && store) {
     const toSave = orders.filter((order) => Number.isFinite(eventTimeMs(order)));
     if (toSave.length) await store.save(toSave, at);

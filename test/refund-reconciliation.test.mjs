@@ -679,6 +679,91 @@ test('refund alert emails send a stable idempotency key so retries do not duplic
   assert.notEqual(requests[2].headers['Idempotency-Key'], requests[1].headers['Idempotency-Key'], 'a reminder gets its own idempotency key');
 });
 
+test('a reminder with a short cooldown gets a new key while a retry reuses its key', async () => {
+  const queueFile = path.join(tempDir(), 'fulfillment_queue.log');
+  fs.writeFileSync(queueFile, '');
+  const requests = [];
+  let failNext = false;
+  const base = {
+    queueFile,
+    env: {
+      RESEND_API_KEY: 're_test',
+      REFUND_RECONCILIATION_ALERT_COOLDOWN_MS: String(60 * 60 * 1000),
+      REFUND_RECONCILIATION_MISSED_RUN_MS: String(10 * 365 * 86400000)
+    },
+    fetchImpl: async (url, init) => {
+      requests.push({ headers: init.headers });
+      if (failNext) {
+        failNext = false;
+        return new Response(JSON.stringify({ message: 'alert down' }), {
+          status: 500,
+          headers: { 'content-type': 'application/json' }
+        });
+      }
+      return new Response(JSON.stringify({ id: `email-${requests.length}` }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      });
+    }
+  };
+  const refund = {
+    kind: 'refund',
+    refund_id: 'REF-SHORT',
+    reference_id: 'CAP-SHORT',
+    amount: '-19.00',
+    currency: 'USD',
+    created_at: '2026-12-20T09:00:00.000Z'
+  };
+  const hour = 60 * 60 * 1000;
+  const startMs = Date.parse('2026-12-20T09:05:00.000Z');
+  const at = (offsetMs) => new Date(startMs + offsetMs);
+
+  const first = await reconcileRefundedAccess({
+    ...base,
+    paypal: fakePaypal({ refunds: [refund] }),
+    now: at(0)
+  });
+  assert.equal(first.alert.ok, true);
+  assert.equal(requests.length, 1);
+
+  const firstReminder = await reconcileRefundedAccess({
+    ...base,
+    paypal: fakePaypal({ refunds: [refund] }),
+    now: at(hour)
+  });
+  assert.equal(firstReminder.alert.reminder, true);
+  assert.equal(requests.length, 2);
+  assert.notEqual(requests[1].headers['Idempotency-Key'], requests[0].headers['Idempotency-Key'], 'the first reminder gets a new key');
+
+  const secondReminder = await reconcileRefundedAccess({
+    ...base,
+    paypal: fakePaypal({ refunds: [refund] }),
+    now: at(2 * hour)
+  });
+  assert.equal(secondReminder.alert.reminder, true);
+  assert.equal(requests.length, 3);
+  assert.notEqual(requests[2].headers['Idempotency-Key'], requests[1].headers['Idempotency-Key'], 'a later reminder inside the Resend window gets a new key');
+
+  failNext = true;
+  const failedReminder = await reconcileRefundedAccess({
+    ...base,
+    paypal: fakePaypal({ refunds: [refund] }),
+    now: at(3 * hour)
+  });
+  assert.equal(failedReminder.alert.ok, false);
+  assert.equal(requests.length, 4);
+
+  const retriedReminder = await reconcileRefundedAccess({
+    ...base,
+    paypal: fakePaypal({ refunds: [refund] }),
+    now: at(3 * hour + 60 * 1000)
+  });
+  assert.equal(retriedReminder.alert.ok, true);
+  assert.equal(retriedReminder.alert.reminder, true);
+  assert.equal(requests.length, 5);
+  assert.equal(requests[4].headers['Idempotency-Key'], requests[3].headers['Idempotency-Key'], 'a retry of the same reminder reuses its key');
+});
+
 test('a queue row that becomes REFUNDED auto-resolves the stored finding', async () => {
   const queueFile = path.join(tempDir(), 'fulfillment_queue.log');
   fs.writeFileSync(queueFile, JSON.stringify({

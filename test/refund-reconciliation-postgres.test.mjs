@@ -11,7 +11,7 @@ import {
   markRefundFindingResolved,
   reconcileRefundedAccess
 } from '../src/financial/refund-reconciliation.mjs';
-import { isOrderRevoked, processPayPalRevocationEvent } from '../src/financial/access-revocation.mjs';
+import { isOrderRevoked, openWebhookEventStore, processPayPalRevocationEvent } from '../src/financial/access-revocation.mjs';
 import {
   appendFulfillmentQueueEntry,
   createPostgresFulfillmentQueue
@@ -902,10 +902,42 @@ test('Postgres lets only one concurrent webhook revoke or alert for the same eve
     }
   };
 
-  const refundResults = await Promise.all([
-    processPayPalRevocationEvent(refundEvent, { env, client, fetchImpl, now: new Date('2026-12-22T11:00:00.000Z') }),
-    processPayPalRevocationEvent(refundEvent, { env, client, fetchImpl, now: new Date('2026-12-22T11:00:00.001Z') })
-  ]);
+  let releaseRefundClaim;
+  const refundClaimGate = new Promise((resolve) => { releaseRefundClaim = resolve; });
+  let markFirstRefundClaimStarted;
+  const firstRefundClaimStarted = new Promise((resolve) => { markFirstRefundClaimStarted = resolve; });
+  const beforeRefundClaim = async () => {
+    markFirstRefundClaimStarted();
+    await refundClaimGate;
+  };
+  const baseRefundStore = await openWebhookEventStore({ env, client });
+  const secondRefundStore = {
+    async claim(eventId) {
+      const claimed = await baseRefundStore.claim(eventId);
+      releaseRefundClaim();
+      return claimed;
+    },
+    complete: baseRefundStore.complete.bind(baseRefundStore),
+    release: baseRefundStore.release.bind(baseRefundStore)
+  };
+  const firstRefund = processPayPalRevocationEvent(refundEvent, {
+    env,
+    client,
+    fetchImpl,
+    now: new Date('2026-12-22T11:00:00.000Z'),
+    beforeClaim: beforeRefundClaim
+  });
+  await firstRefundClaimStarted;
+  const secondRefundPromise = processPayPalRevocationEvent(refundEvent, {
+    env,
+    client,
+    fetchImpl,
+    now: new Date('2026-12-22T11:00:00.001Z'),
+    eventStore: secondRefundStore
+  });
+  const firstRefundResult = await firstRefund;
+  const secondRefundResult = await secondRefundPromise;
+  const refundResults = [firstRefundResult, secondRefundResult];
   assert.equal(refundResults.filter((result) => result.reason === 'REVOKED').length, 1);
   assert.equal(refundResults.filter((result) => result.deduped === true).length, 1);
   assert.equal(queueWrites, 1, 'only one concurrent webhook writes a revocation');
@@ -919,10 +951,42 @@ test('Postgres lets only one concurrent webhook revoke or alert for the same eve
       disputed_transactions: [{ seller_transaction_id: 'CAP-WH-PG-RACE-UNKNOWN' }]
     }
   };
-  const disputeResults = await Promise.all([
-    processPayPalRevocationEvent(disputeEvent, { env, client, fetchImpl, now: new Date('2026-12-22T11:05:00.000Z') }),
-    processPayPalRevocationEvent(disputeEvent, { env, client, fetchImpl, now: new Date('2026-12-22T11:05:00.001Z') })
-  ]);
+  let releaseDisputeClaim;
+  const disputeClaimGate = new Promise((resolve) => { releaseDisputeClaim = resolve; });
+  let markFirstDisputeClaimStarted;
+  const firstDisputeClaimStarted = new Promise((resolve) => { markFirstDisputeClaimStarted = resolve; });
+  const beforeDisputeClaim = async () => {
+    markFirstDisputeClaimStarted();
+    await disputeClaimGate;
+  };
+  const baseDisputeStore = await openWebhookEventStore({ env, client });
+  const secondDisputeStore = {
+    async claim(eventId) {
+      const claimed = await baseDisputeStore.claim(eventId);
+      releaseDisputeClaim();
+      return claimed;
+    },
+    complete: baseDisputeStore.complete.bind(baseDisputeStore),
+    release: baseDisputeStore.release.bind(baseDisputeStore)
+  };
+  const firstDispute = processPayPalRevocationEvent(disputeEvent, {
+    env,
+    client,
+    fetchImpl,
+    now: new Date('2026-12-22T11:05:00.000Z'),
+    beforeClaim: beforeDisputeClaim
+  });
+  await firstDisputeClaimStarted;
+  const secondDisputePromise = processPayPalRevocationEvent(disputeEvent, {
+    env,
+    client,
+    fetchImpl,
+    now: new Date('2026-12-22T11:05:00.001Z'),
+    eventStore: secondDisputeStore
+  });
+  const firstDisputeResult = await firstDispute;
+  const secondDisputeResult = await secondDisputePromise;
+  const disputeResults = [firstDisputeResult, secondDisputeResult];
   assert.equal(disputeResults.filter((result) => result.alert?.ok === true).length, 1);
   const skipped = disputeResults.find((result) => result.deduped === true);
   assert.equal(skipped?.reason, 'ALREADY_PROCESSED');

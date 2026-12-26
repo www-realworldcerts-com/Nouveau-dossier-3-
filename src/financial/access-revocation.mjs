@@ -127,7 +127,6 @@ function fileWebhookEventStore(queueFile, ttlMs) {
     async claim(eventId) {
       const saved = read()[eventId];
       if (saved && typeof saved === 'object') return { claimed: false, saved };
-      await new Promise((resolve) => setImmediate(resolve));
       fs.mkdirSync(claimsDir, { recursive: true });
       const owner = crypto.randomUUID();
       const claimFile = claimFileFor(eventId);
@@ -182,8 +181,6 @@ function fileWebhookEventStore(queueFile, ttlMs) {
     },
     async complete(eventId, owner, outcome, aliases = []) {
       const claimFile = claimFileFor(eventId);
-      if (readClaim(claimFile)?.owner !== owner) return false;
-      await new Promise((resolve) => setImmediate(resolve));
       if (readClaim(claimFile)?.owner !== owner) return false;
       const events = read();
       const savedOutcome = { outcome: String(outcome ?? 'UNKNOWN'), recorded_at: new Date().toISOString() };
@@ -292,7 +289,7 @@ function postgresWebhookEventStore(pg, ttlMs) {
   };
 }
 
-async function openWebhookEventStore({ env = process.env, client = null, queueFile = null } = {}) {
+export async function openWebhookEventStore({ env = process.env, client = null, queueFile = null } = {}) {
   const { useFile, file } = selectedStore(env, queueFile);
   const ttlMs = webhookClaimTtlMs(env);
   if (useFile) return fileWebhookEventStore(file, ttlMs);
@@ -432,7 +429,9 @@ export async function processPayPalRevocationEvent(evt, {
   client = null,
   queueFile = null,
   now = new Date(),
-  fetchImpl = globalThis.fetch
+  fetchImpl = globalThis.fetch,
+  eventStore = null,
+  beforeClaim = null
 } = {}) {
   const type = String(evt?.event_type ?? '').trim().toUpperCase();
   if (!REVOCATION_EVENT_TYPES.has(type)) {
@@ -477,11 +476,12 @@ export async function processPayPalRevocationEvent(evt, {
     }
   }
   const dedupeKey = payPalWebhookEventKey(evt, { captureIds, orderIds, directOrderId });
-  const eventStore = dedupeKey ? await openWebhookEventStore({ env, client, queueFile }) : null;
+  const resolvedEventStore = eventStore || (dedupeKey ? await openWebhookEventStore({ env, client, queueFile }) : null);
   let eventClaim = null;
-  if (eventStore) {
+  if (resolvedEventStore && dedupeKey) {
     try {
-      eventClaim = await eventStore.claim(dedupeKey);
+      await beforeClaim?.();
+      eventClaim = await resolvedEventStore.claim(dedupeKey);
       if (!eventClaim.claimed) {
         return {
           applied: false,
@@ -542,7 +542,7 @@ export async function processPayPalRevocationEvent(evt, {
     const owner = eventClaim.owner;
     if (completed) {
       try {
-        const saved = await eventStore.complete(dedupeKey, owner, revocation.reason, [eventId]);
+        const saved = await resolvedEventStore.complete(dedupeKey, owner, revocation.reason, [eventId]);
         if (!saved) {
           process.stderr.write(
             `FINDING PAYPAL_WEBHOOK_EVENT_CLAIM_LOST [warning] Event ${eventId} is now owned by a newer claim. The old outcome is not saved.\n`
@@ -554,7 +554,7 @@ export async function processPayPalRevocationEvent(evt, {
           `${error?.message ?? error}. The claim is released so a repeat webhook can act again.\n`
         );
         try {
-          const released = await eventStore.release(dedupeKey, owner);
+          const released = await resolvedEventStore.release(dedupeKey, owner);
           if (!released) {
             process.stderr.write(
               `FINDING PAYPAL_WEBHOOK_EVENT_CLAIM_LOST [warning] Event ${eventId} is now owned by a newer claim. The old request cannot release it.\n`
@@ -569,7 +569,7 @@ export async function processPayPalRevocationEvent(evt, {
       }
     } else {
       try {
-        const released = await eventStore.release(dedupeKey, owner);
+        const released = await resolvedEventStore.release(dedupeKey, owner);
         if (!released) {
           process.stderr.write(
             `FINDING PAYPAL_WEBHOOK_EVENT_CLAIM_LOST [warning] Event ${eventId} is now owned by a newer claim. The old request cannot release it.\n`
@@ -611,11 +611,17 @@ export async function alertRevocationFailure(evt, revocation, {
     eventId: evt?.id ? String(evt.id) : null
   });
   const to = supportEmail || env.FULFILLMENT_SUPPORT_EMAIL || DEFAULT_SUPPORT_EMAIL;
+  const eventId = evt?.id ? String(evt.id).trim() : '';
+  const idempotencyKey = eventId
+    ? crypto.createHash('sha256')
+        .update(JSON.stringify(['paypal-webhook-support-alert', to, eventId]))
+        .digest('hex')
+    : refundAlertIdempotencyKey({ to, ...message });
   const result = await sendResendEmail(
     {
       to,
       ...message,
-      idempotencyKey: refundAlertIdempotencyKey({ to, ...message })
+      idempotencyKey
     },
     {
       fetchImpl,

@@ -4,9 +4,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
+import { spawn, spawnSync } from 'node:child_process';
 import test from 'node:test';
 
-import { alertRevocationFailure, isOrderRevoked, processPayPalRevocationEvent, revokeAccessForPayPalEvent } from '../src/financial/access-revocation.mjs';
+import { alertRevocationFailure, isOrderRevoked, openWebhookEventStore, processPayPalRevocationEvent, revokeAccessForPayPalEvent } from '../src/financial/access-revocation.mjs';
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'webhook-revoke-'));
 const queueFile = path.join(dir, 'fulfillment_queue.log');
@@ -441,10 +442,42 @@ test('concurrent refund and dispute webhooks claim the event once and only one a
     }
   };
 
-  const refundResults = await Promise.all([
-    processPayPalRevocationEvent(refundEvent, { env, queueFile, fetchImpl, now: new Date('2026-12-22T11:00:00.000Z') }),
-    processPayPalRevocationEvent(refundEvent, { env, queueFile, fetchImpl, now: new Date('2026-12-22T11:00:00.001Z') })
-  ]);
+  let releaseRefundClaim;
+  const refundClaimGate = new Promise((resolve) => { releaseRefundClaim = resolve; });
+  let markFirstRefundClaimStarted;
+  const firstRefundClaimStarted = new Promise((resolve) => { markFirstRefundClaimStarted = resolve; });
+  const beforeRefundClaim = async () => {
+    markFirstRefundClaimStarted();
+    await refundClaimGate;
+  };
+  const baseRefundStore = await openWebhookEventStore({ env, queueFile });
+  const secondRefundStore = {
+    async claim(eventId) {
+      const claimed = await baseRefundStore.claim(eventId);
+      releaseRefundClaim();
+      return claimed;
+    },
+    complete: baseRefundStore.complete.bind(baseRefundStore),
+    release: baseRefundStore.release.bind(baseRefundStore)
+  };
+  const firstRefund = processPayPalRevocationEvent(refundEvent, {
+    env,
+    queueFile,
+    fetchImpl,
+    now: new Date('2026-12-22T11:00:00.000Z'),
+    beforeClaim: beforeRefundClaim
+  });
+  await firstRefundClaimStarted;
+  const secondRefundPromise = processPayPalRevocationEvent(refundEvent, {
+    env,
+    queueFile,
+    fetchImpl,
+    now: new Date('2026-12-22T11:00:00.001Z'),
+    eventStore: secondRefundStore
+  });
+  const firstRefundResult = await firstRefund;
+  const secondRefundResult = await secondRefundPromise;
+  const refundResults = [firstRefundResult, secondRefundResult];
   assert.equal(refundResults.filter((result) => result.reason === 'REVOKED').length, 1);
   assert.equal(refundResults.filter((result) => result.deduped === true).length, 1);
   const refundRows = fs.readFileSync(queueFile, 'utf8').trim().split('\n')
@@ -461,10 +494,42 @@ test('concurrent refund and dispute webhooks claim the event once and only one a
       disputed_transactions: [{ seller_transaction_id: 'CAP-WH-RACE-UNKNOWN' }]
     }
   };
-  const disputeResults = await Promise.all([
-    processPayPalRevocationEvent(disputeEvent, { env, queueFile, fetchImpl, now: new Date('2026-12-22T11:05:00.000Z') }),
-    processPayPalRevocationEvent(disputeEvent, { env, queueFile, fetchImpl, now: new Date('2026-12-22T11:05:00.001Z') })
-  ]);
+  let releaseDisputeClaim;
+  const disputeClaimGate = new Promise((resolve) => { releaseDisputeClaim = resolve; });
+  let markFirstDisputeClaimStarted;
+  const firstDisputeClaimStarted = new Promise((resolve) => { markFirstDisputeClaimStarted = resolve; });
+  const beforeDisputeClaim = async () => {
+    markFirstDisputeClaimStarted();
+    await disputeClaimGate;
+  };
+  const baseDisputeStore = await openWebhookEventStore({ env, queueFile });
+  const secondDisputeStore = {
+    async claim(eventId) {
+      const claimed = await baseDisputeStore.claim(eventId);
+      releaseDisputeClaim();
+      return claimed;
+    },
+    complete: baseDisputeStore.complete.bind(baseDisputeStore),
+    release: baseDisputeStore.release.bind(baseDisputeStore)
+  };
+  const firstDispute = processPayPalRevocationEvent(disputeEvent, {
+    env,
+    queueFile,
+    fetchImpl,
+    now: new Date('2026-12-22T11:05:00.000Z'),
+    beforeClaim: beforeDisputeClaim
+  });
+  await firstDisputeClaimStarted;
+  const secondDisputePromise = processPayPalRevocationEvent(disputeEvent, {
+    env,
+    queueFile,
+    fetchImpl,
+    now: new Date('2026-12-22T11:05:00.001Z'),
+    eventStore: secondDisputeStore
+  });
+  const firstDisputeResult = await firstDispute;
+  const secondDisputeResult = await secondDisputePromise;
+  const disputeResults = [firstDisputeResult, secondDisputeResult];
   assert.equal(disputeResults.filter((result) => result.alert?.ok === true).length, 1);
   const skipped = disputeResults.find((result) => result.deduped === true);
   assert.equal(skipped?.reason, 'ALREADY_PROCESSED');
@@ -922,4 +987,109 @@ test('a webhook revocation alert retry reuses its idempotency key while a new ev
   assert.equal(headers[0]['Idempotency-Key'].length, 64);
   assert.equal(headers[1]['Idempotency-Key'], headers[0]['Idempotency-Key'], 'a webhook retry reuses the alert key');
   assert.notEqual(headers[2]['Idempotency-Key'], headers[0]['Idempotency-Key'], 'a different event gets a new key');
+});
+
+test('a killed worker leaves a claim that another worker recovers after the time limit', async (t) => {
+  const workerDir = fs.mkdtempSync(path.join(os.tmpdir(), 'webhook-worker-'));
+  const workerQueue = path.join(workerDir, 'fulfillment_queue.log');
+  fs.writeFileSync(workerQueue, '');
+  const workerEnv = {
+    ...process.env,
+    FULFILLMENT_QUEUE_FILE: workerQueue,
+    PAYPAL_WEBHOOK_EVENT_CLAIM_TTL_MS: '1',
+    RESEND_API_KEY: 're_test_worker',
+    FULFILLMENT_SUPPORT_EMAIL: 'support@realworldcerts.com'
+  };
+  const event = {
+    id: 'WH-WORKER-RECOVER-1',
+    event_type: 'CUSTOMER.DISPUTE.CREATED',
+    resource: {
+      dispute_id: 'PP-D-WORKER-RECOVER-1',
+      disputed_transactions: [{ seller_transaction_id: 'CAP-WORKER-UNKNOWN' }]
+    }
+  };
+  const moduleUrl = new URL('../src/financial/access-revocation.mjs', import.meta.url).href;
+  const workerScript = `
+    import { processPayPalRevocationEvent } from ${JSON.stringify(moduleUrl)};
+    const event = JSON.parse(process.env.EVENT_JSON);
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    const fetchImpl = async () => {
+      process.stdout.write('ALERT_STARTED\\n');
+      await gate;
+      return new Response(JSON.stringify({ id: 'email-worker' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      });
+    };
+    processPayPalRevocationEvent(event, {
+      env: process.env,
+      queueFile: process.env.FULFILLMENT_QUEUE_FILE,
+      fetchImpl
+    }).then((result) => {
+      process.stdout.write('WORKER_RESULT ' + JSON.stringify(result) + '\\n');
+    }).catch((error) => {
+      process.stderr.write('WORKER_ERROR ' + String(error?.stack ?? error) + '\\n');
+      process.exitCode = 1;
+    });
+  `;
+
+  const worker = spawn(process.execPath, ['--input-type=module', '--eval', workerScript], {
+    env: { ...workerEnv, EVENT_JSON: JSON.stringify(event) },
+    stdio: ['ignore', 'pipe', 'pipe']
+  });
+
+  await new Promise((resolve, reject) => {
+    let output = '';
+    const timer = setTimeout(() => reject(new Error('worker did not reach its alert')), 5000);
+    const onData = (chunk) => {
+      output += chunk.toString();
+      if (output.includes('ALERT_STARTED')) {
+        clearTimeout(timer);
+        worker.stdout.off('data', onData);
+        resolve();
+      }
+    };
+    worker.stdout.on('data', onData);
+    worker.on('exit', (code) => {
+      clearTimeout(timer);
+      reject(new Error(`worker exited early with code ${code}`));
+    });
+  });
+
+  worker.kill('SIGKILL');
+  await new Promise((resolve) => worker.on('exit', resolve));
+  await new Promise((resolve) => setTimeout(resolve, 50));
+
+  const secondScript = `
+    import { processPayPalRevocationEvent } from ${JSON.stringify(moduleUrl)};
+    const event = JSON.parse(process.env.EVENT_JSON);
+    const fetchImpl = async () =>
+      new Response(JSON.stringify({ id: 'email-recovery' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      });
+    const result = await processPayPalRevocationEvent(event, {
+      env: process.env,
+      queueFile: process.env.FULFILLMENT_QUEUE_FILE,
+      fetchImpl
+    });
+    process.stdout.write(JSON.stringify(result));
+  `;
+  const second = spawnSync(process.execPath, ['--input-type=module', '--eval', secondScript], {
+    env: { ...workerEnv, EVENT_JSON: JSON.stringify(event) },
+    encoding: 'utf8'
+  });
+
+  assert.equal(second.status, 0, second.stderr);
+  const result = JSON.parse(second.stdout);
+  assert.equal(result.reason, 'ORDER_NOT_FOUND');
+  const warnings = second.stderr.match(/FINDING PAYPAL_WEBHOOK_EVENT_CLAIM_RECOVERED \[warning\]/g) || [];
+  assert.equal(warnings.length, 1, 'the recovery warning is logged once');
+
+  const eventsFile = `${workerQueue}.webhook-events.json`;
+  const saved = JSON.parse(fs.readFileSync(eventsFile, 'utf8'));
+  assert.equal(saved['dispute:PP-D-WORKER-RECOVER-1'].outcome, 'ORDER_NOT_FOUND');
+
+  t.after(() => fs.rmSync(workerDir, { recursive: true, force: true }));
 });

@@ -151,11 +151,8 @@ function fileWebhookEventStore(queueFile, ttlMs) {
             return { claimed: false, saved: savedAfterClaim };
           }
           if (recovered) {
-            const existing = readClaim(claimFile);
-            const claimedAt = Date.parse(existing?.claimed_at ?? '');
             process.stderr.write(
-              `FINDING PAYPAL_WEBHOOK_EVENT_CLAIM_RECOVERED [warning] Recovered an expired PROCESSING claim for ${eventId} ` +
-              `after ${Number.isFinite(claimedAt) ? Date.now() - claimedAt : 'an unknown'} ms.\n`
+              `FINDING PAYPAL_WEBHOOK_EVENT_CLAIM_RECOVERED [warning] Recovered an expired PROCESSING claim for ${eventId}.\n`
             );
           }
           return { claimed: true, owner };
@@ -269,7 +266,7 @@ function postgresWebhookEventStore(pg, ttlMs) {
           RETURNING event_id`,
         [eventId, owner, savedOutcome]
       );
-      if (!result?.rows?.length) return false;
+      if ((result?.rowCount ?? result?.rows?.length ?? 0) === 0) return false;
       const keys = [...new Set((aliases || []).map((alias) => String(alias ?? '').trim()).filter((key) => key && key !== eventId))];
       for (const key of keys) {
         await pg.query(
@@ -290,7 +287,7 @@ function postgresWebhookEventStore(pg, ttlMs) {
           RETURNING event_id`,
         [eventId, owner]
       );
-      return Boolean(result?.rows?.length);
+      return (result?.rowCount ?? result?.rows?.length ?? 0) > 0;
     }
   };
 }

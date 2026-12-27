@@ -715,7 +715,7 @@ async function processPayPalRevocationEventImpl(evt, {
         );
       }
     }
-  } else if (!restoreHandled && revocation.reason !== 'DISPUTE_NOT_SELLER_FAVOUR') {
+  } else if (!restoreHandled) {
     process.stderr.write(
       `FINDING ACCESS_NOT_RESTORED [critical] A seller-favour PayPal dispute ${evt?.id ? `(${evt.id}) ` : ''}` +
       `could not restore access (${revocation.reason})` +

@@ -35,21 +35,48 @@ export function isRevokedRecord(entry) {
   return isRefundedStatus(entry?.status);
 }
 
-function refundAmountOf(evt, type) {
+function refundInfoOf(evt, type) {
   if (type !== 'PAYMENT.CAPTURE.REFUNDED') return null;
-  const amount = Number(evt?.resource?.amount?.value);
-  const currency = String(evt?.resource?.amount?.currency_code ?? '').trim().toUpperCase();
-  if (!Number.isFinite(amount) || amount <= 0 || !currency) return null;
-  return { amount, currency };
+  const amountRaw = evt?.resource?.amount;
+  const totalRaw = evt?.resource?.seller_payable_breakdown?.total_refunded_amount;
+  const amount = Number(amountRaw?.value);
+  const total = Number(totalRaw?.value);
+  const currency = String(amountRaw?.currency_code ?? totalRaw?.currency_code ?? '').trim().toUpperCase();
+  const hasAmount = Number.isFinite(amount) && amount > 0;
+  const totalCurrency = String(totalRaw?.currency_code ?? currency).trim().toUpperCase();
+  const hasTotal = Number.isFinite(total) && total > 0 && totalCurrency === currency;
+  if ((!hasAmount && !hasTotal) || !currency) return null;
+  return {
+    amount: hasAmount ? amount : null,
+    currency,
+    total: hasTotal ? total : null,
+    refundId: String(evt?.resource?.id ?? '').trim()
+  };
 }
 
-function isPartialRefund(refund, entry) {
-  if (!refund) return false;
+function refundProgress(entry, refund) {
+  if (!refund) return null;
   const orderAmount = Number(entry?.amount);
   const orderCurrency = String(entry?.currency ?? '').trim().toUpperCase();
-  if (!Number.isFinite(orderAmount) || orderAmount <= 0) return false;
-  if (orderCurrency && orderCurrency !== refund.currency) return false;
-  return refund.amount < orderAmount - 1e-9;
+  if (!Number.isFinite(orderAmount) || orderAmount <= 0) return null;
+  if (orderCurrency && orderCurrency !== refund.currency) return null;
+  const priorIds = Array.isArray(entry?.refund_ids)
+    ? entry.refund_ids.map((id) => String(id)).filter(Boolean)
+    : [];
+  const alreadyCounted = Boolean(refund.refundId) && priorIds.includes(refund.refundId);
+  const priorAmount = Number(entry?.refunded_amount);
+  const base = Number.isFinite(priorAmount) && priorAmount > 0 ? priorAmount : 0;
+  const total = refund.total != null
+    ? refund.total
+    : alreadyCounted
+      ? base
+      : base + (refund.amount ?? 0);
+  const refundIds = alreadyCounted || !refund.refundId ? priorIds : [...priorIds, refund.refundId];
+  return {
+    total,
+    refundIds,
+    partial: total < orderAmount - 1e-9
+  };
 }
 
 function selectedStore(env, explicitFile) {
@@ -341,14 +368,27 @@ export async function revokeAccessForPayPalEvent(evt, {
   const revoked = [];
   const failed = [];
   const partial = [];
-  const refund = refundAmountOf(evt, type);
+  const refund = refundInfoOf(evt, type);
   for (const orderId of orderIds) {
     let done = false;
     let isPartial = false;
     for (let attempt = 1; attempt <= 2 && !done && !isPartial; attempt += 1) {
       try {
         const existing = useFile ? latestFileEntry(orderId, file) : await pgQueue.latest(orderId);
-        if (isPartialRefund(refund, existing)) {
+        const progress = refundProgress(existing, refund);
+        if (progress?.partial) {
+          const partialRecord = {
+            ...(existing ?? {}),
+            order_id: orderId,
+            capture_id: existing?.capture_id ?? captureIds[0] ?? null,
+            refunded_amount: progress.total,
+            refund_ids: progress.refundIds
+          };
+          if (useFile) {
+            appendFulfillmentQueueEntry(file, { ...partialRecord, timestamp: revokedAt });
+          } else {
+            await pgQueue.append(partialRecord);
+          }
           isPartial = true;
           break;
         }
@@ -356,6 +396,7 @@ export async function revokeAccessForPayPalEvent(evt, {
           ...(existing ?? {}),
           order_id: orderId,
           capture_id: existing?.capture_id ?? captureIds[0] ?? null,
+          ...(progress ? { refunded_amount: progress.total, refund_ids: progress.refundIds } : {}),
           ...revocation
         };
         if (useFile) {

@@ -186,6 +186,52 @@ test('a partial PayPal refund does not revoke the buyer access link', async () =
   }
 });
 
+test('split partial refunds that add up to the full amount revoke the buyer access link', async () => {
+  fs.appendFileSync(queueFile, JSON.stringify({
+    order_id: 'ORDER-WH-SPLIT-1',
+    capture_id: 'CAP-WH-SPLIT-1',
+    status: 'DELIVERED',
+    amount: 19.00,
+    currency: 'USD'
+  }) + '\n');
+
+  const sentEmails = [];
+  const restoreFetch = fakePayPal({ sentEmails });
+  try {
+    const refundEvent = (eventId, refundId, amount) => ({
+      id: eventId,
+      event_type: 'PAYMENT.CAPTURE.REFUNDED',
+      create_time: '2026-12-21T10:45:00.000Z',
+      resource: {
+        id: refundId,
+        status: 'COMPLETED',
+        amount: { value: amount, currency_code: 'USD' },
+        links: [
+          { rel: 'self', href: `https://api.paypal.com/v2/payments/refunds/${refundId}` },
+          { rel: 'up', href: 'https://api.paypal.com/v2/payments/captures/CAP-WH-SPLIT-1' }
+        ]
+      }
+    });
+
+    const first = await postWebhook(refundEvent('WH-REFUND-SPLIT-1', 'REFUND-WH-SPLIT-1', '5.00'));
+    assert.equal(first.statusCode, 200, first.body);
+    const firstBody = JSON.parse(first.body);
+    assert.equal(firstBody.accessRevocation.applied, false);
+    assert.equal(firstBody.accessRevocation.reason, 'PARTIAL_REFUND');
+    assert.equal(await isOrderRevoked('ORDER-WH-SPLIT-1', { env: {}, queueFile }), false);
+
+    const second = await postWebhook(refundEvent('WH-REFUND-SPLIT-2', 'REFUND-WH-SPLIT-2', '14.00'));
+    assert.equal(second.statusCode, 200, second.body);
+    const secondBody = JSON.parse(second.body);
+    assert.equal(secondBody.accessRevocation.applied, true);
+    assert.equal(secondBody.accessRevocation.reason, 'REVOKED');
+    assert.equal(await isOrderRevoked('ORDER-WH-SPLIT-1', { env: {}, queueFile }), true);
+    assert.equal(sentEmails.length, 0);
+  } finally {
+    restoreFetch();
+  }
+});
+
 test('a verified PayPal dispute webhook revokes the disputed order access link', async () => {
   fs.appendFileSync(queueFile, JSON.stringify({
     order_id: 'ORDER-WH-DISPUTE-1',

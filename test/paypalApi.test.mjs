@@ -50,7 +50,7 @@ test("verifyPayPalWebhookSignature uses webhookEvent without parsing rawBody", a
       webhookId: "wh_1",
       headers: {
         authAlgo: "algo",
-        certUrl: "cert",
+        certUrl: "https://api.paypal.com/cert",
         transmissionId: "tid",
         transmissionSig: "sig",
         transmissionTime: "time"
@@ -95,7 +95,7 @@ test("verifyPayPalWebhookSignature throws on invalid JSON when webhookEvent miss
         webhookId: "wh_1",
         headers: {
           authAlgo: "algo",
-          certUrl: "cert",
+          certUrl: "https://api.paypal.com/cert",
           transmissionId: "tid",
           transmissionSig: "sig",
           transmissionTime: "time"
@@ -104,6 +104,43 @@ test("verifyPayPalWebhookSignature throws on invalid JSON when webhookEvent miss
       }),
       /Invalid JSON webhook body/
     );
+  } finally {
+    globalThis.fetch = prevFetch;
+    if (prevClientId == null) delete process.env.PAYPAL_CLIENT_ID;
+    else process.env.PAYPAL_CLIENT_ID = prevClientId;
+    if (prevClientSecret == null) delete process.env.PAYPAL_CLIENT_SECRET;
+    else process.env.PAYPAL_CLIENT_SECRET = prevClientSecret;
+  }
+});
+
+test("verifyPayPalWebhookSignature rejects a certificate URL from a non-PayPal host", async () => {
+  const prevFetch = globalThis.fetch;
+  const prevClientId = process.env.PAYPAL_CLIENT_ID;
+  const prevClientSecret = process.env.PAYPAL_CLIENT_SECRET;
+  try {
+    process.env.PAYPAL_CLIENT_ID = "id";
+    process.env.PAYPAL_CLIENT_SECRET = "secret";
+    let fetchCalls = 0;
+    globalThis.fetch = async () => {
+      fetchCalls += 1;
+      throw new Error("fetch must not run for a bad certificate host");
+    };
+
+    await assert.rejects(
+      verifyPayPalWebhookSignature({
+        webhookId: "wh_1",
+        headers: {
+          authAlgo: "algo",
+          certUrl: "https://evil.example/cert",
+          transmissionId: "tid",
+          transmissionSig: "sig",
+          transmissionTime: "time"
+        },
+        webhookEvent: { id: "evt" }
+      }),
+      /Invalid PayPal certificate URL host/
+    );
+    assert.equal(fetchCalls, 0);
   } finally {
     globalThis.fetch = prevFetch;
     if (prevClientId == null) delete process.env.PAYPAL_CLIENT_ID;

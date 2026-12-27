@@ -239,12 +239,26 @@ export function extractPayPalWebhookHeaders(reqHeaders) {
   return { transmissionId, transmissionTime, transmissionSig, certUrl, authAlgo };
 }
 
+function assertPayPalCertificateUrl(value) {
+  let url;
+  try {
+    url = new URL(String(value ?? ''));
+  } catch {
+    throw new Error('Invalid PayPal certificate URL');
+  }
+  const host = url.hostname.toLowerCase();
+  if (url.protocol !== 'https:' || !(host === 'paypal.com' || host.endsWith('.paypal.com'))) {
+    throw new Error(`Invalid PayPal certificate URL host: ${host || 'missing'}`);
+  }
+}
+
 export async function verifyPayPalWebhookSignature({
   webhookId,
   headers,
   rawBody,
   webhookEvent
 }) {
+  assertPayPalCertificateUrl(headers?.certUrl);
   const token = await getPayPalAccessToken();
   const evt = webhookEvent ?? (() => {
     try {

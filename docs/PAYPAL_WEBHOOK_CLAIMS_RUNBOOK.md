@@ -38,6 +38,8 @@ save or release the claim in the same way.
   `REFUNDED` queue row.
 - `FINDING ACCESS_REVOCATION_ALERT_NOT_SENT [critical]`: support was not
   emailed about the failed revocation.
+- `FINDING PAYPAL_WEBHOOK_STUCK_CHECK_FAILED [warning]`: the reconciliation
+  job could not read the claim store to check for stuck `PROCESSING` rows.
 
 ## Inspect dedupe rows
 
@@ -59,10 +61,34 @@ WHERE event_id = '<dedupe-key>'
 ORDER BY recorded_at;
 ```
 
+## Stuck PROCESSING reconciliation alert
+
+The scheduled reconciliation job also checks for webhook claims that stayed
+in `PROCESSING` for too long. This check runs in both stores:
+
+- Postgres: rows in `paypal_webhook_events` with outcome `PROCESSING`, using
+  the row `recorded_at` time and the database clock.
+- Local file store: claim files in `<queue file>.webhook-events.claims`, using
+  the `claimed_at` time in the file or the file modified time.
+
+A claim is stuck when its age is at least the threshold. The default is
+15 minutes. Set `PAYPAL_WEBHOOK_STUCK_PROCESSING_MS` to change it in
+milliseconds. For example, `900000` is 15 minutes.
+
+When a stuck claim is found, the job emails support with the subject
+`ACTION REQUIRED: <n> PayPal webhook event stuck in PROCESSING`. The email
+lists each event ID and its claim time. The report includes
+`stuck_webhook_event_count`, `stuck_webhook_events`, and
+`stuck_webhook_alert`. With `--no-alert`, the report still lists stuck claims
+but sends no email.
+
 ## Recover a stuck row
 
-1. A `PROCESSING` row blocks retries. Remove it only when no live request
-   owns it:
+A stuck claim blocks retries for its event ID. First check the webhook logs to
+confirm that no live request still owns it. Remove it only when no live
+request owns it.
+
+For Postgres:
 
 ```sql
 DELETE FROM paypal_webhook_events
@@ -70,8 +96,13 @@ WHERE event_id = '<dedupe-key>'
   AND outcome = 'PROCESSING';
 ```
 
-2. Replay the PayPal webhook, or wait for PayPal to retry it.
-3. Confirm that the row now has a saved outcome such as `REVOKED`,
+For the local file store, find the claim file whose JSON `event_id` matches
+the stuck key and delete that `.claim` file in
+`<queue file>.webhook-events.claims`. The file name is the SHA-256 hash of the
+event ID with `.claim` added.
+
+1. Replay the PayPal webhook, or wait for PayPal to retry it.
+2. Confirm that the row now has a saved outcome such as `REVOKED`,
    `PARTIAL`, `ORDER_NOT_FOUND`, or `QUEUE_WRITE_FAILED`.
 
 Do not delete saved outcomes unless you intend to reprocess the event and

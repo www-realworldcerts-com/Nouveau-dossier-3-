@@ -1659,7 +1659,13 @@ export async function reconcileRefundedAccess({
         if (stored.kind !== 'dispute' || !isSellerFavourOutcome(stored.dispute_outcome)) continue;
         const disputeId = String(stored.dispute_id ?? '').trim();
         if (!disputeId || !sellerWonDisputeIds.has(disputeId) || settledDisputeIds.has(disputeId)) continue;
-        await alertStateStore.reopen(fingerprint, clockAt);
+        const reopened = await alertStateStore.reopen(fingerprint, clockAt);
+        const entry = alertState.entries[fingerprint];
+        if (entry && reopened) {
+          entry.resolved_at = null;
+          entry.resolved_reason = null;
+          entry.updated_at = reopened.reopened_at;
+        }
       }
     }
 

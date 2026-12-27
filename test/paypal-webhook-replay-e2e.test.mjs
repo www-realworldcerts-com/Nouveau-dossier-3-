@@ -288,3 +288,86 @@ test('failed support alert through the route is retried after release', async t 
     assert.equal(thirdBody.accessRevocation.deduped, true);
     assert.equal(thirdBody.accessRevocation.reason, 'ALREADY_PROCESSED');
 });
+
+test('failed restore support alert through the route is retried after release', async t => {
+    const orderId = 'ORDER-REPLAY-RESTORE-ALERT-1';
+    const captureId = 'CAP-REPLAY-RESTORE-ALERT-1';
+    const disputeId = 'PP-D-REPLAY-RESTORE-ALERT-1';
+    const payload = {
+        order_id: orderId,
+        capture_id: captureId,
+        status: 'REFUNDED',
+        reason: 'CUSTOMER.DISPUTE.CREATED',
+        previous_status: 'DELIVERED',
+        dispute_id: disputeId,
+        open_dispute_ids: [disputeId],
+        access_revoked: true,
+        timestamp: '2026-12-26T00:00:00.000Z'
+    };
+    await db.query(
+        `INSERT INTO fulfillment_queue (order_id, capture_id, status, payload)
+         VALUES ($1, $2, $3, $4::jsonb)`,
+        [orderId, captureId, 'REFUNDED', JSON.stringify(payload)]
+    );
+
+    const sentEmails = [];
+    const restoreFetch = installFetch({ sentEmails, resendStatus: 500 });
+    t.after(restoreFetch);
+
+    // Make fulfillment_queue writes fail while reads and claim writes succeed.
+    const originalQuery = db.query.bind(db);
+    const originalConnect = pool.connect.bind(pool);
+    const failingQuery = async (text, params) => {
+        const sql = String(text).replace(/\s+/g, ' ').trim().toUpperCase();
+        if (sql.includes('FULFILLMENT_QUEUE') && (sql.startsWith('INSERT') || sql.startsWith('UPDATE'))) {
+            throw new Error('queue write failed');
+        }
+        return originalQuery(text, params);
+    };
+    db.query = failingQuery;
+    pool.query = failingQuery;
+    pool.connect = async () => ({
+        async query(text, params) { return failingQuery(text, params); },
+        release() {}
+    });
+    t.after(() => {
+        db.query = originalQuery;
+        pool.query = originalQuery;
+        pool.connect = originalConnect;
+    });
+
+    const event = {
+        id: 'WH-REPLAY-RESTORE-ALERT-A',
+        event_type: 'CUSTOMER.DISPUTE.RESOLVED',
+        resource: {
+            dispute_id: disputeId,
+            status: 'RESOLVED',
+            dispute_outcome: { outcome_code: 'RESOLVED_SELLER_FAVOUR' },
+            disputed_transactions: [{ seller_transaction_id: captureId }]
+        }
+    };
+
+    const first = await postWebhook(event);
+    assert.equal(first.statusCode, 200, first.body);
+    const firstBody = JSON.parse(first.body);
+    assert.equal(firstBody.accessRevocation.reason, 'QUEUE_WRITE_FAILED');
+    assert.equal(firstBody.accessRevocation.alert.ok, false);
+
+    // Retry with a working Resend, distinct event ID, same dispute ID.
+    globalThis.fetch = async (url, init) => {
+        if (String(url).includes('/v1/oauth2/token')) return jsonResponse({ access_token: 'token-1', expires_in: 3600 });
+        if (String(url).includes('/v1/notifications/verify-webhook-signature')) return jsonResponse({ verification_status: 'SUCCESS' });
+        if (String(url).includes('api.resend.com')) {
+            sentEmails.push(JSON.parse(init.body));
+            return jsonResponse({ id: `email-${sentEmails.length}` });
+        }
+        throw new Error(`unexpected fetch: ${url}`);
+    };
+
+    const secondEvent = { ...event, id: 'WH-REPLAY-RESTORE-ALERT-B' };
+    const second = await postWebhook(secondEvent);
+    assert.equal(second.statusCode, 200, second.body);
+    const secondBody = JSON.parse(second.body);
+    assert.equal(secondBody.accessRevocation.reason, 'QUEUE_WRITE_FAILED');
+    assert.equal(secondBody.accessRevocation.alert.ok, true);
+});

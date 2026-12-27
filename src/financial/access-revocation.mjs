@@ -40,6 +40,15 @@ const DISPUTE_REVOCATION_REASONS = new Set([
   'CUSTOMER.DISPUTE.CREATED',
   'paypal_dispute'
 ]);
+const RESTORE_HANDLED_REASONS = new Set([
+  'RESTORED',
+  'NOT_REVOKED',
+  'REFUND_REVOCATION_KEPT',
+  'DIFFERENT_DISPUTE',
+  'OTHER_DISPUTE_OPEN',
+  'ORDER_NOT_FOUND',
+  'NO_CAPTURE'
+]);
 
 /** Dispute ids that still keep the order revoked, including older single-id rows. */
 function openDisputeIdsOf(entry) {
@@ -117,11 +126,9 @@ function selectedStore(env, explicitFile) {
 }
 
 function latestFileEntry(orderId, file) {
-  let latest = null;
-  for (const entry of readFulfillmentQueue(file)) {
-    if (entryOrderId(entry) === orderId) latest = entry;
-  }
-  return latest;
+  return readFulfillmentQueue(file)
+    .filter((entry) => entryOrderId(entry) === orderId)
+    .at(-1) ?? null;
 }
 
 function entryOrderId(entry) {
@@ -129,11 +136,11 @@ function entryOrderId(entry) {
 }
 
 function orderIdForCaptureInFile(captureId, file) {
-  let found = null;
-  for (const entry of readFulfillmentQueue(file)) {
-    if (String(entry?.capture_id ?? '') === captureId) found = entryOrderId(entry) || found;
-  }
-  return found;
+  return readFulfillmentQueue(file)
+    .filter((entry) => String(entry?.capture_id ?? '') === captureId)
+    .map((entry) => entryOrderId(entry))
+    .filter(Boolean)
+    .at(-1) ?? null;
 }
 
 async function orderIdForCaptureInPostgres(pg, captureId) {
@@ -252,6 +259,22 @@ function fileWebhookEventStore(queueFile) {
       return null;
     }
   };
+  const finishClaim = (claimed, id) => {
+    if (!claimed) return null;
+    const savedAfterClaim = read()[id];
+    if (savedAfterClaim && typeof savedAfterClaim === 'object') {
+      const claimFile = claimFileFor(id);
+      if (readClaim(claimFile)?.owner === claimed.owner) {
+        try {
+          fs.unlinkSync(claimFile);
+        } catch {
+          // A leftover claim file is harmless because the saved outcome wins.
+        }
+      }
+      return { claimed: false, saved: savedAfterClaim };
+    }
+    return claimed;
+  };
   return {
     async claim(eventId) {
       const saved = read()[eventId];
@@ -275,45 +298,23 @@ function fileWebhookEventStore(queueFile) {
           return null;
         }
       };
-      let claimed = tryClaim();
+      let claimed = finishClaim(tryClaim(), eventId);
       if (claimed) {
-        const savedAfterClaim = read()[eventId];
-        if (savedAfterClaim && typeof savedAfterClaim === 'object') {
-          if (readClaim(claimFileFor(eventId))?.owner === claimed.owner) {
-            try {
-              fs.unlinkSync(claimFileFor(eventId));
-            } catch {
-              // A leftover claim file is harmless because the saved outcome wins.
-            }
-          }
-          return { claimed: false, saved: savedAfterClaim };
-        }
         return claimed;
       }
       const existingClaim = readClaim(claimFileFor(eventId));
       const claimedAtMs = Date.parse(existingClaim?.claimed_at || '');
-      const expiryMs = Number.isFinite(Date.parse(existingClaim?.expires_at || ''))
-        ? Date.parse(existingClaim.expires_at)
-        : (Number.isFinite(claimedAtMs) ? claimedAtMs + leaseMs : NaN);
-      if (Number.isFinite(expiryMs) && Date.now() >= expiryMs) {
+      // Match the Postgres reclaim rule: a claim is reusable only after its
+      // lease has fully elapsed (recorded_at + lease < now, strict).
+      const expiryMs = Number.isFinite(claimedAtMs) ? claimedAtMs + leaseMs : NaN;
+      if (Number.isFinite(expiryMs) && Date.now() > expiryMs) {
         try {
           fs.unlinkSync(claimFileFor(eventId));
         } catch {
           // Another request may have reclaimed or completed it first.
         }
-        claimed = tryClaim();
+        claimed = finishClaim(tryClaim(), eventId);
         if (claimed) {
-          const savedAfterClaim = read()[eventId];
-          if (savedAfterClaim && typeof savedAfterClaim === 'object') {
-            if (readClaim(claimFileFor(eventId))?.owner === claimed.owner) {
-              try {
-                fs.unlinkSync(claimFileFor(eventId));
-              } catch {
-                // A leftover claim file is harmless because the saved outcome wins.
-              }
-            }
-            return { claimed: false, saved: savedAfterClaim };
-          }
           return claimed;
         }
       }
@@ -975,15 +976,7 @@ async function processPayPalRevocationEventImpl(evt, {
   }
 
   const partialRefund = revocation.reason === 'PARTIAL_REFUND';
-  const restoreHandled = isDisputeResolution && [
-    'RESTORED',
-    'NOT_REVOKED',
-    'REFUND_REVOCATION_KEPT',
-    'DIFFERENT_DISPUTE',
-    'OTHER_DISPUTE_OPEN',
-    'ORDER_NOT_FOUND',
-    'NO_CAPTURE'
-  ].includes(revocation.reason);
+  const restoreHandled = isDisputeResolution && RESTORE_HANDLED_REASONS.has(revocation.reason);
   if (!isDisputeResolution) {
     if (revocation.reason !== 'REVOKED' && !partialRefund) {
       process.stderr.write(
@@ -1073,6 +1066,36 @@ export async function processPayPalRevocationEvent(evt, options = {}) {
 }
 
 /**
+ * Shared email transport for a failed revocation or restoration alert.
+ */
+async function sendFailureAlertEmail(evt, message, {
+  env = process.env,
+  fetchImpl = globalThis.fetch,
+  emailApiKey = null,
+  emailFrom = null,
+  supportEmail = null
+} = {}) {
+  const to = supportEmail || env.FULFILLMENT_SUPPORT_EMAIL || DEFAULT_SUPPORT_EMAIL;
+  const eventId = evt?.id ? String(evt.id).trim() : '';
+  const idempotencyKey = eventId
+    ? crypto.createHash('sha256').update(JSON.stringify([to, eventId])).digest('hex')
+    : refundAlertIdempotencyKey({ to, ...message });
+  const result = await sendResendEmail(
+    {
+      to,
+      ...message,
+      idempotencyKey
+    },
+    {
+      fetchImpl,
+      apiKey: emailApiKey ?? (env.RESEND_API_KEY || ''),
+      from: emailFrom || env.FULFILLMENT_FROM_EMAIL || 'billing@realworldcerts.com'
+    }
+  );
+  return { to, ...result };
+}
+
+/**
  * Email support with manual revocation steps when a verified PayPal webhook
  * could not write the revocation record. The buyer's `/access/<token>` link
  * stays live until an operator revokes the order by hand.
@@ -1096,24 +1119,7 @@ export async function alertRevocationFailure(evt, revocation, {
     eventType,
     eventId: evt?.id ? String(evt.id) : null
   });
-  const to = supportEmail || env.FULFILLMENT_SUPPORT_EMAIL || DEFAULT_SUPPORT_EMAIL;
-  const eventId = evt?.id ? String(evt.id).trim() : '';
-  const idempotencyKey = eventId
-    ? crypto.createHash('sha256').update(JSON.stringify([to, eventId])).digest('hex')
-    : refundAlertIdempotencyKey({ to, ...message });
-  const result = await sendResendEmail(
-    {
-      to,
-      ...message,
-      idempotencyKey
-    },
-    {
-      fetchImpl,
-      apiKey: emailApiKey ?? (env.RESEND_API_KEY || ''),
-      from: emailFrom || env.FULFILLMENT_FROM_EMAIL || 'billing@realworldcerts.com'
-    }
-  );
-  return { to, ...result };
+  return sendFailureAlertEmail(evt, message, { env, fetchImpl, emailApiKey, emailFrom, supportEmail });
 }
 
 /**
@@ -1143,24 +1149,7 @@ export async function alertRestorationFailure(evt, revocation, {
     eventId: evt?.id ? String(evt.id) : null,
     disputeId: evt?.resource?.dispute_id ? String(evt.resource.dispute_id).trim() : null
   });
-  const to = supportEmail || env.FULFILLMENT_SUPPORT_EMAIL || DEFAULT_SUPPORT_EMAIL;
-  const eventId = evt?.id ? String(evt.id).trim() : '';
-  const idempotencyKey = eventId
-    ? crypto.createHash('sha256').update(JSON.stringify([to, eventId])).digest('hex')
-    : refundAlertIdempotencyKey({ to, ...message });
-  const result = await sendResendEmail(
-    {
-      to,
-      ...message,
-      idempotencyKey
-    },
-    {
-      fetchImpl,
-      apiKey: emailApiKey ?? (env.RESEND_API_KEY || ''),
-      from: emailFrom || env.FULFILLMENT_FROM_EMAIL || 'billing@realworldcerts.com'
-    }
-  );
-  return { to, ...result };
+  return sendFailureAlertEmail(evt, message, { env, fetchImpl, emailApiKey, emailFrom, supportEmail });
 }
 
 /**

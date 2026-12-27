@@ -162,6 +162,7 @@ test('dispute extraction covers every transaction a dispute names and marks only
 
 function mockLockQuery(sql) {
   if (sql.startsWith('SELECT pg_try_advisory_lock')) return { rows: [{ locked: true }] };
+  if (sql.startsWith('SELECT pg_advisory_lock')) return { rows: [{ pg_advisory_lock: true }] };
   if (sql.startsWith('SELECT pg_advisory_unlock')) return { rows: [{ pg_advisory_unlock: true }] };
   return null;
 }
@@ -423,6 +424,109 @@ test('reconciliation alerts support for a stuck PROCESSING claim in the local fi
   assert.match(sent[0].subject, /stuck in PROCESSING/);
   assert.match(sent[0].text, /REF-STUCK-FILE-1/);
   assert.doesNotMatch(sent[0].text, /REF-FRESH-FILE-1/);
+});
+
+test('reconciliation throttles a repeated stuck PROCESSING webhook alert', async () => {
+  const queueFile = path.join(tempDir(), 'fulfillment_queue.log');
+  fs.writeFileSync(queueFile, '');
+  const claimsDir = `${queueFile}.webhook-events.claims`;
+  fs.mkdirSync(claimsDir, { recursive: true });
+  fs.writeFileSync(path.join(claimsDir, 'stuck.claim'), JSON.stringify({
+    event_id: 'refund:REF-STUCK-FILE-2',
+    owner: 'owner-stuck',
+    claimed_at: '2026-12-22T09:30:00.000Z'
+  }));
+  const sent = [];
+  const fetchImpl = async (url, init) => {
+    sent.push(JSON.parse(init.body));
+    return new Response(JSON.stringify({ id: `email-${sent.length}` }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' }
+    });
+  };
+  const first = await reconcileRefundedAccess({
+    paypal: fakePaypal({}),
+    queueFile,
+    env: {
+      RESEND_API_KEY: 're_test',
+      REFUND_RECONCILIATION_MISSED_RUN_MS: String(10 * 365 * 86400000),
+      REFUND_RECONCILIATION_ALERT_COOLDOWN_MS: '900000'
+    },
+    now: new Date('2026-12-22T10:00:00.000Z'),
+    fetchImpl
+  });
+  const second = await reconcileRefundedAccess({
+    paypal: fakePaypal({}),
+    queueFile,
+    env: {
+      RESEND_API_KEY: 're_test',
+      REFUND_RECONCILIATION_MISSED_RUN_MS: String(10 * 365 * 86400000),
+      REFUND_RECONCILIATION_ALERT_COOLDOWN_MS: '900000'
+    },
+    now: new Date('2026-12-22T10:05:00.000Z'),
+    fetchImpl
+  });
+  assert.equal(first.stuck_webhook_alert.ok, true);
+  assert.equal(second.stuck_webhook_alert.skipped, 'THROTTLED');
+  assert.equal(sent.length, 1);
+});
+
+test('reconciliation skips a seller-won dispute resolved before revocation and clears its saved finding', async () => {
+  const queueFile = path.join(tempDir(), 'fulfillment_queue.log');
+  fs.writeFileSync(queueFile, JSON.stringify({
+    order_id: 'ORD-EARLY-WON',
+    capture_id: 'CAP-EARLY-WON',
+    status: 'DELIVERED',
+    access_revoked: false
+  }) + '\n');
+  fs.writeFileSync(`${queueFile}.webhook-events.json`, JSON.stringify({
+    'dispute_resolved:PP-D-EARLY-WON': {
+      outcome: 'NOT_REVOKED',
+      recorded_at: '2026-12-20T09:00:00.000Z'
+    }
+  }));
+  fs.writeFileSync(`${queueFile}.alerts.json`, JSON.stringify({
+    'order:ORD-EARLY-WON': {
+      last_event_at: '2026-12-20T09:00:00.000Z',
+      updated_at: '2026-12-20T09:05:00.000Z',
+      resolved_at: null,
+      order_id: 'ORD-EARLY-WON',
+      capture_id: 'CAP-EARLY-WON',
+      status: 'DELIVERED',
+      kind: 'dispute',
+      dispute_id: 'PP-D-EARLY-WON',
+      dispute_status: 'RESOLVED',
+      dispute_outcome: 'RESOLVED_SELLER_FAVOUR'
+    }
+  }));
+  const sent = [];
+  const report = await reconcileRefundedAccess({
+    paypal: fakePaypal({
+      disputes: [{
+        dispute_id: 'PP-D-EARLY-WON',
+        reference_id: 'CAP-EARLY-WON',
+        status: 'RESOLVED',
+        dispute_outcome: { outcome_code: 'RESOLVED_SELLER_FAVOUR' }
+      }]
+    }),
+    queueFile,
+    env: {
+      RESEND_API_KEY: 're_test',
+      REFUND_RECONCILIATION_MISSED_RUN_MS: String(10 * 365 * 86400000)
+    },
+    fetchImpl: async (url, init) => {
+      sent.push(JSON.parse(init.body));
+      return new Response(JSON.stringify({ id: 'email-unexpected' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      });
+    }
+  });
+  assert.equal(report.live_access_count, 0);
+  assert.equal(report.alert, null);
+  assert.equal(sent.length, 0);
+  const state = JSON.parse(fs.readFileSync(`${queueFile}.alerts.json`, 'utf8'));
+  assert.ok(state['order:ORD-EARLY-WON'].resolved_at, 'the old finding is marked resolved');
 });
 
 test('reconciliation alerts support when a refund matches no fulfillment_queue row', async () => {
@@ -2383,7 +2487,7 @@ test('reconciliation creates a missing alert state table and throttles on the ne
       if (sql.startsWith('ALTER TABLE refund_reconciliation_state ADD COLUMN')) {
         return { rows: [] };
       }
-      if (sql.startsWith('SELECT fingerprint, last_event_at, updated_at, resolved_at, order_id, reference_id, capture_id, status, kind, refund_id, dispute_id, dispute_status, dispute_outcome, refund_amount, refund_currency, refund_items, now() AS state_now FROM refund_reconciliation_state')) {
+      if (sql.startsWith('SELECT fingerprint, last_event_at, updated_at, resolved_at, resolved_reason, order_id, reference_id, capture_id, status, kind, refund_id, dispute_id, dispute_status, dispute_outcome, refund_amount, refund_currency, refund_items, now() AS state_now FROM refund_reconciliation_state')) {
         if (!created) {
           const error = new Error('relation "refund_reconciliation_state" does not exist');
           error.code = '42P01';
@@ -2523,7 +2627,7 @@ test('Postgres reminders use database time and stop when a finding is resolved',
       if (sql.startsWith('INSERT INTO fulfillment_queue')) return { rows: [] };
       if (sql.startsWith('CREATE TABLE IF NOT EXISTS refund_reconciliation_state')) return { rows: [] };
       if (sql.startsWith('ALTER TABLE refund_reconciliation_state ADD COLUMN')) return { rows: [] };
-      if (sql.startsWith('SELECT fingerprint, last_event_at, updated_at, resolved_at, order_id, reference_id, capture_id, status, kind, refund_id, dispute_id, dispute_status, dispute_outcome, refund_amount, refund_currency, refund_items, now() AS state_now FROM refund_reconciliation_state')) {
+      if (sql.startsWith('SELECT fingerprint, last_event_at, updated_at, resolved_at, resolved_reason, order_id, reference_id, capture_id, status, kind, refund_id, dispute_id, dispute_status, dispute_outcome, refund_amount, refund_currency, refund_items, now() AS state_now FROM refund_reconciliation_state')) {
         return {
           rows: [...state.entries()].map(([fingerprint, row]) => ({
             fingerprint,
@@ -2626,7 +2730,7 @@ test('an unresolved Postgres finding reminds after it leaves the PayPal lookback
       if (sql.startsWith('SELECT last_success_at, now() AS state_now FROM refund_reconciliation_runs')) return { rows: [] };
       if (sql.startsWith('INSERT INTO refund_reconciliation_runs')) return { rows: [] };
       if (sql.startsWith('DELETE FROM refund_reconciliation_watchdog')) return { rows: [] };
-      if (sql.startsWith('SELECT fingerprint, last_event_at, updated_at, resolved_at, order_id')) {
+      if (sql.startsWith('SELECT fingerprint, last_event_at, updated_at, resolved_at, resolved_reason, order_id')) {
         return {
           rows: [...state.entries()].map(([fingerprint, row]) => ({
             fingerprint,

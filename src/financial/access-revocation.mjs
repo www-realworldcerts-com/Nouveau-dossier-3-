@@ -4,14 +4,15 @@ import path from 'node:path';
 
 import { getPostgresClient, withPostgresTransaction } from '../data/postgres-store.mjs';
 import { DEFAULT_SUPPORT_EMAIL, sendResendEmail } from './fulfillment-service.mjs';
-import { refundAlertIdempotencyKey, revocationFailureAlert } from './refund-service.mjs';
+import { refundAlertIdempotencyKey, restorationFailureAlert, revocationFailureAlert } from './refund-service.mjs';
 import {
   appendFulfillmentQueueEntry,
   createPostgresFulfillmentQueue,
   fulfillmentQueueFile,
   isFileQueueOrderRefunded,
   isRefundedStatus,
-  usesPostgresFulfillmentQueue
+  usesPostgresFulfillmentQueue,
+  withLocalOrderLock
 } from '../real/fulfillment/PostgresFulfillmentQueue.mjs';
 import { readFulfillmentQueue } from '../real/fulfillment/paypal-reconciliation.mjs';
 import { mapPayPalWebhookToRevenueReversals } from '../paypal-event-mapper.mjs';
@@ -179,6 +180,11 @@ async function writeQueueEntry(store, entry, timestamp) {
   }
 }
 
+async function withStoreOrderLock(store, orderId, work) {
+  if (store.useFile) return withLocalOrderLock(orderId, () => work(store));
+  return store.pgQueue.withOrderLock(orderId, (pgQueue) => work({ ...store, pgQueue }));
+}
+
 async function resolveOrderIds({ captureIds, directOrderId, store }) {
   const orderIds = new Set();
   if (directOrderId) orderIds.add(directOrderId);
@@ -251,30 +257,67 @@ function fileWebhookEventStore(queueFile) {
       const saved = read()[eventId];
       if (saved && typeof saved === 'object') return { claimed: false, saved };
       fs.mkdirSync(claimsDir, { recursive: true });
-      const owner = crypto.randomUUID();
-      const claimFile = claimFileFor(eventId);
-      try {
-        fs.writeFileSync(
-          claimFile,
-          JSON.stringify({ event_id: eventId, owner, claimed_at: new Date().toISOString() }),
-          { flag: 'wx' }
-        );
-      } catch (error) {
-        if (error?.code !== 'EEXIST') throw error;
-        return { claimed: false, saved: { outcome: 'PROCESSING' } };
-      }
-      const savedAfterClaim = read()[eventId];
-      if (savedAfterClaim && typeof savedAfterClaim === 'object') {
-        if (readClaim(claimFile)?.owner === owner) {
-          try {
-            fs.unlinkSync(claimFile);
-          } catch {
-            // A leftover claim file is harmless because the saved outcome wins.
-          }
+      const leaseMs = webhookClaimLeaseMs();
+      const tryClaim = () => {
+        const owner = crypto.randomUUID();
+        const claimedAt = new Date().toISOString();
+        const expiresAt = new Date(Date.now() + leaseMs).toISOString();
+        const claimFile = claimFileFor(eventId);
+        try {
+          fs.writeFileSync(
+            claimFile,
+            JSON.stringify({ event_id: eventId, owner, claimed_at: claimedAt, expires_at: expiresAt }),
+            { flag: 'wx' }
+          );
+          return { claimed: true, owner };
+        } catch (error) {
+          if (error?.code !== 'EEXIST') throw error;
+          return null;
         }
-        return { claimed: false, saved: savedAfterClaim };
+      };
+      let claimed = tryClaim();
+      if (claimed) {
+        const savedAfterClaim = read()[eventId];
+        if (savedAfterClaim && typeof savedAfterClaim === 'object') {
+          if (readClaim(claimFileFor(eventId))?.owner === claimed.owner) {
+            try {
+              fs.unlinkSync(claimFileFor(eventId));
+            } catch {
+              // A leftover claim file is harmless because the saved outcome wins.
+            }
+          }
+          return { claimed: false, saved: savedAfterClaim };
+        }
+        return claimed;
       }
-      return { claimed: true, owner };
+      const existingClaim = readClaim(claimFileFor(eventId));
+      const claimedAtMs = Date.parse(existingClaim?.claimed_at || '');
+      const expiryMs = Number.isFinite(Date.parse(existingClaim?.expires_at || ''))
+        ? Date.parse(existingClaim.expires_at)
+        : (Number.isFinite(claimedAtMs) ? claimedAtMs + leaseMs : NaN);
+      if (Number.isFinite(expiryMs) && Date.now() >= expiryMs) {
+        try {
+          fs.unlinkSync(claimFileFor(eventId));
+        } catch {
+          // Another request may have reclaimed or completed it first.
+        }
+        claimed = tryClaim();
+        if (claimed) {
+          const savedAfterClaim = read()[eventId];
+          if (savedAfterClaim && typeof savedAfterClaim === 'object') {
+            if (readClaim(claimFileFor(eventId))?.owner === claimed.owner) {
+              try {
+                fs.unlinkSync(claimFileFor(eventId));
+              } catch {
+                // A leftover claim file is harmless because the saved outcome wins.
+              }
+            }
+            return { claimed: false, saved: savedAfterClaim };
+          }
+          return claimed;
+        }
+      }
+      return { claimed: false, saved: { outcome: 'PROCESSING' } };
     },
     async get(eventId) {
       const saved = read()[eventId];
@@ -330,12 +373,17 @@ function postgresWebhookEventStore(pg) {
     },
     async claim(eventId) {
       const owner = crypto.randomUUID();
+      const leaseMs = webhookClaimLeaseMs();
       const result = await pg.query(
-        `INSERT INTO paypal_webhook_events (event_id, outcome)
-         VALUES ($1, 'PROCESSING')
-         ON CONFLICT (event_id) DO NOTHING
+        `INSERT INTO paypal_webhook_events (event_id, outcome, claim_owner, recorded_at)
+         VALUES ($1, 'PROCESSING', $2, now())
+         ON CONFLICT (event_id) DO UPDATE
+            SET claim_owner = EXCLUDED.claim_owner,
+                recorded_at = now()
+          WHERE paypal_webhook_events.outcome = 'PROCESSING'
+            AND paypal_webhook_events.recorded_at < now() - ($3::bigint * interval '1 millisecond')
          RETURNING event_id`,
-        [eventId]
+        [eventId, owner, leaseMs]
       );
       if (result?.rows?.length) return { claimed: true, owner };
       let saved = null;
@@ -344,16 +392,18 @@ function postgresWebhookEventStore(pg) {
       } catch {
         // The event exists, so a failed outcome read must not let this request act.
       }
-      return { claimed: false, saved };
+      if (saved) return { claimed: false, saved };
+      return { claimed: false, saved: { outcome: 'PROCESSING' } };
     },
     async complete(eventId, owner, outcome, aliases = []) {
       const savedOutcome = String(outcome ?? 'UNKNOWN');
       const result = await pg.query(
         `UPDATE paypal_webhook_events
-            SET outcome = $2, recorded_at = now()
+            SET outcome = $2, recorded_at = now(), claim_owner = NULL
           WHERE event_id = $1 AND outcome = 'PROCESSING'
+            AND (claim_owner = $3 OR claim_owner IS NULL)
           RETURNING event_id`,
-        [eventId, savedOutcome]
+        [eventId, savedOutcome, owner]
       );
       if ((result?.rowCount ?? result?.rows?.length ?? 0) === 0) return false;
       const keys = [...new Set((aliases || []).map((alias) => String(alias ?? '').trim()).filter((key) => key && key !== eventId))];
@@ -373,8 +423,9 @@ function postgresWebhookEventStore(pg) {
       const result = await pg.query(
         `DELETE FROM paypal_webhook_events
           WHERE event_id = $1 AND outcome = 'PROCESSING'
+            AND (claim_owner = $2 OR claim_owner IS NULL)
           RETURNING event_id`,
-        [eventId]
+        [eventId, owner]
       );
       return (result?.rowCount ?? result?.rows?.length ?? 0) > 0;
     }
@@ -392,7 +443,26 @@ async function openWebhookEventStore({ env = process.env, client = null, queueFi
   return file ? fileWebhookEventStore(file) : null;
 }
 
+/** Saved outcome for one webhook event key, or null when none is saved. */
+export async function getSavedWebhookEventOutcome(eventId, {
+  env = process.env,
+  client = null,
+  queueFile = null
+} = {}) {
+  const key = String(eventId ?? '').trim();
+  if (!key) return null;
+  const store = await openWebhookEventStore({ env, client, queueFile });
+  if (!store) return null;
+  const saved = await store.get(key);
+  return saved?.outcome ? String(saved.outcome) : null;
+}
+
 const DEFAULT_STUCK_PROCESSING_MS = 15 * 60 * 1000;
+
+function webhookClaimLeaseMs(env = process.env) {
+  const ms = Number(env.PAYPAL_WEBHOOK_STUCK_PROCESSING_MS);
+  return Number.isFinite(ms) && ms > 0 ? ms : DEFAULT_STUCK_PROCESSING_MS;
+}
 
 /**
  * List PayPal webhook claims that stayed in PROCESSING longer than the stuck
@@ -510,57 +580,59 @@ export async function revokeAccessForPayPalEvent(evt, {
   const failed = [];
   const partial = [];
   const refund = refundInfoOf(evt, type);
+  const isDisputeCreated = type === 'CUSTOMER.DISPUTE.CREATED';
   for (const orderId of orderIds) {
     let done = false;
     let isPartial = false;
-    for (let attempt = 1; attempt <= 2 && !done && !isPartial; attempt += 1) {
-      try {
-        const existing = await latestQueueEntry(store, orderId);
-        const progress = refundProgress(existing, refund);
-        if (progress?.partial) {
-          await writeQueueEntry(store, {
+    await withStoreOrderLock(store, orderId, async (lockedStore) => {
+      for (let attempt = 1; attempt <= 2 && !done && !isPartial; attempt += 1) {
+        try {
+          const existing = await latestQueueEntry(lockedStore, orderId);
+          const progress = refundProgress(existing, refund);
+          if (progress?.partial) {
+            await writeQueueEntry(lockedStore, {
+              ...(existing ?? {}),
+              order_id: orderId,
+              capture_id: existing?.capture_id ?? captureIds[0] ?? null,
+              refunded_amount: progress.total,
+              refund_ids: progress.refundIds
+            }, revokedAt);
+            isPartial = true;
+            break;
+          }
+          if (isDisputeCreated && isRevokedRecord(existing) &&
+              !DISPUTE_REVOCATION_REASONS.has(String(existing.reason ?? '').trim())) {
+            // A refund or reversal revocation is stronger than a dispute.
+            done = true;
+            break;
+          }
+          const previousStatus = existing && !isRefundedStatus(existing?.status)
+            ? existing.status
+            : existing?.previous_status ?? null;
+          const record = {
             ...(existing ?? {}),
             order_id: orderId,
             capture_id: existing?.capture_id ?? captureIds[0] ?? null,
-            refunded_amount: progress.total,
-            refund_ids: progress.refundIds
-          }, revokedAt);
-          isPartial = true;
-          break;
-        }
-        const isDisputeCreated = type === 'CUSTOMER.DISPUTE.CREATED';
-        if (isDisputeCreated && isRevokedRecord(existing) &&
-            !DISPUTE_REVOCATION_REASONS.has(String(existing.reason ?? '').trim())) {
-          // A refund or reversal revocation is stronger than a dispute.
+            ...(progress ? { refunded_amount: progress.total, refund_ids: progress.refundIds } : {}),
+            ...(previousStatus ? { previous_status: previousStatus } : {}),
+            ...revocation,
+            ...(isDisputeCreated && revocation.dispute_id
+              ? { open_dispute_ids: [...new Set([...openDisputeIdsOf(existing), revocation.dispute_id])] }
+              : {})
+          };
+          delete record.access_restored;
+          delete record.restored_at;
+          delete record.restored_by;
+          delete record.dispute_outcome;
+          if (!isDisputeCreated) delete record.open_dispute_ids;
+          await writeQueueEntry(lockedStore, record, revokedAt);
           done = true;
-          break;
+        } catch (error) {
+          if (atomic) throw error;
+          // One retry keeps a refund from leaving a working access link.
         }
-        const previousStatus = existing && !isRefundedStatus(existing?.status)
-          ? existing.status
-          : existing?.previous_status ?? null;
-        const record = {
-          ...(existing ?? {}),
-          order_id: orderId,
-          capture_id: existing?.capture_id ?? captureIds[0] ?? null,
-          ...(progress ? { refunded_amount: progress.total, refund_ids: progress.refundIds } : {}),
-          ...(previousStatus ? { previous_status: previousStatus } : {}),
-          ...revocation,
-          ...(isDisputeCreated && revocation.dispute_id
-            ? { open_dispute_ids: [...new Set([...openDisputeIdsOf(existing), revocation.dispute_id])] }
-            : {})
-        };
-        delete record.access_restored;
-        delete record.restored_at;
-        delete record.restored_by;
-        delete record.dispute_outcome;
-        if (!isDisputeCreated) delete record.open_dispute_ids;
-        await writeQueueEntry(store, record, revokedAt);
-        done = true;
-      } catch (error) {
-        if (atomic) throw error;
-        // One retry keeps a refund from leaving a working access link.
       }
-    }
+    });
     if (isPartial) partial.push(orderId);
     else if (done) revoked.push(orderId);
     else failed.push(orderId);
@@ -658,57 +730,59 @@ export async function restoreAccessForPayPalDispute(evt, {
   for (const orderId of orderIds) {
     let done = false;
     let skip = null;
-    for (let attempt = 1; attempt <= 2 && !done && !skip; attempt += 1) {
-      try {
-        const existing = await latestQueueEntry(store, orderId);
-        if (!isRevokedRecord(existing)) {
-          skip = 'NOT_REVOKED';
-          break;
+    await withStoreOrderLock(store, orderId, async (lockedStore) => {
+      for (let attempt = 1; attempt <= 2 && !done && !skip; attempt += 1) {
+        try {
+          const existing = await latestQueueEntry(lockedStore, orderId);
+          if (!isRevokedRecord(existing)) {
+            skip = 'NOT_REVOKED';
+            break;
+          }
+          if (!DISPUTE_REVOCATION_REASONS.has(String(existing.reason ?? '').trim())) {
+            skip = 'REFUND_REVOCATION_KEPT';
+            break;
+          }
+          const openDisputes = openDisputeIdsOf(existing);
+          if (disputeId && openDisputes.length && !openDisputes.includes(disputeId)) {
+            skip = 'DIFFERENT_DISPUTE';
+            break;
+          }
+          const remaining = disputeId
+            ? openDisputes.filter((id) => id !== disputeId)
+            : openDisputes;
+          if (remaining.length) {
+            await writeQueueEntry(lockedStore, { ...existing, order_id: orderId, open_dispute_ids: remaining }, restoredAt);
+            skip = 'OTHER_DISPUTE_OPEN';
+            break;
+          }
+          const storedStatus = String(existing.previous_status ?? '').trim();
+          const restoredRecord = {
+            ...existing,
+            order_id: orderId,
+            capture_id: existing.capture_id ?? captureIds[0] ?? null,
+            status: storedStatus && !isRefundedStatus(storedStatus) ? storedStatus : 'DELIVERED',
+            access_revoked: false,
+            access_restored: true,
+            restored_at: restoredAt,
+            restored_by: 'paypal_webhook',
+            reason: type,
+            event_id: evt?.id ? String(evt.id) : null,
+            dispute_id: disputeId ?? existing.dispute_id ?? null,
+            dispute_outcome: outcome
+          };
+          delete restoredRecord.previous_status;
+          delete restoredRecord.revoked_at;
+          delete restoredRecord.revoked_by;
+          delete restoredRecord.refund_id;
+          delete restoredRecord.open_dispute_ids;
+          await writeQueueEntry(lockedStore, restoredRecord, restoredAt);
+          done = true;
+        } catch (error) {
+          if (atomic) throw error;
+          // One retry keeps a won dispute from leaving access blocked.
         }
-        if (!DISPUTE_REVOCATION_REASONS.has(String(existing.reason ?? '').trim())) {
-          skip = 'REFUND_REVOCATION_KEPT';
-          break;
-        }
-        const openDisputes = openDisputeIdsOf(existing);
-        if (disputeId && openDisputes.length && !openDisputes.includes(disputeId)) {
-          skip = 'DIFFERENT_DISPUTE';
-          break;
-        }
-        const remaining = disputeId
-          ? openDisputes.filter((id) => id !== disputeId)
-          : openDisputes;
-        if (remaining.length) {
-          await writeQueueEntry(store, { ...existing, order_id: orderId, open_dispute_ids: remaining }, restoredAt);
-          skip = 'OTHER_DISPUTE_OPEN';
-          break;
-        }
-        const storedStatus = String(existing.previous_status ?? '').trim();
-        const restoredRecord = {
-          ...existing,
-          order_id: orderId,
-          capture_id: existing.capture_id ?? captureIds[0] ?? null,
-          status: storedStatus && !isRefundedStatus(storedStatus) ? storedStatus : 'DELIVERED',
-          access_revoked: false,
-          access_restored: true,
-          restored_at: restoredAt,
-          restored_by: 'paypal_webhook',
-          reason: type,
-          event_id: evt?.id ? String(evt.id) : null,
-          dispute_id: disputeId ?? existing.dispute_id ?? null,
-          dispute_outcome: outcome
-        };
-        delete restoredRecord.previous_status;
-        delete restoredRecord.revoked_at;
-        delete restoredRecord.revoked_by;
-        delete restoredRecord.refund_id;
-        delete restoredRecord.open_dispute_ids;
-        await writeQueueEntry(store, restoredRecord, restoredAt);
-        done = true;
-      } catch (error) {
-        if (atomic) throw error;
-        // One retry keeps a won dispute from leaving access blocked.
       }
-    }
+    });
     if (skip) {
       skipped.push(orderId);
       skipReason ??= skip;
@@ -785,6 +859,20 @@ async function processPayPalRevocationEventImpl(evt, {
   }
   const dedupeKey = payPalWebhookEventKey(evt, { captureIds, orderIds, directOrderId });
   const eventStore = dedupeKey ? await openWebhookEventStore({ env, client, queueFile }) : null;
+  // Resolve dispute orders up front so a failed restore can name them in its
+  // support alert even when the write fails inside a transaction.
+  let disputeResolutionOrderIds = [];
+  if (isDisputeResolution && store) {
+    try {
+      disputeResolutionOrderIds = [...await resolveOrderIds({
+        captureIds: disputeCaptureIds(evt),
+        directOrderId: directOrderIdOf(evt),
+        store
+      })];
+    } catch {
+      disputeResolutionOrderIds = [...orderIds];
+    }
+  }
   // A resolution can arrive before its creation event. Do not revoke an order
   // for a dispute that a seller-won resolution already settled.
   if (eventStore && type === 'CUSTOMER.DISPUTE.CREATED' && disputeId) {
@@ -861,7 +949,10 @@ async function processPayPalRevocationEventImpl(evt, {
         applied: false,
         reason: 'QUEUE_WRITE_FAILED',
         error: String(err?.message ?? err).slice(0, 300),
-        orderIds: []
+        orderIds: [],
+        failed_order_ids: isDisputeResolution ? disputeResolutionOrderIds : [...orderIds],
+        capture_ids: captureIds,
+        event_type: type
       };
     }
   }
@@ -875,7 +966,10 @@ async function processPayPalRevocationEventImpl(evt, {
         applied: false,
         reason: 'REVOCATION_FAILED',
         error: String(err?.message ?? err).slice(0, 300),
-        orderIds: []
+        orderIds: [],
+        failed_order_ids: isDisputeResolution ? disputeResolutionOrderIds : [...orderIds],
+        capture_ids: captureIds,
+        event_type: type
       };
     }
   }
@@ -921,6 +1015,21 @@ async function processPayPalRevocationEventImpl(evt, {
       `${revocation.capture_ids?.length ? ` for capture ${revocation.capture_ids.join(', ')}` : ''}. ` +
       'Restore the order by hand and check the fulfillment queue.\n'
     );
+    try {
+      revocation.alert = await alertRestorationFailure(evt, revocation, { env, fetchImpl });
+    } catch (err) {
+      revocation.alert = {
+        ok: false,
+        reason: 'ALERT_FAILED',
+        error: String(err?.message ?? err).slice(0, 300)
+      };
+    }
+    if (revocation.alert.ok !== true) {
+      process.stderr.write(
+        `FINDING ACCESS_RESTORATION_ALERT_NOT_SENT [critical] Support was not emailed about the failed restoration ` +
+        `(${revocation.reason}): ${revocation.alert.reason ?? 'unknown'}.\n`
+      );
+    }
   }
 
   const completed = isDisputeResolution
@@ -986,6 +1095,53 @@ export async function alertRevocationFailure(evt, revocation, {
     error: revocation?.error ?? null,
     eventType,
     eventId: evt?.id ? String(evt.id) : null
+  });
+  const to = supportEmail || env.FULFILLMENT_SUPPORT_EMAIL || DEFAULT_SUPPORT_EMAIL;
+  const eventId = evt?.id ? String(evt.id).trim() : '';
+  const idempotencyKey = eventId
+    ? crypto.createHash('sha256').update(JSON.stringify([to, eventId])).digest('hex')
+    : refundAlertIdempotencyKey({ to, ...message });
+  const result = await sendResendEmail(
+    {
+      to,
+      ...message,
+      idempotencyKey
+    },
+    {
+      fetchImpl,
+      apiKey: emailApiKey ?? (env.RESEND_API_KEY || ''),
+      from: emailFrom || env.FULFILLMENT_FROM_EMAIL || 'billing@realworldcerts.com'
+    }
+  );
+  return { to, ...result };
+}
+
+/**
+ * Email support with manual restore steps when a seller-won dispute could not
+ * write the restored queue row. The buyer's `/access/<token>` link stays
+ * blocked until an operator restores the order by hand.
+ */
+export async function alertRestorationFailure(evt, revocation, {
+  env = process.env,
+  fetchImpl = globalThis.fetch,
+  emailApiKey = null,
+  emailFrom = null,
+  supportEmail = null
+} = {}) {
+  const eventType = revocation?.event_type || String(evt?.event_type ?? '').trim().toUpperCase() || null;
+  const failedOrderIds = Array.isArray(revocation?.failed_order_ids)
+    ? revocation.failed_order_ids
+    : (Array.isArray(revocation?.unrevoked_order_ids)
+      ? revocation.unrevoked_order_ids
+      : (Array.isArray(revocation?.orderIds) ? revocation.orderIds : []));
+  const message = restorationFailureAlert({
+    orderIds: failedOrderIds,
+    captureIds: revocation?.capture_ids ?? [],
+    reason: revocation?.reason ?? null,
+    error: revocation?.error ?? null,
+    eventType,
+    eventId: evt?.id ? String(evt.id) : null,
+    disputeId: evt?.resource?.dispute_id ? String(evt.resource.dispute_id).trim() : null
   });
   const to = supportEmail || env.FULFILLMENT_SUPPORT_EMAIL || DEFAULT_SUPPORT_EMAIL;
   const eventId = evt?.id ? String(evt.id).trim() : '';

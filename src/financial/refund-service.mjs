@@ -157,6 +157,37 @@ export function revocationFailureAlert({
   return { subject, text };
 }
 
+export function restorationFailureAlert({
+  orderIds = [],
+  captureIds = [],
+  reason = '',
+  error = null,
+  eventType = null,
+  eventId = null,
+  disputeId = null
+}) {
+  const orderList = [...new Set(orderIds.map((id) => (id == null ? '' : String(id).trim())).filter(Boolean))];
+  const captureList = [...new Set(captureIds.map((id) => (id == null ? '' : String(id).trim())).filter(Boolean))];
+  const orderText = orderList.join(', ');
+  const captureText = captureList.join(', ');
+  const subject = orderText
+    ? `ACTION REQUIRED: dispute-won order ${orderText} was not restored`
+    : `ACTION REQUIRED: ${eventType ? `${eventType} webhook` : 'seller-won dispute'} could not restore access`;
+  const manualStep = orderText
+    ? `Restore order ${orderText} by hand: set status DELIVERED and access_revoked false in the fulfillment queue (Postgres fulfillment_queue on Vercel or the local queue file in development), then confirm /access returns 200.`
+    : `Find the order${captureText ? ` for capture ${captureText}` : ''} in PayPal, then restore it by hand: set status DELIVERED and access_revoked false in the fulfillment queue, then confirm /access returns 200.`;
+  const text = [
+    `A seller-won PayPal dispute${eventId ? ` (event ${eventId})` : ''} could not restore access${orderList.length ? ` for order ${orderText}` : ''} (${reason || 'unknown reason'}). The buyer may still see 410 until access is restored by hand.`,
+    manualStep,
+    captureText ? `Capture: ${captureText}` : null,
+    eventType ? `Event: ${eventType}${eventId ? ` (${eventId})` : ''}` : null,
+    disputeId ? `Dispute: ${disputeId}` : null,
+    `Restoration failure: ${reason || 'unknown'}`,
+    error ? `Queue error: ${error}` : null
+  ].filter(Boolean).join('\n\n');
+  return { subject, text };
+}
+
 function refundConfirmationEmail({ productName, orderId, amount, currency, refundId, supportEmail }) {
   const amountText = amount != null && Number.isFinite(Number(amount))
     ? `${String(currency || 'USD').toUpperCase()} ${Number(amount).toFixed(2)}`

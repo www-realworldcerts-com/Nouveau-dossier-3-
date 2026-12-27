@@ -5,7 +5,7 @@ import path from 'node:path';
 import { Readable } from 'node:stream';
 import test from 'node:test';
 
-import { alertRevocationFailure, isOrderRevoked, revokeAccessForPayPalEvent } from '../src/financial/access-revocation.mjs';
+import { alertRevocationFailure, isOrderRevoked, processPayPalRevocationEvent, revokeAccessForPayPalEvent } from '../src/financial/access-revocation.mjs';
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'webhook-revoke-'));
 const queueFile = path.join(dir, 'fulfillment_queue.log');
@@ -795,4 +795,241 @@ test('a webhook revocation alert retry reuses its idempotency key while a new ev
   assert.equal(headers[0]['Idempotency-Key'].length, 64);
   assert.equal(headers[1]['Idempotency-Key'], headers[0]['Idempotency-Key'], 'a webhook retry reuses the alert key');
   assert.notEqual(headers[2]['Idempotency-Key'], headers[0]['Idempotency-Key'], 'a different event gets a new key');
+});
+test('concurrent refund and dispute events serialize queue writes for one order', async () => {
+  const queueFile = path.join(dir, 'concurrent-fulfillment_queue.log');
+  fs.writeFileSync(queueFile, JSON.stringify({
+    order_id: 'ORDER-WH-CONCURRENT-1',
+    capture_id: 'CAP-WH-CONCURRENT-1',
+    status: 'DELIVERED',
+    access_revoked: false
+  }) + '\n');
+
+  const env = { FULFILLMENT_QUEUE_FILE: queueFile };
+  const refundEvent = {
+    id: 'WH-CONCURRENT-REFUND-1',
+    event_type: 'PAYMENT.CAPTURE.REFUNDED',
+    create_time: '2026-12-21T10:00:00.000Z',
+    resource: {
+      id: 'REFUND-WH-CONCURRENT-1',
+      status: 'COMPLETED',
+      amount: { value: '19.00', currency_code: 'USD' },
+      links: [
+        { rel: 'self', href: 'https://api.paypal.com/v2/payments/refunds/REFUND-WH-CONCURRENT-1' },
+        { rel: 'up', href: 'https://api.paypal.com/v2/payments/captures/CAP-WH-CONCURRENT-1' }
+      ]
+    }
+  };
+  const disputeEvent = {
+    id: 'WH-CONCURRENT-DISPUTE-1',
+    event_type: 'CUSTOMER.DISPUTE.CREATED',
+    create_time: '2026-12-21T10:00:00.000Z',
+    resource: {
+      dispute_id: 'PP-D-CONCURRENT-1',
+      disputed_transactions: [{ seller_transaction_id: 'CAP-WH-CONCURRENT-1' }]
+    }
+  };
+
+  await Promise.all([
+    processPayPalRevocationEvent(refundEvent, { env, queueFile, now: new Date('2026-12-21T10:00:00.000Z') }),
+    processPayPalRevocationEvent(disputeEvent, { env, queueFile, now: new Date('2026-12-21T10:00:00.000Z') })
+  ]);
+
+  const rows = fs.readFileSync(queueFile, 'utf8').trim().split(/\n/).map((line) => JSON.parse(line));
+  const latest = rows.filter((row) => row.order_id === 'ORDER-WH-CONCURRENT-1').at(-1);
+  assert.equal(latest.status, 'REFUNDED');
+  assert.equal(latest.access_revoked, true);
+  assert.equal(latest.reason, 'PAYMENT.CAPTURE.REFUNDED');
+});
+
+test('a seller-won dispute that cannot restore access emails support', async () => {
+  const sent = [];
+  const restoreFetch = async (url, init) => {
+    sent.push(JSON.parse(init.body));
+    return new Response(JSON.stringify({ id: `email-${sent.length}` }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' }
+    });
+  };
+
+  const row = {
+    order_id: 'ORDER-WH-RESTORE-FAIL-1',
+    capture_id: 'CAP-WH-RESTORE-FAIL-1',
+    status: 'REFUNDED',
+    payload: {
+      order_id: 'ORDER-WH-RESTORE-FAIL-1',
+      capture_id: 'CAP-WH-RESTORE-FAIL-1',
+      status: 'REFUNDED',
+      reason: 'CUSTOMER.DISPUTE.CREATED',
+      previous_status: 'DELIVERED',
+      dispute_id: 'PP-D-RESTORE-FAIL-1',
+      open_dispute_ids: [],
+      access_revoked: true,
+      timestamp: '2026-12-21T10:00:00.000Z'
+    }
+  };
+
+  const client = {
+    async query(text) {
+      const sql = String(text).replace(/\s+/g, ' ').trim();
+      if (sql.startsWith('SELECT pg_try_advisory_lock') || sql.startsWith('SELECT pg_advisory_lock')) {
+        return { rows: [{ locked: true, pg_advisory_lock: true }] };
+      }
+      if (sql.startsWith('SELECT pg_advisory_unlock')) {
+        return { rows: [{ pg_advisory_unlock: true }] };
+      }
+      if (sql.startsWith('SELECT order_id FROM fulfillment_queue WHERE capture_id')) {
+        return { rows: [{ order_id: row.order_id }] };
+      }
+      if (sql.startsWith('SELECT * FROM fulfillment_queue WHERE order_id')) {
+        return { rows: [row] };
+      }
+      if (sql.startsWith('INSERT INTO fulfillment_queue') || sql.startsWith('UPDATE fulfillment_queue')) {
+        throw new Error('queue write failed');
+      }
+      if (sql.startsWith('INSERT INTO paypal_webhook_events') || sql.startsWith('SELECT event_id, outcome, recorded_at FROM paypal_webhook_events')) {
+        throw new Error('event store unavailable');
+      }
+      if (sql === 'BEGIN' || sql === 'COMMIT' || sql === 'ROLLBACK') return { rows: [] };
+      if (sql.startsWith('SELECT')) return { rows: [] };
+      throw new Error(`unexpected query: ${sql}`);
+    }
+  };
+
+  const result = await processPayPalRevocationEvent({
+    id: 'WH-RESTORE-FAIL-1',
+    event_type: 'CUSTOMER.DISPUTE.RESOLVED',
+    create_time: '2026-12-21T11:00:00.000Z',
+    resource: {
+      dispute_id: 'PP-D-RESTORE-FAIL-1',
+      dispute_outcome: { outcome_code: 'RESOLVED_SELLER_FAVOUR' },
+      disputed_transactions: [{ seller_transaction_id: 'CAP-WH-RESTORE-FAIL-1' }]
+    }
+  }, {
+    env: { DATABASE_URL: 'postgres://test', RESEND_API_KEY: 're_test' },
+    client,
+    fetchImpl: restoreFetch,
+    now: new Date('2026-12-21T11:00:00.000Z')
+  });
+
+  assert.equal(result.reason, 'QUEUE_WRITE_FAILED');
+  assert.equal(result.alert.ok, true);
+  assert.equal(sent.length, 1);
+  assert.match(sent[0].subject, /was not restored/);
+  assert.match(sent[0].text, /ORDER-WH-RESTORE-FAIL-1/);
+});
+
+test('an expired file webhook claim is reclaimed and the event is processed', async () => {
+  const queueFile = path.join(dir, 'reclaim-file-fulfillment_queue.log');
+  fs.writeFileSync(queueFile, JSON.stringify({
+    order_id: 'ORDER-WH-RECLAIM-FILE-1',
+    capture_id: 'CAP-WH-RECLAIM-FILE-1',
+    status: 'DELIVERED',
+    access_revoked: false
+  }) + '\n');
+
+  const claimsDir = `${queueFile}.webhook-events.claims`;
+  fs.mkdirSync(claimsDir, { recursive: true });
+  const expiredClaim = path.join(claimsDir, 'expired.claim');
+  fs.writeFileSync(expiredClaim, JSON.stringify({
+    event_id: 'refund:REF-WH-RECLAIM-FILE-1',
+    owner: 'old-owner',
+    claimed_at: '2026-12-20T08:00:00.000Z',
+    expires_at: '2026-12-20T08:00:00.000Z'
+  }));
+
+  const previousQueueFile = process.env.FULFILLMENT_QUEUE_FILE;
+  process.env.FULFILLMENT_QUEUE_FILE = queueFile;
+  try {
+    const result = await processPayPalRevocationEvent({
+      id: 'WH-RECLAIM-FILE-1',
+      event_type: 'PAYMENT.CAPTURE.REFUNDED',
+      create_time: '2026-12-21T10:00:00.000Z',
+      resource: {
+        id: 'REF-WH-RECLAIM-FILE-1',
+        status: 'COMPLETED',
+        amount: { value: '19.00', currency_code: 'USD' },
+        links: [
+          { rel: 'self', href: 'https://api.paypal.com/v2/payments/refunds/REF-WH-RECLAIM-FILE-1' },
+          { rel: 'up', href: 'https://api.paypal.com/v2/payments/captures/CAP-WH-RECLAIM-FILE-1' }
+        ]
+      }
+    }, {
+      env: { FULFILLMENT_QUEUE_FILE: queueFile, PAYPAL_WEBHOOK_STUCK_PROCESSING_MS: '1' },
+      queueFile,
+      now: new Date('2026-12-21T10:00:00.000Z')
+    });
+
+    assert.equal(result.applied, true);
+    assert.equal(result.reason, 'REVOKED');
+
+    const rows = fs.readFileSync(queueFile, 'utf8').trim().split(/\n/).map((line) => JSON.parse(line));
+    const latest = rows.filter((row) => row.order_id === 'ORDER-WH-RECLAIM-FILE-1').at(-1);
+    assert.equal(latest.status, 'REFUNDED');
+    assert.equal(latest.access_revoked, true);
+  } finally {
+    process.env.FULFILLMENT_QUEUE_FILE = previousQueueFile;
+  }
+});
+
+test('an expired Postgres webhook claim is reclaimed and the event is processed', async () => {
+  const row = {
+    order_id: 'ORDER-WH-RECLAIM-PG-1',
+    capture_id: 'CAP-WH-RECLAIM-PG-1',
+    status: 'DELIVERED',
+    payload: { order_id: 'ORDER-WH-RECLAIM-PG-1', status: 'DELIVERED', timestamp: '2026-12-21T09:00:00.000Z' }
+  };
+
+  const client = {
+    async query(text) {
+      const sql = String(text).replace(/\s+/g, ' ').trim();
+      if (sql.startsWith('SELECT pg_try_advisory_lock') || sql.startsWith('SELECT pg_advisory_lock')) {
+        return { rows: [{ locked: true, pg_advisory_lock: true }] };
+      }
+      if (sql.startsWith('SELECT pg_advisory_unlock')) {
+        return { rows: [{ pg_advisory_unlock: true }] };
+      }
+      if (sql.startsWith('SELECT order_id FROM fulfillment_queue WHERE capture_id')) {
+        return { rows: [{ order_id: row.order_id }] };
+      }
+      if (sql.startsWith('SELECT * FROM fulfillment_queue WHERE order_id')) {
+        return { rows: [row] };
+      }
+      if (sql.startsWith('INSERT INTO fulfillment_queue') || sql.startsWith('UPDATE fulfillment_queue')) {
+        row.status = 'REFUNDED';
+        row.payload = { ...row.payload, status: 'REFUNDED', access_revoked: true };
+        return { rows: [], rowCount: 1 };
+      }
+      if (sql.toLowerCase().includes('paypal_webhook_events')) {
+        if (sql.toLowerCase().startsWith('select outcome')) return { rows: [] };
+        return { rows: [{ event_id: 'refund:REF-WH-RECLAIM-PG-1' }], rowCount: 1 };
+      }
+      if (sql === 'BEGIN' || sql === 'COMMIT' || sql === 'ROLLBACK') return { rows: [] };
+      if (sql.startsWith('SELECT')) return { rows: [] };
+      throw new Error(`unexpected query: ${sql}`);
+    }
+  };
+
+  const result = await processPayPalRevocationEvent({
+    id: 'WH-RECLAIM-PG-1',
+    event_type: 'PAYMENT.CAPTURE.REFUNDED',
+    create_time: '2026-12-21T10:00:00.000Z',
+    resource: {
+      id: 'REF-WH-RECLAIM-PG-1',
+      status: 'COMPLETED',
+      amount: { value: '19.00', currency_code: 'USD' },
+      links: [
+        { rel: 'self', href: 'https://api.paypal.com/v2/payments/refunds/REF-WH-RECLAIM-PG-1' },
+        { rel: 'up', href: 'https://api.paypal.com/v2/payments/captures/CAP-WH-RECLAIM-PG-1' }
+      ]
+    }
+  }, {
+    env: { DATABASE_URL: 'postgres://test', RESEND_API_KEY: 're_test', PAYPAL_WEBHOOK_STUCK_PROCESSING_MS: '1' },
+    client,
+    now: new Date('2026-12-21T10:00:00.000Z')
+  });
+
+  assert.equal(result.applied, true);
+  assert.equal(result.reason, 'REVOKED');
+  assert.equal(result.deduped, undefined);
 });

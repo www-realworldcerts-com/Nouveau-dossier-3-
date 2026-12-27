@@ -3174,3 +3174,60 @@ test('a recovered scan clears the scan-failure alert without touching the watchd
   assert.equal(newFailure.scan_error_alert.ok, true);
   assert.equal(sent.length, 3, 'a new failure after recovery emails within the old cooldown');
 });
+
+test('reconciliation reopens a seller-won finding when its saved outcome no longer settles it', async () => {
+  const queueFile = path.join(tempDir(), 'fulfillment_queue.log');
+  fs.writeFileSync(queueFile, JSON.stringify({
+    order_id: 'ORD-CHANGED-WON',
+    capture_id: 'CAP-CHANGED-WON',
+    status: 'DELIVERED',
+    access_revoked: false
+  }) + '\n');
+  fs.writeFileSync(`${queueFile}.webhook-events.json`, JSON.stringify({
+    'dispute_resolved:PP-D-CHANGED-WON': {
+      outcome: 'REFUND_REVOCATION_KEPT',
+      recorded_at: '2026-12-20T09:00:00.000Z'
+    }
+  }));
+  fs.writeFileSync(`${queueFile}.alerts.json`, JSON.stringify({
+    'order:ORD-CHANGED-WON': {
+      last_event_at: '2026-12-20T09:00:00.000Z',
+      updated_at: '2026-12-20T09:05:00.000Z',
+      resolved_at: '2026-12-20T09:05:00.000Z',
+      resolved_reason: 'settled_before_revocation',
+      order_id: 'ORD-CHANGED-WON',
+      capture_id: 'CAP-CHANGED-WON',
+      status: 'DELIVERED',
+      kind: 'dispute',
+      dispute_id: 'PP-D-CHANGED-WON',
+      dispute_status: 'RESOLVED',
+      dispute_outcome: 'RESOLVED_SELLER_FAVOUR'
+    }
+  }));
+  const sent = [];
+  const report = await reconcileRefundedAccess({
+    paypal: fakePaypal({
+      disputes: [{
+        dispute_id: 'PP-D-CHANGED-WON',
+        reference_id: 'CAP-CHANGED-WON',
+        status: 'RESOLVED',
+        dispute_outcome: { outcome_code: 'RESOLVED_SELLER_FAVOUR' }
+      }]
+    }),
+    queueFile,
+    env: {
+      RESEND_API_KEY: 're_test',
+      REFUND_RECONCILIATION_MISSED_RUN_MS: String(10 * 365 * 86400000)
+    },
+    fetchImpl: async (url, init) => {
+      sent.push(JSON.parse(init.body));
+      return new Response(JSON.stringify({ id: 'email-changed' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      });
+    }
+  });
+  assert.equal(report.live_access_count, 1);
+  const state = JSON.parse(fs.readFileSync(`${queueFile}.alerts.json`, 'utf8'));
+  assert.equal(state['order:ORD-CHANGED-WON'].resolved_at, null);
+});

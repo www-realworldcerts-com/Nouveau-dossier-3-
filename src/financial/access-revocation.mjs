@@ -569,7 +569,7 @@ async function processPayPalRevocationEventImpl(evt, {
     }
   }
   const dedupeKey = payPalWebhookEventKey(evt, { captureIds, orderIds, directOrderId });
-  const eventStore = dedupeKey ? await openWebhookEventStore({ env, client }) : null;
+  const eventStore = dedupeKey ? await openWebhookEventStore({ env, client, queueFile }) : null;
   // Resolve dispute orders up front so a failed restore can name them in its
   // support alert even when the write fails inside a transaction.
   let disputeResolutionOrderIds = [];

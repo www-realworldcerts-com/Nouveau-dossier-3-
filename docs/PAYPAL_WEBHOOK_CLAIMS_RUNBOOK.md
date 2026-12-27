@@ -5,14 +5,12 @@ webhook cannot revoke access or send its support alert.
 
 ## Store
 
-Dedupe keys live in the Postgres table `paypal_webhook_events`. This store is
-used on Vercel and locally when `DATABASE_URL` is set. Run `npm run db:migrate`
-before using it. Migration 010 creates the table.
+Webhook claims are Postgres-only in production. Dedupe keys live in the
+Postgres table `paypal_webhook_events`. Run `npm run db:migrate` before using
+it. Migration 010 creates the table.
 
-When `DATABASE_URL` is not set, the local file store uses the same claim API
-and behavior. It keeps claims and saved outcomes beside the fulfillment queue
-file. Both stores block a repeat claim while a row or claim exists, and both
-save or release the claim in the same way.
+A small file store exists only for tests. Production code never uses it. When
+Postgres is not available, the webhook continues without event dedupe.
 
 ## Dedupe lifecycle
 
@@ -64,12 +62,8 @@ ORDER BY recorded_at;
 ## Stuck PROCESSING reconciliation alert
 
 The scheduled reconciliation job also checks for webhook claims that stayed
-in `PROCESSING` for too long. This check runs in both stores:
-
-- Postgres: rows in `paypal_webhook_events` with outcome `PROCESSING`, using
-  the row `recorded_at` time and the database clock.
-- Local file store: claim files in `<queue file>.webhook-events.claims`, using
-  the `claimed_at` time in the file or the file modified time.
+in `PROCESSING` for too long. It reads rows in `paypal_webhook_events` with
+outcome `PROCESSING`, using the row `recorded_at` time and the database clock.
 
 A claim is stuck when its age is at least the threshold. The default is
 15 minutes. Set `PAYPAL_WEBHOOK_STUCK_PROCESSING_MS` to change it in
@@ -99,11 +93,6 @@ DELETE FROM paypal_webhook_events
 WHERE event_id = '<dedupe-key>'
   AND outcome = 'PROCESSING';
 ```
-
-For the local file store, find the claim file whose JSON `event_id` matches
-the stuck key and delete that `.claim` file in
-`<queue file>.webhook-events.claims`. The file name is the SHA-256 hash of the
-event ID with `.claim` added.
 
 1. Replay the PayPal webhook, or wait for PayPal to retry it.
 2. Confirm that the row now has a saved outcome such as `REVOKED`,

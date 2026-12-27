@@ -58,21 +58,25 @@ function queueEntryOrderId(entry) {
   return String(entry?.order_id ?? entry?.id ?? '').trim();
 }
 
-/** True when any line for the order in the queue file is REFUNDED. */
+/** True when the latest line for the order in the queue file is REFUNDED. */
 export function isFileQueueOrderRefunded(queueFile, orderId) {
   const id = String(orderId ?? '').trim();
   if (!id) return false;
-  return readQueueFile(queueFile)
-    .some((entry) => queueEntryOrderId(entry) === id && isRefundedStatus(entry?.status));
+  let latest = null;
+  for (const entry of readQueueFile(queueFile)) {
+    if (queueEntryOrderId(entry) === id) latest = entry;
+  }
+  return isRefundedStatus(latest?.status);
 }
 
 /**
  * Append one line to the file queue. REFUNDED is terminal, so a non-REFUNDED
- * write for an order that already has a REFUNDED line is ignored.
+ * write for an order whose latest line is REFUNDED is ignored, unless the
+ * entry is an explicit access restoration from a won dispute.
  */
 export function appendFulfillmentQueueEntry(queueFile, entry) {
   const id = queueEntryOrderId(entry);
-  if (id && !isRefundedStatus(entry?.status) && isFileQueueOrderRefunded(queueFile, id)) {
+  if (id && !isRefundedStatus(entry?.status) && entry?.access_restored !== true && isFileQueueOrderRefunded(queueFile, id)) {
     return false;
   }
   fs.mkdirSync(path.dirname(queueFile), { recursive: true });
@@ -275,7 +279,9 @@ export function createPostgresFulfillmentQueue({ client }) {
            last_skip_at = COALESCE(EXCLUDED.last_skip_at, fulfillment_queue.last_skip_at),
            last_skip_reason = COALESCE(EXCLUDED.last_skip_reason, fulfillment_queue.last_skip_reason),
            updated_at = now()
-         WHERE fulfillment_queue.status <> '${REFUNDED_STATUS}' OR EXCLUDED.status = '${REFUNDED_STATUS}'`,
+         WHERE fulfillment_queue.status <> '${REFUNDED_STATUS}'
+            OR EXCLUDED.status = '${REFUNDED_STATUS}'
+            OR EXCLUDED.payload->>'access_restored' = 'true'`,
         [
           orderId,
           entry?.capture_id ?? null,

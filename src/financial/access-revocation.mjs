@@ -30,6 +30,37 @@ const REVOCATION_EVENT_TYPES = new Set([
   'PAYMENT.CAPTURE.REVERSED',
   'CUSTOMER.DISPUTE.CREATED'
 ]);
+const DISPUTE_RESOLVED_EVENT_TYPE = 'CUSTOMER.DISPUTE.RESOLVED';
+const SELLER_FAVOUR_OUTCOMES = new Set([
+  'RESOLVED_SELLER_FAVOUR',
+  'RESOLVED_SELLER_FAVOURS'
+]);
+const DISPUTE_REVOCATION_REASONS = new Set([
+  'CUSTOMER.DISPUTE.CREATED',
+  'paypal_dispute'
+]);
+
+/** Dispute ids that still keep the order revoked, including older single-id rows. */
+function openDisputeIdsOf(entry) {
+  if (Array.isArray(entry?.open_dispute_ids)) {
+    return [...new Set(entry.open_dispute_ids.map((id) => String(id ?? '').trim()).filter(Boolean))];
+  }
+  const disputeId = String(entry?.dispute_id ?? '').trim();
+  return disputeId ? [disputeId] : [];
+}
+
+function disputeOutcomeCode(evt) {
+  return String(evt?.resource?.dispute_outcome?.outcome_code ?? '').trim().toUpperCase();
+}
+
+export function isSellerFavourOutcome(outcome) {
+  return SELLER_FAVOUR_OUTCOMES.has(String(outcome ?? '').trim().toUpperCase());
+}
+
+function isSellerFavourDisputeResolution(evt) {
+  return String(evt?.event_type ?? '').trim().toUpperCase() === DISPUTE_RESOLVED_EVENT_TYPE &&
+    isSellerFavourOutcome(disputeOutcomeCode(evt));
+}
 
 export function isRevokedRecord(entry) {
   return isRefundedStatus(entry?.status);
@@ -112,6 +143,58 @@ async function orderIdForCaptureInPostgres(pg, captureId) {
   return result?.rows?.[0]?.order_id ? String(result.rows[0].order_id) : null;
 }
 
+function directOrderIdOf(evt) {
+  return String(evt?.resource?.supplementary_data?.related_ids?.order_id ?? '').trim() || null;
+}
+
+async function openQueueStore({ env, client, queueFile }) {
+  const { useFile, file } = selectedStore(env, queueFile);
+  if (useFile) return { useFile, file, pgClient: null, pgQueue: null };
+  let pgClient = null;
+  try {
+    pgClient = client || await getPostgresClient(env);
+  } catch {
+    pgClient = null;
+  }
+  if (!pgClient) return null;
+  return {
+    useFile,
+    file,
+    pgClient,
+    pgQueue: createPostgresFulfillmentQueue({ client: pgClient })
+  };
+}
+
+async function latestQueueEntry(store, orderId) {
+  return store.useFile
+    ? latestFileEntry(orderId, store.file)
+    : store.pgQueue.latest(orderId);
+}
+
+async function writeQueueEntry(store, entry, timestamp) {
+  if (store.useFile) {
+    appendFulfillmentQueueEntry(store.file, { ...entry, timestamp });
+  } else {
+    await store.pgQueue.append({ ...entry, timestamp });
+  }
+}
+
+async function resolveOrderIds({ captureIds, directOrderId, store }) {
+  const orderIds = new Set();
+  if (directOrderId) orderIds.add(directOrderId);
+  for (const captureId of captureIds) {
+    try {
+      const found = store.useFile
+        ? orderIdForCaptureInFile(captureId, store.file)
+        : await orderIdForCaptureInPostgres(store.pgClient, captureId);
+      if (found) orderIds.add(found);
+    } catch {
+      // Try the other captures; if none matches, the caller reports why.
+    }
+  }
+  return orderIds;
+}
+
 export function payPalWebhookEventKey(evt, { captureIds = [], orderIds = new Set(), directOrderId = null } = {}) {
   const type = String(evt?.event_type ?? '').trim().toUpperCase();
   if (type === 'PAYMENT.CAPTURE.REFUNDED') {
@@ -122,11 +205,15 @@ export function payPalWebhookEventKey(evt, { captureIds = [], orderIds = new Set
     const disputeId = String(evt?.resource?.dispute_id ?? '').trim();
     if (disputeId) return `dispute:${disputeId}`;
   }
+  if (type === DISPUTE_RESOLVED_EVENT_TYPE) {
+    const disputeId = String(evt?.resource?.dispute_id ?? '').trim();
+    if (disputeId) return `dispute_resolved:${disputeId}`;
+  }
   if (type === 'PAYMENT.CAPTURE.REVERSED') {
     const captureId = String(evt?.resource?.id ?? '').trim();
     if (captureId) return `capture:${captureId}`;
   }
-  const direct = String(directOrderId ?? evt?.resource?.supplementary_data?.related_ids?.order_id ?? '').trim();
+  const direct = String(directOrderId ?? '').trim() || directOrderIdOf(evt);
   if (direct) return `order:${direct}`;
   const orderIdList = [...orderIds].map((value) => String(value ?? '').trim()).filter(Boolean).sort();
   if (orderIdList.length) return `order${orderIdList.length === 1 ? '' : 's'}:${orderIdList.join(',')}`;
@@ -169,7 +256,7 @@ function fileWebhookEventStore(queueFile) {
       try {
         fs.writeFileSync(
           claimFile,
-          JSON.stringify({ event_id: eventId, owner }),
+          JSON.stringify({ event_id: eventId, owner, claimed_at: new Date().toISOString() }),
           { flag: 'wx' }
         );
       } catch (error) {
@@ -188,6 +275,10 @@ function fileWebhookEventStore(queueFile) {
         return { claimed: false, saved: savedAfterClaim };
       }
       return { claimed: true, owner };
+    },
+    async get(eventId) {
+      const saved = read()[eventId];
+      return saved && typeof saved === 'object' ? saved : null;
     },
     async complete(eventId, owner, outcome, aliases = []) {
       const claimFile = claimFileFor(eventId);
@@ -234,6 +325,9 @@ function postgresWebhookEventStore(pg) {
     return row ? { outcome: row.outcome ?? null } : null;
   }
   return {
+    async get(eventId) {
+      return loadSaved(eventId);
+    },
     async claim(eventId) {
       const owner = crypto.randomUUID();
       const result = await pg.query(
@@ -294,8 +388,75 @@ async function openWebhookEventStore({ env = process.env, client = null, queueFi
   } catch {
     // A saved-event check must not stop a refund or dispute revocation.
   }
-  if (queueFile) return fileWebhookEventStore(queueFile);
-  return null;
+  const file = queueFile || (!usesPostgresFulfillmentQueue(env) ? fulfillmentQueueFile(env) : null);
+  return file ? fileWebhookEventStore(file) : null;
+}
+
+const DEFAULT_STUCK_PROCESSING_MS = 15 * 60 * 1000;
+
+/**
+ * List PayPal webhook claims that stayed in PROCESSING longer than the stuck
+ * threshold, from Postgres or the local file claim store.
+ */
+export async function listStuckPayPalWebhookEvents({
+  env = process.env,
+  client = null,
+  queueFile = null,
+  now = new Date()
+} = {}) {
+  const at = now instanceof Date ? now : new Date(now);
+  const configuredMs = Number(env.PAYPAL_WEBHOOK_STUCK_PROCESSING_MS);
+  const thresholdMs = Number.isFinite(configuredMs) && configuredMs > 0
+    ? configuredMs
+    : DEFAULT_STUCK_PROCESSING_MS;
+  const useFile = Boolean(queueFile) || !usesPostgresFulfillmentQueue(env);
+  if (useFile) {
+    const file = queueFile ? path.resolve(queueFile) : fulfillmentQueueFile(env);
+    const claimsDir = `${file}.webhook-events.claims`;
+    let names = [];
+    try {
+      names = fs.readdirSync(claimsDir).filter((name) => name.endsWith('.claim'));
+    } catch {
+      return [];
+    }
+    const stuck = [];
+    for (const name of names) {
+      const claimFile = path.join(claimsDir, name);
+      let claim = null;
+      try {
+        claim = JSON.parse(fs.readFileSync(claimFile, 'utf8'));
+      } catch {
+        continue;
+      }
+      const claimedMs = Date.parse(claim?.claimed_at || '');
+      const stampMs = Number.isFinite(claimedMs) ? claimedMs : fs.statSync(claimFile).mtimeMs;
+      if (at.getTime() - stampMs < thresholdMs) continue;
+      stuck.push({
+        event_id: String(claim?.event_id ?? '').trim() || name.replace(/\.claim$/, ''),
+        recorded_at: new Date(stampMs).toISOString()
+      });
+    }
+    return stuck.sort((a, b) => a.recorded_at.localeCompare(b.recorded_at));
+  }
+  const pg = client || await getPostgresClient(env);
+  if (!pg) return [];
+  const result = await pg.query(
+    `SELECT event_id, recorded_at, now() AS state_now
+       FROM paypal_webhook_events
+      WHERE outcome = 'PROCESSING'
+      ORDER BY recorded_at ASC`
+  );
+  const stuck = [];
+  for (const row of result?.rows ?? []) {
+    const recordedMs = Date.parse(row.recorded_at);
+    const clockMs = Date.parse(row.state_now) || at.getTime();
+    if (!Number.isFinite(recordedMs) || clockMs - recordedMs < thresholdMs) continue;
+    stuck.push({
+      event_id: String(row.event_id),
+      recorded_at: new Date(recordedMs).toISOString()
+    });
+  }
+  return stuck;
 }
 
 /**
@@ -318,38 +479,15 @@ export async function revokeAccessForPayPalEvent(evt, {
     return { applied: false, reason: 'NOT_A_REFUND_EVENT', orderIds: [] };
   }
   const captureIds = [...new Set(mapPayPalWebhookToRevenueReversals(evt).map((reversal) => reversal.original_capture_id))];
-  const directOrderId = evt?.resource?.supplementary_data?.related_ids?.order_id
-    ? String(evt.resource.supplementary_data.related_ids.order_id)
-    : null;
+  const directOrderId = directOrderIdOf(evt);
   if (!captureIds.length && !directOrderId) {
     return { applied: false, reason: 'NO_CAPTURE', orderIds: [], event_type: type };
   }
 
-  const { useFile, file } = selectedStore(env, queueFile);
-  let pgClient = null;
-  let pgQueue = null;
-  if (!useFile) {
-    try {
-      pgClient = client || await getPostgresClient(env);
-      if (pgClient) pgQueue = createPostgresFulfillmentQueue({ client: pgClient });
-    } catch {
-      pgQueue = null;
-    }
-    if (!pgQueue) return { applied: false, reason: 'QUEUE_UNAVAILABLE', orderIds: [], event_type: type };
-  }
+  const store = await openQueueStore({ env, client, queueFile });
+  if (!store) return { applied: false, reason: 'QUEUE_UNAVAILABLE', orderIds: [], event_type: type };
 
-  const orderIds = new Set();
-  if (directOrderId) orderIds.add(directOrderId);
-  for (const captureId of captureIds) {
-    try {
-      const found = useFile
-        ? orderIdForCaptureInFile(captureId, file)
-        : await orderIdForCaptureInPostgres(pgClient, captureId);
-      if (found) orderIds.add(found);
-    } catch {
-      // Try the other captures; if none matches, the caller reports why.
-    }
-  }
+  const orderIds = await resolveOrderIds({ captureIds, directOrderId, store });
   if (!orderIds.size) {
     return { applied: false, reason: 'ORDER_NOT_FOUND', orderIds: [], capture_ids: captureIds, event_type: type };
   }
@@ -362,7 +500,10 @@ export async function revokeAccessForPayPalEvent(evt, {
     revoked_by: 'paypal_webhook',
     reason: type,
     event_id: evt?.id ? String(evt.id) : null,
-    refund_id: type === 'PAYMENT.CAPTURE.REFUNDED' && evt?.resource?.id ? String(evt.resource.id) : null
+    refund_id: type === 'PAYMENT.CAPTURE.REFUNDED' && evt?.resource?.id ? String(evt.resource.id) : null,
+    dispute_id: type === 'CUSTOMER.DISPUTE.CREATED' && evt?.resource?.dispute_id
+      ? String(evt.resource.dispute_id).trim()
+      : null
   };
 
   const revoked = [];
@@ -374,36 +515,46 @@ export async function revokeAccessForPayPalEvent(evt, {
     let isPartial = false;
     for (let attempt = 1; attempt <= 2 && !done && !isPartial; attempt += 1) {
       try {
-        const existing = useFile ? latestFileEntry(orderId, file) : await pgQueue.latest(orderId);
+        const existing = await latestQueueEntry(store, orderId);
         const progress = refundProgress(existing, refund);
         if (progress?.partial) {
-          const partialRecord = {
+          await writeQueueEntry(store, {
             ...(existing ?? {}),
             order_id: orderId,
             capture_id: existing?.capture_id ?? captureIds[0] ?? null,
             refunded_amount: progress.total,
             refund_ids: progress.refundIds
-          };
-          if (useFile) {
-            appendFulfillmentQueueEntry(file, { ...partialRecord, timestamp: revokedAt });
-          } else {
-            await pgQueue.append(partialRecord);
-          }
+          }, revokedAt);
           isPartial = true;
           break;
         }
+        const isDisputeCreated = type === 'CUSTOMER.DISPUTE.CREATED';
+        if (isDisputeCreated && isRevokedRecord(existing) &&
+            !DISPUTE_REVOCATION_REASONS.has(String(existing.reason ?? '').trim())) {
+          // A refund or reversal revocation is stronger than a dispute.
+          done = true;
+          break;
+        }
+        const previousStatus = existing && !isRefundedStatus(existing?.status)
+          ? existing.status
+          : existing?.previous_status ?? null;
         const record = {
           ...(existing ?? {}),
           order_id: orderId,
           capture_id: existing?.capture_id ?? captureIds[0] ?? null,
           ...(progress ? { refunded_amount: progress.total, refund_ids: progress.refundIds } : {}),
-          ...revocation
+          ...(previousStatus ? { previous_status: previousStatus } : {}),
+          ...revocation,
+          ...(isDisputeCreated && revocation.dispute_id
+            ? { open_dispute_ids: [...new Set([...openDisputeIdsOf(existing), revocation.dispute_id])] }
+            : {})
         };
-        if (useFile) {
-          appendFulfillmentQueueEntry(file, { ...record, timestamp: revokedAt });
-        } else {
-          await pgQueue.append(record);
-        }
+        delete record.access_restored;
+        delete record.restored_at;
+        delete record.restored_by;
+        delete record.dispute_outcome;
+        if (!isDisputeCreated) delete record.open_dispute_ids;
+        await writeQueueEntry(store, record, revokedAt);
         done = true;
       } catch (error) {
         if (atomic) throw error;
@@ -439,6 +590,148 @@ export async function revokeAccessForPayPalEvent(evt, {
   };
 }
 
+function disputeCaptureIds(evt) {
+  const resource = evt?.resource ?? {};
+  const listed = Array.isArray(resource.disputed_transactions) ? resource.disputed_transactions : [];
+  const ids = listed
+    .map((transaction) => String(transaction?.seller_transaction_id ?? '').trim())
+    .filter(Boolean);
+  const single = String(resource.seller_transaction_id ?? '').trim();
+  if (single) ids.push(single);
+  return [...new Set(ids)];
+}
+
+/**
+ * Restore access when a PayPal dispute closes in the seller's favour. Only an
+ * order revoked by a dispute is restored: a refund or reversal revocation
+ * stays in place, and a different dispute id keeps the order revoked.
+ */
+export async function restoreAccessForPayPalDispute(evt, {
+  env = process.env,
+  client = null,
+  queueFile = null,
+  now = new Date(),
+  atomic = false
+} = {}) {
+  const type = String(evt?.event_type ?? '').trim().toUpperCase();
+  if (type !== DISPUTE_RESOLVED_EVENT_TYPE) {
+    return { applied: false, reason: 'NOT_A_DISPUTE_RESOLUTION', orderIds: [] };
+  }
+  const outcome = disputeOutcomeCode(evt);
+  if (!isSellerFavourOutcome(outcome)) {
+    return {
+      applied: false,
+      reason: 'DISPUTE_NOT_SELLER_FAVOUR',
+      orderIds: [],
+      event_type: type,
+      dispute_outcome: outcome || null
+    };
+  }
+  const captureIds = disputeCaptureIds(evt);
+  const directOrderId = directOrderIdOf(evt);
+  if (!captureIds.length && !directOrderId) {
+    return { applied: false, reason: 'NO_CAPTURE', orderIds: [], event_type: type, dispute_outcome: outcome };
+  }
+  const disputeId = String(evt?.resource?.dispute_id ?? '').trim() || null;
+
+  const store = await openQueueStore({ env, client, queueFile });
+  if (!store) return { applied: false, reason: 'QUEUE_UNAVAILABLE', orderIds: [], event_type: type };
+
+  const orderIds = await resolveOrderIds({ captureIds, directOrderId, store });
+  if (!orderIds.size) {
+    return {
+      applied: false,
+      reason: 'ORDER_NOT_FOUND',
+      orderIds: [],
+      capture_ids: captureIds,
+      event_type: type,
+      dispute_outcome: outcome
+    };
+  }
+
+  const restoredAt = new Date(now).toISOString();
+  const restored = [];
+  const skipped = [];
+  const failed = [];
+  let skipReason = null;
+
+  for (const orderId of orderIds) {
+    let done = false;
+    let skip = null;
+    for (let attempt = 1; attempt <= 2 && !done && !skip; attempt += 1) {
+      try {
+        const existing = await latestQueueEntry(store, orderId);
+        if (!isRevokedRecord(existing)) {
+          skip = 'NOT_REVOKED';
+          break;
+        }
+        if (!DISPUTE_REVOCATION_REASONS.has(String(existing.reason ?? '').trim())) {
+          skip = 'REFUND_REVOCATION_KEPT';
+          break;
+        }
+        const openDisputes = openDisputeIdsOf(existing);
+        if (disputeId && openDisputes.length && !openDisputes.includes(disputeId)) {
+          skip = 'DIFFERENT_DISPUTE';
+          break;
+        }
+        const remaining = disputeId
+          ? openDisputes.filter((id) => id !== disputeId)
+          : openDisputes;
+        if (remaining.length) {
+          await writeQueueEntry(store, { ...existing, order_id: orderId, open_dispute_ids: remaining }, restoredAt);
+          skip = 'OTHER_DISPUTE_OPEN';
+          break;
+        }
+        const storedStatus = String(existing.previous_status ?? '').trim();
+        const restoredRecord = {
+          ...existing,
+          order_id: orderId,
+          capture_id: existing.capture_id ?? captureIds[0] ?? null,
+          status: storedStatus && !isRefundedStatus(storedStatus) ? storedStatus : 'DELIVERED',
+          access_revoked: false,
+          access_restored: true,
+          restored_at: restoredAt,
+          restored_by: 'paypal_webhook',
+          reason: type,
+          event_id: evt?.id ? String(evt.id) : null,
+          dispute_id: disputeId ?? existing.dispute_id ?? null,
+          dispute_outcome: outcome
+        };
+        delete restoredRecord.previous_status;
+        delete restoredRecord.revoked_at;
+        delete restoredRecord.revoked_by;
+        delete restoredRecord.refund_id;
+        delete restoredRecord.open_dispute_ids;
+        await writeQueueEntry(store, restoredRecord, restoredAt);
+        done = true;
+      } catch (error) {
+        if (atomic) throw error;
+        // One retry keeps a won dispute from leaving access blocked.
+      }
+    }
+    if (skip) {
+      skipped.push(orderId);
+      skipReason ??= skip;
+    } else if (done) restored.push(orderId);
+    else failed.push(orderId);
+  }
+
+  return {
+    applied: restored.length > 0,
+    reason: !restored.length
+      ? (failed.length ? 'QUEUE_WRITE_FAILED' : (skipReason || 'NOT_REVOKED'))
+      : (failed.length ? 'PARTIAL' : 'RESTORED'),
+    orderIds: restored,
+    skipped_order_ids: skipped,
+    failed_order_ids: failed,
+    capture_ids: captureIds,
+    ...(restored.length ? { restored_at: restoredAt } : {}),
+    event_type: type,
+    dispute_id: disputeId,
+    dispute_outcome: outcome
+  };
+}
+
 /**
  * Handle a verified PayPal refund or dispute webhook once per claimed event ID.
  * The claim is atomic, so a repeat or concurrent event returns `deduped: true`
@@ -454,27 +747,29 @@ async function processPayPalRevocationEventImpl(evt, {
   fetchImpl = globalThis.fetch
 } = {}) {
   const type = String(evt?.event_type ?? '').trim().toUpperCase();
-  if (!REVOCATION_EVENT_TYPES.has(type)) {
+  const isDisputeResolution = type === DISPUTE_RESOLVED_EVENT_TYPE;
+  if (!REVOCATION_EVENT_TYPES.has(type) && !isDisputeResolution) {
     return { applied: false, reason: 'NOT_A_REFUND_EVENT', orderIds: [] };
+  }
+  if (isDisputeResolution && !isSellerFavourDisputeResolution(evt)) {
+    return {
+      applied: false,
+      reason: 'DISPUTE_NOT_SELLER_FAVOUR',
+      orderIds: [],
+      event_type: type,
+      dispute_outcome: disputeOutcomeCode(evt) || null
+    };
   }
   const eventId = String(evt?.id ?? '').trim() || null;
   const captureIds = [...new Set(mapPayPalWebhookToRevenueReversals(evt).map((reversal) => reversal.original_capture_id))];
-  const directOrderId = evt?.resource?.supplementary_data?.related_ids?.order_id
-    ? String(evt.resource.supplementary_data.related_ids.order_id).trim()
-    : null;
-  const { useFile, file } = selectedStore(env, queueFile);
-  let pgClient = null;
-  if (!useFile) {
-    try {
-      pgClient = client || await getPostgresClient(env);
-    } catch {
-      pgClient = null;
-    }
-  }
+  const directOrderId = directOrderIdOf(evt);
+  const store = await openQueueStore({ env, client, queueFile });
+  const useFile = store?.useFile ?? false;
+  const pgClient = store?.pgClient ?? null;
   const refundId = type === 'PAYMENT.CAPTURE.REFUNDED'
     ? String(evt?.resource?.id ?? '').trim()
     : '';
-  const disputeId = type === 'CUSTOMER.DISPUTE.CREATED'
+  const disputeId = type === 'CUSTOMER.DISPUTE.CREATED' || isDisputeResolution
     ? String(evt?.resource?.dispute_id ?? '').trim()
     : '';
   const reversalCaptureId = type === 'PAYMENT.CAPTURE.REVERSED'
@@ -483,20 +778,32 @@ async function processPayPalRevocationEventImpl(evt, {
   const hasSpecificKey = Boolean(refundId || disputeId || reversalCaptureId || directOrderId);
   const orderIds = new Set();
   if (directOrderId) orderIds.add(directOrderId);
-  if (!hasSpecificKey) {
-    for (const captureId of captureIds) {
-      try {
-        const found = useFile
-          ? orderIdForCaptureInFile(captureId, file)
-          : (pgClient ? await orderIdForCaptureInPostgres(pgClient, captureId) : null);
-        if (found) orderIds.add(found);
-      } catch {
-        // A failed lookup only removes that dedupe alias; the event still runs.
-      }
+  if (!hasSpecificKey && store) {
+    for (const orderId of await resolveOrderIds({ captureIds, directOrderId: null, store })) {
+      orderIds.add(orderId);
     }
   }
   const dedupeKey = payPalWebhookEventKey(evt, { captureIds, orderIds, directOrderId });
   const eventStore = dedupeKey ? await openWebhookEventStore({ env, client, queueFile }) : null;
+  // A resolution can arrive before its creation event. Do not revoke an order
+  // for a dispute that a seller-won resolution already settled.
+  if (eventStore && type === 'CUSTOMER.DISPUTE.CREATED' && disputeId) {
+    try {
+      const resolved = await eventStore.get(`dispute_resolved:${disputeId}`);
+      if (['RESTORED', 'NOT_REVOKED'].includes(String(resolved?.outcome ?? ''))) {
+        return {
+          applied: false,
+          reason: 'DISPUTE_ALREADY_RESOLVED',
+          orderIds: [],
+          event_type: type,
+          dispute_id: disputeId,
+          saved_outcome: resolved.outcome
+        };
+      }
+    } catch {
+      // A read failure must not stop a revocation.
+    }
+  }
   let eventClaim = null;
   if (eventStore && dedupeKey) {
     try {
@@ -526,14 +833,17 @@ async function processPayPalRevocationEventImpl(evt, {
   if (usePostgresTransaction) {
     try {
       await withPostgresTransaction(pgClient, async (connection) => {
-        const txRevocation = await revokeAccessForPayPalEvent(evt, {
+        const options = {
           env,
           client: connection,
           queueFile,
           now,
           atomic: true
-        });
-        if (txRevocation.reason === 'REVOKED') {
+        };
+        const txRevocation = isDisputeResolution
+          ? await restoreAccessForPayPalDispute(evt, options)
+          : await revokeAccessForPayPalEvent(evt, options);
+        if (txRevocation.reason === 'REVOKED' || txRevocation.reason === 'RESTORED') {
           const saved = await postgresWebhookEventStore(connection).complete(
             dedupeKey,
             eventClaim.owner,
@@ -557,7 +867,9 @@ async function processPayPalRevocationEventImpl(evt, {
   }
   if (!revocation) {
     try {
-      revocation = await revokeAccessForPayPalEvent(evt, { env, client, queueFile, now });
+      revocation = isDisputeResolution
+        ? await restoreAccessForPayPalDispute(evt, { env, client, queueFile, now })
+        : await revokeAccessForPayPalEvent(evt, { env, client, queueFile, now });
     } catch (err) {
       revocation = {
         applied: false,
@@ -569,31 +881,51 @@ async function processPayPalRevocationEventImpl(evt, {
   }
 
   const partialRefund = revocation.reason === 'PARTIAL_REFUND';
-  if (revocation.reason !== 'REVOKED' && !partialRefund) {
-    process.stderr.write(
-      `FINDING ACCESS_NOT_REVOKED [critical] A verified ${evt?.event_type ?? 'refund'} ` +
-      `could not revoke access (${revocation.reason})` +
-      `${revocation.capture_ids?.length ? ` for capture ${revocation.capture_ids.join(', ')}` : ''}. ` +
-      'Revoke the order by hand and check the fulfillment queue.\n'
-    );
-    try {
-      revocation.alert = await alertRevocationFailure(evt, revocation, { env, fetchImpl });
-    } catch (err) {
-      revocation.alert = {
-        ok: false,
-        reason: 'ALERT_FAILED',
-        error: String(err?.message ?? err).slice(0, 300)
-      };
-    }
-    if (revocation.alert.ok !== true) {
+  const restoreHandled = isDisputeResolution && [
+    'RESTORED',
+    'NOT_REVOKED',
+    'REFUND_REVOCATION_KEPT',
+    'DIFFERENT_DISPUTE',
+    'OTHER_DISPUTE_OPEN',
+    'ORDER_NOT_FOUND',
+    'NO_CAPTURE'
+  ].includes(revocation.reason);
+  if (!isDisputeResolution) {
+    if (revocation.reason !== 'REVOKED' && !partialRefund) {
       process.stderr.write(
-        `FINDING ACCESS_REVOCATION_ALERT_NOT_SENT [critical] Support was not emailed about the failed revocation ` +
-        `(${revocation.reason}): ${revocation.alert.reason ?? 'unknown'}.\n`
+        `FINDING ACCESS_NOT_REVOKED [critical] A verified ${evt?.event_type ?? 'refund'} ` +
+        `could not revoke access (${revocation.reason})` +
+        `${revocation.capture_ids?.length ? ` for capture ${revocation.capture_ids.join(', ')}` : ''}. ` +
+        'Revoke the order by hand and check the fulfillment queue.\n'
       );
+      try {
+        revocation.alert = await alertRevocationFailure(evt, revocation, { env, fetchImpl });
+      } catch (err) {
+        revocation.alert = {
+          ok: false,
+          reason: 'ALERT_FAILED',
+          error: String(err?.message ?? err).slice(0, 300)
+        };
+      }
+      if (revocation.alert.ok !== true) {
+        process.stderr.write(
+          `FINDING ACCESS_REVOCATION_ALERT_NOT_SENT [critical] Support was not emailed about the failed revocation ` +
+          `(${revocation.reason}): ${revocation.alert.reason ?? 'unknown'}.\n`
+        );
+      }
     }
+  } else if (!restoreHandled && revocation.reason !== 'DISPUTE_NOT_SELLER_FAVOUR') {
+    process.stderr.write(
+      `FINDING ACCESS_NOT_RESTORED [critical] A seller-favour PayPal dispute ${evt?.id ? `(${evt.id}) ` : ''}` +
+      `could not restore access (${revocation.reason})` +
+      `${revocation.capture_ids?.length ? ` for capture ${revocation.capture_ids.join(', ')}` : ''}. ` +
+      'Restore the order by hand and check the fulfillment queue.\n'
+    );
   }
 
-  const completed = revocation.reason === 'REVOKED' || partialRefund || revocation.alert?.ok === true;
+  const completed = isDisputeResolution
+    ? restoreHandled
+    : revocation.reason === 'REVOKED' || partialRefund || revocation.alert?.ok === true;
   if (eventClaim?.claimed && !savedInTransaction) {
     const owner = eventClaim.owner;
     if (completed) {

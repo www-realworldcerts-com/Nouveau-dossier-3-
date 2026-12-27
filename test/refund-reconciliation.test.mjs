@@ -293,6 +293,138 @@ test('reconciliation alerts support for a disputed order whose access is still l
   assert.match(sent[0].text, /dispute PP-D-LIVE \(status OPEN\)/);
 });
 
+test('a restored seller-won dispute is not reported as live access', () => {
+  const result = findRefundedOrdersWithLiveAccess({
+    references: [
+      {
+        kind: 'dispute',
+        dispute_id: 'PP-D-WON',
+        reference_id: 'CAP-WON',
+        dispute_status: 'RESOLVED',
+        dispute_outcome: 'RESOLVED_SELLER_FAVOUR',
+        dispute_open: false
+      },
+      {
+        kind: 'dispute',
+        dispute_id: 'PP-D-OTHER',
+        reference_id: 'CAP-OTHER',
+        dispute_status: 'RESOLVED',
+        dispute_outcome: 'RESOLVED_SELLER_FAVOUR',
+        dispute_open: false
+      }
+    ],
+    entries: [
+      {
+        order_id: 'ORD-WON',
+        capture_id: 'CAP-WON',
+        status: 'DELIVERED',
+        access_revoked: false,
+        access_restored: true,
+        dispute_id: 'PP-D-WON'
+      },
+      { order_id: 'ORD-OTHER', capture_id: 'CAP-OTHER', status: 'DELIVERED' }
+    ]
+  });
+  assert.deepEqual(result.live_access.map((row) => row.order_id), ['ORD-OTHER']);
+});
+
+test('reconciliation skips a restored seller-won dispute and clears its saved finding', async () => {
+  const queueFile = path.join(tempDir(), 'fulfillment_queue.log');
+  fs.writeFileSync(queueFile, JSON.stringify({
+    order_id: 'ORD-RESTORED',
+    capture_id: 'CAP-RESTORED',
+    status: 'DELIVERED',
+    access_revoked: false,
+    access_restored: true,
+    restored_by: 'paypal_webhook',
+    dispute_id: 'PP-D-RESTORED',
+    dispute_outcome: 'RESOLVED_SELLER_FAVOUR'
+  }) + '\n');
+  fs.writeFileSync(`${queueFile}.alerts.json`, JSON.stringify({
+    'order:ORD-RESTORED': {
+      last_event_at: '2026-12-20T09:00:00.000Z',
+      updated_at: '2026-12-20T09:05:00.000Z',
+      resolved_at: null,
+      order_id: 'ORD-RESTORED',
+      capture_id: 'CAP-RESTORED',
+      status: 'DELIVERED',
+      kind: 'dispute',
+      dispute_id: 'PP-D-RESTORED',
+      dispute_status: 'RESOLVED',
+      dispute_outcome: 'RESOLVED_SELLER_FAVOUR'
+    }
+  }));
+  const sent = [];
+  const report = await reconcileRefundedAccess({
+    paypal: fakePaypal({
+      disputes: [{
+        dispute_id: 'PP-D-RESTORED',
+        reference_id: 'CAP-RESTORED',
+        status: 'RESOLVED',
+        dispute_outcome: { outcome_code: 'RESOLVED_SELLER_FAVOUR' }
+      }]
+    }),
+    queueFile,
+    env: {
+      RESEND_API_KEY: 're_test',
+      REFUND_RECONCILIATION_MISSED_RUN_MS: String(10 * 365 * 86400000)
+    },
+    fetchImpl: async (url, init) => {
+      sent.push(JSON.parse(init.body));
+      return new Response(JSON.stringify({ id: 'email-unexpected' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      });
+    }
+  });
+  assert.equal(report.live_access_count, 0);
+  assert.equal(report.alert, null);
+  assert.equal(sent.length, 0);
+  const state = JSON.parse(fs.readFileSync(`${queueFile}.alerts.json`, 'utf8'));
+  assert.ok(state['order:ORD-RESTORED'].resolved_at, 'the old finding is marked resolved');
+});
+
+test('reconciliation alerts support for a stuck PROCESSING claim in the local file claim store', async () => {
+  const queueFile = path.join(tempDir(), 'fulfillment_queue.log');
+  fs.writeFileSync(queueFile, '');
+  const claimsDir = `${queueFile}.webhook-events.claims`;
+  fs.mkdirSync(claimsDir, { recursive: true });
+  fs.writeFileSync(path.join(claimsDir, 'stuck.claim'), JSON.stringify({
+    event_id: 'refund:REF-STUCK-FILE-1',
+    owner: 'owner-stuck',
+    claimed_at: '2026-12-22T09:30:00.000Z'
+  }));
+  fs.writeFileSync(path.join(claimsDir, 'fresh.claim'), JSON.stringify({
+    event_id: 'refund:REF-FRESH-FILE-1',
+    owner: 'owner-fresh',
+    claimed_at: '2026-12-22T09:55:00.000Z'
+  }));
+  const sent = [];
+  const report = await reconcileRefundedAccess({
+    paypal: fakePaypal({}),
+    queueFile,
+    env: {
+      RESEND_API_KEY: 're_test',
+      REFUND_RECONCILIATION_MISSED_RUN_MS: String(10 * 365 * 86400000)
+    },
+    now: new Date('2026-12-22T10:00:00.000Z'),
+    fetchImpl: async (url, init) => {
+      sent.push(JSON.parse(init.body));
+      return new Response(JSON.stringify({ id: `email-${sent.length}` }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      });
+    }
+  });
+  assert.equal(report.stuck_webhook_event_count, 1);
+  assert.equal(report.stuck_webhook_events[0].event_id, 'refund:REF-STUCK-FILE-1');
+  assert.equal(report.stuck_webhook_alert.ok, true);
+  assert.equal(sent.length, 1);
+  assert.match(sent[0].subject, /stuck in PROCESSING/);
+  assert.match(sent[0].text, /REF-STUCK-FILE-1/);
+  assert.doesNotMatch(sent[0].text, /REF-FRESH-FILE-1/);
+});
+
 test('reconciliation alerts support when a refund matches no fulfillment_queue row', async () => {
   const sent = [];
   const report = await reconcileRefundedAccess({
@@ -2152,6 +2284,7 @@ test('reconciliation revokes a confirmed refund in Postgres and confirms the row
       if (sql.startsWith('SELECT job, last_alert_at FROM refund_reconciliation_watchdog WHERE job LIKE')) return { rows: [] };
       if (sql.startsWith('SELECT fingerprint, last_event_at')) return { rows: [] };
       if (sql.startsWith('SELECT last_success_at, now() AS state_now FROM refund_reconciliation_runs')) return { rows: [] };
+      if (sql.startsWith('SELECT event_id, recorded_at, now() AS state_now FROM paypal_webhook_events')) return { rows: [] };
       throw new Error(`unexpected query: ${sql}`);
     }
   };
@@ -2200,6 +2333,7 @@ test('a disputed order with an unconfirmed queue write stays a live-access findi
       if (sql.startsWith('SELECT job, last_alert_at FROM refund_reconciliation_watchdog WHERE job LIKE')) return { rows: [] };
       if (sql.startsWith('SELECT fingerprint, last_event_at')) return { rows: [] };
       if (sql.startsWith('SELECT last_success_at, now() AS state_now FROM refund_reconciliation_runs')) return { rows: [] };
+      if (sql.startsWith('SELECT event_id, recorded_at, now() AS state_now FROM paypal_webhook_events')) return { rows: [] };
       throw new Error(`unexpected query: ${sql}`);
     }
   };
@@ -2283,6 +2417,7 @@ test('reconciliation creates a missing alert state table and throttles on the ne
       if (sql.startsWith('SELECT last_success_at, now() AS state_now FROM refund_reconciliation_runs')) return { rows: [] };
       if (sql.startsWith('INSERT INTO refund_reconciliation_runs')) return { rows: [] };
       if (sql.startsWith('DELETE FROM refund_reconciliation_watchdog')) return { rows: [] };
+      if (sql.startsWith('SELECT event_id, recorded_at, now() AS state_now FROM paypal_webhook_events')) return { rows: [] };
       throw new Error(`unexpected query: ${sql}`);
     }
   };
@@ -2346,6 +2481,7 @@ test('Postgres alert throttling requires the refund_reconciliation_state migrati
         createQuery = sql;
         throw new Error('permission denied for schema public');
       }
+      if (sql.startsWith('SELECT event_id, recorded_at, now() AS state_now FROM paypal_webhook_events')) return { rows: [] };
       throw new Error(`unexpected query: ${sql}`);
     }
   };
@@ -2417,6 +2553,7 @@ test('Postgres reminders use database time and stop when a finding is resolved',
       if (sql.startsWith('SELECT last_success_at, now() AS state_now FROM refund_reconciliation_runs')) return { rows: [] };
       if (sql.startsWith('INSERT INTO refund_reconciliation_runs')) return { rows: [] };
       if (sql.startsWith('DELETE FROM refund_reconciliation_watchdog')) return { rows: [] };
+      if (sql.startsWith('SELECT event_id, recorded_at, now() AS state_now FROM paypal_webhook_events')) return { rows: [] };
       throw new Error(`unexpected query: ${sql}`);
     }
   };
@@ -2519,6 +2656,7 @@ test('an unresolved Postgres finding reminds after it leaves the PayPal lookback
         row.resolved_at = new Date(dbNowMs).toISOString();
         return { rows: [{ fingerprint: params[0], resolved_at: row.resolved_at }] };
       }
+      if (sql.startsWith('SELECT event_id, recorded_at, now() AS state_now FROM paypal_webhook_events')) return { rows: [] };
       throw new Error(`unexpected query: ${sql}`);
     }
   };

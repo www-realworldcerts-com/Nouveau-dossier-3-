@@ -566,6 +566,59 @@ test('REFUNDED is terminal in both queue stores', async (t) => {
   assert.equal(await isOrderRevoked(orderId, { env: {}, queueFile }), true);
 });
 
+test('an explicit dispute-won restoration write is allowed in both queue stores', async (t) => {
+  const orderId = 'ORD-DISPUTE-RESTORE';
+  const { client } = await openMigratedDb(t);
+  const queue = createPostgresFulfillmentQueue({ client });
+  await queue.append({ order_id: orderId, capture_id: 'CAP-DISPUTE-RESTORE', status: 'DELIVERED' });
+  await queue.append({
+    order_id: orderId,
+    status: 'REFUNDED',
+    access_revoked: true,
+    reason: 'CUSTOMER.DISPUTE.CREATED',
+    dispute_id: 'PP-D-RESTORE',
+    previous_status: 'DELIVERED'
+  });
+  await queue.append({
+    order_id: orderId,
+    status: 'DELIVERED',
+    access_revoked: false,
+    access_restored: true,
+    restored_by: 'paypal_webhook',
+    reason: 'CUSTOMER.DISPUTE.RESOLVED',
+    dispute_id: 'PP-D-RESTORE'
+  });
+  assert.equal((await queue.latest(orderId)).status, 'DELIVERED');
+  assert.equal((await queue.latest(orderId)).access_restored, true);
+  assert.equal(await isOrderRevoked(orderId, { env, client }), false);
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'queue-restore-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const queueFile = path.join(dir, 'fulfillment_queue.log');
+  appendFulfillmentQueueEntry(queueFile, { order_id: orderId, status: 'DELIVERED' });
+  appendFulfillmentQueueEntry(queueFile, {
+    order_id: orderId,
+    status: 'REFUNDED',
+    access_revoked: true,
+    reason: 'CUSTOMER.DISPUTE.CREATED'
+  });
+  assert.equal(
+    appendFulfillmentQueueEntry(queueFile, {
+      order_id: orderId,
+      status: 'DELIVERED',
+      access_revoked: false,
+      access_restored: true,
+      reason: 'CUSTOMER.DISPUTE.RESOLVED'
+    }),
+    true,
+    'an explicit dispute-won restoration is written after REFUNDED'
+  );
+  const lastLine = JSON.parse(fs.readFileSync(queueFile, 'utf8').trim().split('\n').at(-1));
+  assert.equal(lastLine.status, 'DELIVERED');
+  assert.equal(lastLine.access_restored, true);
+  assert.equal(await isOrderRevoked(orderId, { env: {}, queueFile }), false);
+});
+
 test('the Postgres run lock works with a connection pool of size one', async (t) => {
   const { db, client } = await openMigratedDb(t);
   await insertQueueRow(db, {
@@ -1143,6 +1196,34 @@ test('Postgres dedupes different refund events without a refund ID by order', as
     "SELECT status FROM fulfillment_queue WHERE order_id = 'ORD-WH-PG-ORDER-KEY-1'"
   )).rows[0];
   assert.equal(row.status, 'REFUNDED');
+});
+
+test('Postgres reconciliation alerts support for a stuck PROCESSING webhook row', async (t) => {
+  const { db, client } = await openMigratedDb(t);
+  const { sent, fetchImpl } = emailCapture();
+  await db.query(
+    `INSERT INTO paypal_webhook_events (event_id, outcome, recorded_at)
+     VALUES ('refund:REF-STUCK-PG-1', 'PROCESSING', now() - interval '30 minutes')`
+  );
+  await db.query(
+    `INSERT INTO paypal_webhook_events (event_id, outcome, recorded_at)
+     VALUES ('refund:REF-FRESH-PG-1', 'PROCESSING', now() - interval '1 minute')`
+  );
+  await db.query(
+    `INSERT INTO paypal_webhook_events (event_id, outcome, recorded_at)
+     VALUES ('refund:REF-DONE-PG-1', 'REVOKED', now() - interval '30 minutes')`
+  );
+
+  const report = await reconcileRefundedAccess({ paypal: fakePaypal({}), env, client, fetchImpl });
+
+  assert.equal(report.stuck_webhook_event_count, 1);
+  assert.equal(report.stuck_webhook_events[0].event_id, 'refund:REF-STUCK-PG-1');
+  assert.equal(report.stuck_webhook_alert.ok, true);
+  assert.equal(sent.length, 1);
+  assert.match(sent[0].subject, /stuck in PROCESSING/);
+  assert.match(sent[0].text, /REF-STUCK-PG-1/);
+  assert.doesNotMatch(sent[0].text, /REF-FRESH-PG-1/);
+  assert.doesNotMatch(sent[0].text, /REF-DONE-PG-1/);
 });
 
 test('Postgres throttles scan failures per source and clears the alerts after a successful scan', async (t) => {

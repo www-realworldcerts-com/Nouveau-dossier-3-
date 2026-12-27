@@ -5,6 +5,7 @@ import test from 'node:test';
 
 import { PGlite } from '@electric-sql/pglite';
 import { setPostgresPoolFactory, resetPostgresRuntimeForTests } from '../src/data/postgres-store.mjs';
+import { isOrderRevoked } from '../src/financial/access-revocation.mjs';
 
 process.env.PAYPAL_WEBHOOK_ID = 'WH-TEST-123';
 process.env.PAYPAL_CLIENT_ID = 'test-client';
@@ -143,6 +144,102 @@ test('duplicate refund webhook through the route is deduped', async t => {
     assert.equal(second.statusCode, 200, second.body);
     const secondBody = JSON.parse(second.body);
     assert.equal(secondBody.deduped, true);
+});
+
+test('seller-won dispute through the route restores access and saves the outcome', async t => {
+    await insertQueueRow('ORDER-REPLAY-DISPUTE-1', 'CAP-REPLAY-DISPUTE-1');
+    const restoreFetch = installFetch({});
+    t.after(restoreFetch);
+
+    const created = await postWebhook({
+        id: 'WH-REPLAY-DISPUTE-CREATE-1',
+        event_type: 'CUSTOMER.DISPUTE.CREATED',
+        resource: {
+            dispute_id: 'PP-D-REPLAY-1',
+            disputed_transactions: [{ seller_transaction_id: 'CAP-REPLAY-DISPUTE-1' }]
+        }
+    });
+    assert.equal(created.statusCode, 200, created.body);
+    assert.equal(JSON.parse(created.body).accessRevocation.reason, 'REVOKED');
+    const revokedRow = (await db.query(
+        `SELECT status, payload FROM fulfillment_queue WHERE order_id = 'ORDER-REPLAY-DISPUTE-1'`
+    )).rows[0];
+    assert.equal(revokedRow.status, 'REFUNDED');
+    assert.equal(revokedRow.payload.access_revoked, true);
+    assert.equal(await isOrderRevoked('ORDER-REPLAY-DISPUTE-1'), true);
+
+    const resolved = await postWebhook({
+        id: 'WH-REPLAY-DISPUTE-RESOLVE-1',
+        event_type: 'CUSTOMER.DISPUTE.RESOLVED',
+        resource: {
+            dispute_id: 'PP-D-REPLAY-1',
+            status: 'RESOLVED',
+            dispute_outcome: { outcome_code: 'RESOLVED_SELLER_FAVOURS' },
+            disputed_transactions: [{ seller_transaction_id: 'CAP-REPLAY-DISPUTE-1' }]
+        }
+    });
+    assert.equal(resolved.statusCode, 200, resolved.body);
+    const resolvedBody = JSON.parse(resolved.body);
+    assert.equal(resolvedBody.accessRevocation.applied, true);
+    assert.equal(resolvedBody.accessRevocation.reason, 'RESTORED');
+    assert.deepEqual(resolvedBody.accessRevocation.orderIds, ['ORDER-REPLAY-DISPUTE-1']);
+
+    const queueRow = (await db.query(
+        `SELECT status, payload FROM fulfillment_queue WHERE order_id = 'ORDER-REPLAY-DISPUTE-1'`
+    )).rows[0];
+    assert.equal(queueRow.status, 'DELIVERED');
+    assert.equal(queueRow.payload.access_restored, true);
+    assert.equal(queueRow.payload.access_revoked, false);
+    assert.equal(await isOrderRevoked('ORDER-REPLAY-DISPUTE-1'), false);
+    const saved = (await db.query(
+        `SELECT outcome FROM paypal_webhook_events WHERE event_id = 'dispute_resolved:PP-D-REPLAY-1'`
+    )).rows[0];
+    assert.equal(saved.outcome, 'RESTORED');
+
+    const second = await postWebhook({
+        id: 'WH-REPLAY-DISPUTE-RESOLVE-2',
+        event_type: 'CUSTOMER.DISPUTE.RESOLVED',
+        resource: {
+            dispute_id: 'PP-D-REPLAY-1',
+            status: 'RESOLVED',
+            dispute_outcome: { outcome_code: 'RESOLVED_SELLER_FAVOURS' },
+            disputed_transactions: [{ seller_transaction_id: 'CAP-REPLAY-DISPUTE-1' }]
+        }
+    });
+    assert.equal(JSON.parse(second.body).accessRevocation.deduped, true);
+});
+
+test('late dispute creation after a seller-won resolution does not revoke access', async t => {
+    await insertQueueRow('ORDER-REPLAY-EARLY-1', 'CAP-REPLAY-EARLY-1');
+    const restoreFetch = installFetch({});
+    t.after(restoreFetch);
+
+    const resolved = await postWebhook({
+        id: 'WH-REPLAY-EARLY-RESOLVE-1',
+        event_type: 'CUSTOMER.DISPUTE.RESOLVED',
+        resource: {
+            dispute_id: 'PP-D-REPLAY-EARLY-1',
+            status: 'RESOLVED',
+            dispute_outcome: { outcome_code: 'RESOLVED_SELLER_FAVOUR' },
+            disputed_transactions: [{ seller_transaction_id: 'CAP-REPLAY-EARLY-1' }]
+        }
+    });
+    assert.equal(resolved.statusCode, 200, resolved.body);
+    assert.equal(JSON.parse(resolved.body).accessRevocation.reason, 'NOT_REVOKED');
+
+    const created = await postWebhook({
+        id: 'WH-REPLAY-EARLY-CREATE-1',
+        event_type: 'CUSTOMER.DISPUTE.CREATED',
+        resource: {
+            dispute_id: 'PP-D-REPLAY-EARLY-1',
+            disputed_transactions: [{ seller_transaction_id: 'CAP-REPLAY-EARLY-1' }]
+        }
+    });
+    assert.equal(created.statusCode, 200, created.body);
+    const createdBody = JSON.parse(created.body);
+    assert.equal(createdBody.accessRevocation.applied, false);
+    assert.equal(createdBody.accessRevocation.reason, 'DISPUTE_ALREADY_RESOLVED');
+    assert.equal(await isOrderRevoked('ORDER-REPLAY-EARLY-1'), false);
 });
 
 test('failed support alert through the route is retried after release', async t => {

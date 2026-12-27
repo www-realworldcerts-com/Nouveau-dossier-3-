@@ -13,7 +13,11 @@ import {
 } from '../real/fulfillment/PostgresFulfillmentQueue.mjs';
 import { readFulfillmentQueue } from '../real/fulfillment/paypal-reconciliation.mjs';
 import { DEFAULT_SUPPORT_EMAIL, sendResendEmail } from './fulfillment-service.mjs';
-import { isRevokedRecord } from './access-revocation.mjs';
+import {
+  isRevokedRecord,
+  isSellerFavourOutcome,
+  listStuckPayPalWebhookEvents
+} from './access-revocation.mjs';
 
 /**
  * Compare PayPal refunds and disputes with the fulfillment queue. A refunded
@@ -221,6 +225,15 @@ function findingDetails(finding) {
 
 function queueEntryStatus(entry) {
   return String(entry?.status ?? '').trim().toUpperCase() || null;
+}
+
+/** True when a queue row or finding belongs to a dispute restored after a seller win. */
+function isRestoredSellerWonDispute(entry, finding) {
+  if (entry?.access_restored !== true) return false;
+  if (finding?.kind !== 'dispute' || !isSellerFavourOutcome(finding.dispute_outcome)) return false;
+  const rowDisputeId = String(entry.dispute_id ?? '').trim();
+  const findingDisputeId = String(finding.dispute_id ?? '').trim();
+  return !rowDisputeId || !findingDisputeId || rowDisputeId === findingDisputeId;
 }
 
 function fileAlertStateStore(file) {
@@ -852,6 +865,8 @@ export function findRefundedOrdersWithLiveAccess({ references = [], entries = []
       revokedOrders.add(orderId);
       continue;
     }
+    // Access restored after a seller-won dispute is live on purpose.
+    if (isRestoredSellerWonDispute(entry, reference)) continue;
     addReference(`order:${orderId}`, { orderId, referenceId: null, entry }, reference);
   }
 
@@ -1181,6 +1196,20 @@ async function maybeSendScanFailureAlert(errors, { env, fetchImpl, store, at, lo
   return result;
 }
 
+async function sendStuckWebhookAlert(events, { env = process.env, fetchImpl = globalThis.fetch } = {}) {
+  const count = events.length;
+  const subject = `ACTION REQUIRED: ${count} PayPal webhook event${count === 1 ? '' : 's'} stuck in PROCESSING`;
+  const lines = events.map((item) => `- ${item.event_id} (claimed at ${item.recorded_at})`);
+  const text = [
+    `The scheduled PayPal reconciliation found ${count} webhook claim${count === 1 ? '' : 's'} that stayed in PROCESSING longer than the stuck threshold.`,
+    ...lines,
+    'A PROCESSING row blocks PayPal retries for that event. Check the webhook logs for the event IDs above. If no live request owns a row, delete or release it so a retry can act, then replay the PayPal webhook. See docs/PAYPAL_WEBHOOK_CLAIMS_RUNBOOK.md.'
+  ].join('\n\n');
+  const to = supportAddress(env);
+  const result = await sendRefundAlertEmail({ to, subject, text }, { env, fetchImpl });
+  return { to, ...result };
+}
+
 async function sendLiveAccessAlert(orders, { env = process.env, fetchImpl = globalThis.fetch, reminder = false, anchor = null } = {}) {
   const count = orders.length;
   const prefix = reminder ? 'ACTION REQUIRED (REMINDER)' : 'ACTION REQUIRED';
@@ -1370,7 +1399,8 @@ function persistedLiveAccessFindings({ state = {}, entries = [], current = [], f
     }
     if (!finding) continue;
     const queueRefunded = queueRow && isRefundedStatus(queueRow.status);
-    if (queueRefunded || fixed.has(fingerprint)) {
+    const queueRestored = queueRow && isRestoredSellerWonDispute(queueRow, finding);
+    if (queueRefunded || queueRestored || fixed.has(fingerprint)) {
       if (!stored.resolved_at) autoResolve.push(fingerprint);
       continue;
     }
@@ -1599,6 +1629,24 @@ export async function reconcileRefundedAccess({
       await alertStateStore.updateDetails(refundUpdates);
     }
 
+    let stuckWebhookEvents = [];
+    try {
+      stuckWebhookEvents = await listStuckPayPalWebhookEvents({
+        env,
+        client: client ? connectionScopedClient(client) : null,
+        queueFile,
+        now: clockAt
+      });
+    } catch (error) {
+      process.stderr.write(
+        `FINDING PAYPAL_WEBHOOK_STUCK_CHECK_FAILED [warning] Could not read stuck PayPal webhook claims: ` +
+        `${error?.message ?? error}.\n`
+      );
+    }
+    const stuckWebhookAlert = alertSupport && stuckWebhookEvents.length
+      ? await sendStuckWebhookAlert(stuckWebhookEvents, { env, fetchImpl })
+      : null;
+
     const runHealth = assessRunHealth({
       lastSuccessAt: alertState?.lastSuccessAt || null,
       at: clockAt,
@@ -1664,6 +1712,9 @@ export async function reconcileRefundedAccess({
       auto_revoke_failures: autoRevokeFailures,
       alert,
       scan_error_alert: scanErrorAlert,
+      stuck_webhook_event_count: stuckWebhookEvents.length,
+      stuck_webhook_events: stuckWebhookEvents,
+      stuck_webhook_alert: stuckWebhookAlert,
       run_health: runHealth,
       errors: loaded.errors
     };
@@ -1689,6 +1740,9 @@ export async function reconcileRefundedAccess({
         auto_revoke_failures: [],
         alert: null,
         scan_error_alert: null,
+        stuck_webhook_event_count: 0,
+        stuck_webhook_events: [],
+        stuck_webhook_alert: null,
         run_health: null,
         errors: []
       };

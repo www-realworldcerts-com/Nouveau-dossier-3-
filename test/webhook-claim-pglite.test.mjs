@@ -5,10 +5,50 @@ import path from 'node:path';
 import { Readable } from 'node:stream';
 import test from 'node:test';
 
-import { PGlite } from '@electric-sql/pglite';
-import { setPostgresPoolFactory, resetPostgresRuntimeForTests } from '../src/data/postgres-store.mjs';
-import { processPayPalRevocationEvent, isOrderRevoked } from '../src/financial/access-revocation.mjs';
-import { reconcileRefundedAccess } from '../src/financial/refund-reconciliation.mjs';
+const useRealPostgres = Boolean(process.env.DATABASE_URL && !/pglite/i.test(process.env.DATABASE_URL));
+
+let PGlite, setPostgresPoolFactory, resetPostgresRuntimeForTests, getPostgresClient;
+let db;
+let pool;
+
+if (useRealPostgres) {
+  ({ setPostgresPoolFactory, resetPostgresRuntimeForTests } = await import('../src/data/postgres-store.mjs'));
+  ({ getPostgresClient } = await import('../src/data/postgres-store.mjs'));
+  const realClient = await getPostgresClient();
+  pool = {
+    async query(text, params = []) { return realClient.query(text, params); },
+    async connect() {
+      const c = await realClient.connect();
+      return { async query(t, p) { return c.query(t, p); }, release() { c.release(); } };
+    }
+  };
+  setPostgresPoolFactory(() => pool);
+  resetPostgresRuntimeForTests();
+  db = { query: (t, p) => realClient.query(t, p) };
+} else {
+  ({ PGlite } = await import('@electric-sql/pglite'));
+  ({ setPostgresPoolFactory, resetPostgresRuntimeForTests } = await import('../src/data/postgres-store.mjs'));
+  process.env.DATABASE_URL = 'postgres://pglite-claim/test';
+  db = new PGlite();
+  const MIGRATIONS_DIR = new URL('../db/migrations/', import.meta.url);
+  const migrations = fs.readdirSync(MIGRATIONS_DIR)
+    .filter((name) => /^\d+_.*\.up\.sql$/.test(name))
+    .sort();
+  for (const name of migrations) {
+    await db.exec(fs.readFileSync(new URL(name, MIGRATIONS_DIR), 'utf8'));
+  }
+  pool = {
+    async query(text, params = []) { return db.query(text, params); },
+    async connect() {
+      return {
+        async query(text, params = []) { return db.query(text, params); },
+        release() {}
+      };
+    }
+  };
+  setPostgresPoolFactory(() => pool);
+  resetPostgresRuntimeForTests();
+}
 
 process.env.PAYPAL_WEBHOOK_ID = 'WH-TEST-123';
 process.env.PAYPAL_CLIENT_ID = 'test-client';
@@ -19,37 +59,19 @@ process.env.FULFILLMENT_ACCESS_SECRET = 'pglite-claim-secret';
 process.env.RESEND_API_KEY = 're_test_pglite';
 process.env.FULFILLMENT_SUPPORT_EMAIL = 'support@realworldcerts.com';
 process.env.FULFILLMENT_FROM_EMAIL = 'billing@realworldcerts.com';
-process.env.DATABASE_URL = 'postgres://pglite-claim/test';
 process.env.PAYPAL_WEBHOOK_STUCK_PROCESSING_MS = '1';
-
-const db = new PGlite();
-const MIGRATIONS_DIR = new URL('../db/migrations/', import.meta.url);
-const migrations = fs.readdirSync(MIGRATIONS_DIR)
-  .filter((name) => /^\d+_.*\.up\.sql$/.test(name))
-  .sort();
-for (const name of migrations) {
-  await db.exec(fs.readFileSync(new URL(name, MIGRATIONS_DIR), 'utf8'));
-}
-
-const pool = {
-  async query(text, params = []) { return db.query(text, params); },
-  async connect() {
-    return {
-      async query(text, params = []) { return db.query(text, params); },
-      release() {}
-    };
-  }
-};
-setPostgresPoolFactory(() => pool);
-resetPostgresRuntimeForTests();
+if (!process.env.DATABASE_URL) process.env.DATABASE_URL = 'postgres://pglite-claim/test';
 
 delete process.env.FULFILLMENT_QUEUE_FILE;
 
 test.after(async () => {
   setPostgresPoolFactory();
   resetPostgresRuntimeForTests();
-  await db.close();
+  if (db && typeof db.close === 'function') await db.close();
 });
+
+const { processPayPalRevocationEvent, isOrderRevoked } = await import('../src/financial/access-revocation.mjs');
+const { reconcileRefundedAccess } = await import('../src/financial/refund-reconciliation.mjs');
 
 async function insertQueueRow(orderId, captureId) {
   const payload = { order_id: orderId, capture_id: captureId, status: 'DELIVERED', timestamp: '2026-12-26T00:00:00.000Z' };
@@ -98,7 +120,6 @@ function fakePaypal({ refunds = [], disputes = [] } = {}) {
 test('a real Postgres claim is reclaimed after expiry and the event is processed', async () => {
   await insertQueueRow('ORDER-PG-RECLAIM-1', 'CAP-PG-RECLAIM-1');
 
-  // Stale PROCESSING claim row with an old recorded_at.
   await db.query(
     `INSERT INTO paypal_webhook_events (event_id, outcome, claim_owner, recorded_at)
      VALUES ('refund:REF-PG-RECLAIM-1', 'PROCESSING', 'old-owner', now() - interval '30 minutes')`
@@ -169,7 +190,6 @@ test('a real Postgres claim completes and a repeat is deduped', async () => {
 test('a real Postgres claim is released on failure and a retry can act', async (t) => {
   await insertQueueRow('ORDER-PG-RELEASE-1', 'CAP-PG-RELEASE-1');
 
-  // Make fulfillment_queue writes fail while reads and claim writes succeed.
   const originalQuery = db.query.bind(db);
   t.after(() => { db.query = originalQuery; pool.query = originalQuery; });
   const fetchImpl = async (url, init) => {
@@ -208,13 +228,11 @@ test('a real Postgres claim is released on failure and a retry can act', async (
   assert.equal(first.reason, 'QUEUE_WRITE_FAILED');
   assert.equal(first.alert.ok, true);
 
-  // Claim row should have been released (no saved outcome).
   const released = await db.query(
     "SELECT event_id FROM paypal_webhook_events WHERE event_id = 'refund:REF-PG-RELEASE-1'"
   );
   assert.equal(released.rows.length, 0, 'the failed claim is released');
 
-  // Restore query and retry with a new event id (same refund id) -> should act.
   db.query = originalQuery;
   pool.query = originalQuery;
   pool.connect = async () => ({
@@ -230,7 +248,6 @@ test('a real Postgres claim is released on failure and a retry can act', async (
 test('reconciliation reopens a seller-won finding through real Postgres SQL', async () => {
   await insertQueueRow('ORD-CHANGED-WON-PG', 'CAP-CHANGED-WON-PG');
 
-  // Saved seller-won outcome that no longer settles the dispute.
   await db.query(
     `INSERT INTO paypal_webhook_events (event_id, outcome, recorded_at)
      VALUES ('dispute_resolved:PP-D-CHANGED-WON-PG', 'REFUND_REVOCATION_KEPT', now())`

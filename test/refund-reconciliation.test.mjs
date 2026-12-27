@@ -426,6 +426,32 @@ test('reconciliation alerts support for a stuck PROCESSING claim in the local fi
   assert.doesNotMatch(sent[0].text, /REF-FRESH-FILE-1/);
 });
 
+test('reconciliation reclaims an expired file PROCESSING claim', async () => {
+  const queueFile = path.join(tempDir(), 'fulfillment_queue.log');
+  fs.writeFileSync(queueFile, '');
+  const claimsDir = `${queueFile}.webhook-events.claims`;
+  fs.mkdirSync(claimsDir, { recursive: true });
+  const claimFile = path.join(claimsDir, 'expired.claim');
+  fs.writeFileSync(claimFile, JSON.stringify({
+    event_id: 'refund:REF-RECLAIM-FILE-1',
+    owner: 'owner-expired',
+    claimed_at: '2026-12-22T09:00:00.000Z'
+  }));
+  const report = await reconcileRefundedAccess({
+    paypal: fakePaypal({}),
+    queueFile,
+    env: {
+      PAYPAL_WEBHOOK_STUCK_PROCESSING_MS: '60000',
+      REFUND_RECONCILIATION_MISSED_RUN_MS: String(10 * 365 * 86400000)
+    },
+    now: new Date('2026-12-22T10:00:00.000Z'),
+    fetchImpl: async () => new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } })
+  });
+  assert.equal(report.reclaimed_webhook_event_count, 1);
+  assert.equal(report.reclaimed_webhook_events[0].event_id, 'refund:REF-RECLAIM-FILE-1');
+  assert.equal(fs.existsSync(claimFile), false);
+});
+
 test('reconciliation throttles a repeated stuck PROCESSING webhook alert', async () => {
   const queueFile = path.join(tempDir(), 'fulfillment_queue.log');
   fs.writeFileSync(queueFile, '');
@@ -455,6 +481,13 @@ test('reconciliation throttles a repeated stuck PROCESSING webhook alert', async
     now: new Date('2026-12-22T10:00:00.000Z'),
     fetchImpl
   });
+  // The first run reclaims the expired claim; recreate it so the second run
+  // still sees a stuck claim and exercises alert throttling.
+  fs.writeFileSync(path.join(claimsDir, 'stuck.claim'), JSON.stringify({
+    event_id: 'refund:REF-STUCK-FILE-2',
+    owner: 'owner-stuck',
+    claimed_at: '2026-12-22T09:30:00.000Z'
+  }));
   const second = await reconcileRefundedAccess({
     paypal: fakePaypal({}),
     queueFile,

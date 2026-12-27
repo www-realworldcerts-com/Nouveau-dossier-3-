@@ -1226,6 +1226,22 @@ test('Postgres reconciliation alerts support for a stuck PROCESSING webhook row'
   assert.doesNotMatch(sent[0].text, /REF-DONE-PG-1/);
 });
 
+test('Postgres reconciliation reclaims an expired PROCESSING webhook row', async (t) => {
+  const { db, client } = await openMigratedDb(t);
+  await db.query(
+    `INSERT INTO paypal_webhook_events (event_id, outcome, recorded_at)
+     VALUES ('refund:REF-RECLAIM-PG-1', 'PROCESSING', now() - interval '30 minutes')`
+  );
+  const { fetchImpl } = emailCapture();
+  const report = await reconcileRefundedAccess({ paypal: fakePaypal({}), env, client, fetchImpl });
+  assert.equal(report.reclaimed_webhook_event_count, 1);
+  assert.equal(report.reclaimed_webhook_events[0].event_id, 'refund:REF-RECLAIM-PG-1');
+  const remaining = await db.query(
+    "SELECT count(*)::int AS n FROM paypal_webhook_events WHERE event_id = 'refund:REF-RECLAIM-PG-1'"
+  );
+  assert.equal(remaining.rows[0].n, 0);
+});
+
 test('Postgres throttles scan failures per source and clears the alerts after a successful scan', async (t) => {
   const { db, client } = await openMigratedDb(t);
   const { sent, fetchImpl } = emailCapture();

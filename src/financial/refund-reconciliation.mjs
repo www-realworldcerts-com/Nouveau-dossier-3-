@@ -18,7 +18,8 @@ import {
   getSavedWebhookEventOutcome,
   isRevokedRecord,
   isSellerFavourOutcome,
-  listStuckPayPalWebhookEvents
+  listStuckPayPalWebhookEvents,
+  reclaimExpiredPayPalWebhookClaims
 } from './access-revocation.mjs';
 
 /**
@@ -1779,6 +1780,21 @@ export async function reconcileRefundedAccess({
       })
       : null;
 
+    let reclaimedWebhookEvents = [];
+    try {
+      reclaimedWebhookEvents = await reclaimExpiredPayPalWebhookClaims({
+        env,
+        client: client ? connectionScopedClient(client) : null,
+        queueFile,
+        now: clockAt
+      });
+    } catch (error) {
+      process.stderr.write(
+        `FINDING PAYPAL_WEBHOOK_RECLAIM_FAILED [warning] Could not reclaim expired PayPal webhook claims: ` +
+        `${error?.message ?? error}.\n`
+      );
+    }
+
     const runHealth = assessRunHealth({
       lastSuccessAt: alertState?.lastSuccessAt || null,
       at: clockAt,
@@ -1847,6 +1863,8 @@ export async function reconcileRefundedAccess({
       stuck_webhook_event_count: stuckWebhookEvents.length,
       stuck_webhook_events: stuckWebhookEvents,
       stuck_webhook_alert: stuckWebhookAlert,
+      reclaimed_webhook_event_count: reclaimedWebhookEvents.length,
+      reclaimed_webhook_events: reclaimedWebhookEvents,
       run_health: runHealth,
       errors: loaded.errors
     };
@@ -1875,6 +1893,8 @@ export async function reconcileRefundedAccess({
         stuck_webhook_event_count: 0,
         stuck_webhook_events: [],
         stuck_webhook_alert: null,
+        reclaimed_webhook_event_count: 0,
+        reclaimed_webhook_events: [],
         run_health: null,
         errors: []
       };

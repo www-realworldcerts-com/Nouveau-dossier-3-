@@ -82,6 +82,10 @@ lists each event ID and its claim time. The report includes
 `stuck_webhook_alert`. With `--no-alert`, the report still lists stuck claims
 but sends no email.
 
+The job also reclaims expired `PROCESSING` claims older than the lease, so a
+retry can act without manual cleanup. The report includes
+`reclaimed_webhook_event_count` and `reclaimed_webhook_events`.
+
 ## Recover a stuck row
 
 A stuck claim blocks retries for its event ID. First check the webhook logs to

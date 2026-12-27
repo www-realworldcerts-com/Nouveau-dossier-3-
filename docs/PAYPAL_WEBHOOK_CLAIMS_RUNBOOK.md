@@ -9,6 +9,11 @@ Dedupe keys live in the Postgres table `paypal_webhook_events`. This store is
 used on Vercel and locally when `DATABASE_URL` is set. Run `npm run db:migrate`
 before using it. Migration 010 creates the table.
 
+When `DATABASE_URL` is not set, the local file store uses the same claim API
+and behavior. It keeps claims and saved outcomes beside the fulfillment queue
+file. Both stores block a repeat claim while a row or claim exists, and both
+save or release the claim in the same way.
+
 ## Dedupe lifecycle
 
 1. A verified webhook inserts a dedupe key before revocation or alert.

@@ -1660,7 +1660,7 @@ function buildEventData(cfg, evt) {
 async function writeEventToBase44(base44, cfg, evt) {
   const data = buildEventData(cfg, evt);
   const entity = base44.asServiceRole.entities[cfg.eventEntity];
-  return entity.create(data);
+  return withTimeout(entity.create(data), BASE44_CALL_TIMEOUT_MS, "Base44 event write");
 }
 
 async function writeEventToBase44Idempotent(base44, cfg, evt) {
@@ -1670,18 +1670,37 @@ async function writeEventToBase44Idempotent(base44, cfg, evt) {
 
   if (!eventId) return entity.create(data);
 
-  const existing = await entity.filter({ [cfg.fieldMap.eventId]: eventId }, "-created_date", 1, 0);
+  const existing = await withTimeout(
+    entity.filter({ [cfg.fieldMap.eventId]: eventId }, "-created_date", 1, 0),
+    BASE44_CALL_TIMEOUT_MS,
+    "Base44 event lookup"
+  );
   if (Array.isArray(existing) && existing[0]?.id) return { id: existing[0].id, deduped: true };
 
   try {
-    return await entity.create(data);
+    return await withTimeout(entity.create(data), BASE44_CALL_TIMEOUT_MS, "Base44 event write");
   } catch (err) {
-    const raced = await entity
-      .filter({ [cfg.fieldMap.eventId]: eventId }, "-created_date", 1, 0)
-      .catch(() => null);
+    const raced = await withTimeout(
+      entity.filter({ [cfg.fieldMap.eventId]: eventId }, "-created_date", 1, 0),
+      BASE44_CALL_TIMEOUT_MS,
+      "Base44 event lookup"
+    ).catch(() => null);
     if (Array.isArray(raced) && raced[0]?.id) return { id: raced[0].id, deduped: true };
     throw err;
   }
+}
+
+const BASE44_CALL_TIMEOUT_MS = 10000;
+
+function withTimeout(promise, ms, label) {
+  let timer;
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+      timer.unref?.();
+    })
+  ]).finally(() => clearTimeout(timer));
 }
 
 async function writeMetricToBase44(base44, evt, { kind, ok, summaryExtra = null }) {
@@ -1694,7 +1713,7 @@ async function writeMetricToBase44(base44, evt, { kind, ok, summaryExtra = null 
     [map.ok]: ok,
     [map.summary]: buildSummary(evt, summaryExtra)
   };
-  return entity.create(data);
+  return withTimeout(entity.create(data), BASE44_CALL_TIMEOUT_MS, "Base44 metric write");
 }
 
 let lastWebhookAlertAt = 0;
@@ -2679,9 +2698,13 @@ if (args.check === true || args["config-check"] === true) {
         await writeMetricToBase44(base44, evt, { kind: "revenue_create_started", ok: true });
       }
       try {
-        const createdRevenue = await createBase44RevenueEventIdempotent(base44, revenueCfg, revenueEvent, {
-          dryRun: false
-        });
+        const createdRevenue = await withTimeout(
+          createBase44RevenueEventIdempotent(base44, revenueCfg, revenueEvent, {
+            dryRun: false
+          }),
+          BASE44_CALL_TIMEOUT_MS,
+          "Base44 revenue write"
+        );
         revenueCreatedId = createdRevenue?.id ?? null;
         revenueDeduped = createdRevenue?.deduped === true;
         if (wantMetrics && base44) {
@@ -2732,7 +2755,11 @@ if (args.check === true || args["config-check"] === true) {
       for (const reversalResult of paypalReversals.results) {
         let base44Reversal = null;
         try {
-          base44Reversal = await createBase44RevenueReversal(base44, revenueCfg, reversalResult.reversal);
+          base44Reversal = await withTimeout(
+            createBase44RevenueReversal(base44, revenueCfg, reversalResult.reversal),
+            BASE44_CALL_TIMEOUT_MS,
+            "Base44 revenue reversal write"
+          );
         } catch (err) {
           base44Reversal = {
             applied: false,
@@ -2772,7 +2799,11 @@ if (args.check === true || args["config-check"] === true) {
     if (base44) {
       // A reversal persisted by an earlier notification may now find its
       // capture. Applying it here keeps the next settlement from paying gross.
-      await retryOpenUnmatchedReversals({ base44, revenueCfg }).catch(() => null);
+      await withTimeout(
+        retryOpenUnmatchedReversals({ base44, revenueCfg }),
+        BASE44_CALL_TIMEOUT_MS,
+        "Base44 unmatched reversal retry"
+      ).catch(() => null);
     }
 
     let payoutStatusResult = null;
@@ -2781,7 +2812,11 @@ if (args.check === true || args["config-check"] === true) {
         await writeMetricToBase44(base44, evt, { kind: "payout_status_update_started", ok: true });
       }
       try {
-        payoutStatusResult = await applyPayoutItemUpdate(base44, payoutUpdate);
+        payoutStatusResult = await withTimeout(
+          applyPayoutItemUpdate(base44, payoutUpdate),
+          BASE44_CALL_TIMEOUT_MS,
+          "Base44 payout status write"
+        );
         if (wantMetrics) {
           await writeMetricToBase44(base44, evt, {
             kind: payoutStatusResult?.updated ? "payout_status_update_succeeded" : "payout_status_update_skipped",
@@ -2831,7 +2866,11 @@ if (args.check === true || args["config-check"] === true) {
         await writeMetricToBase44(base44, evt, { kind: "payout_batch_status_update_started", ok: true });
       }
       try {
-        payoutBatchStatusResult = await applyPayoutBatchUpdate(base44, payoutBatchUpdate);
+        payoutBatchStatusResult = await withTimeout(
+          applyPayoutBatchUpdate(base44, payoutBatchUpdate),
+          BASE44_CALL_TIMEOUT_MS,
+          "Base44 payout batch status write"
+        );
         if (wantMetrics) {
           await writeMetricToBase44(base44, evt, {
             kind: payoutBatchStatusResult?.updated ? "payout_batch_status_update_succeeded" : "payout_batch_status_update_skipped",

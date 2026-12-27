@@ -109,7 +109,9 @@ test('a verified PayPal refund webhook revokes the buyer access link', async () 
   fs.writeFileSync(queueFile, JSON.stringify({
     order_id: 'ORDER-WH-REFUND-1',
     capture_id: 'CAP-WH-REFUND-1',
-    status: 'DELIVERED'
+    status: 'DELIVERED',
+    amount: 19.00,
+    currency: 'USD'
   }) + '\n');
   assert.equal(await isOrderRevoked('ORDER-WH-REFUND-1', { env: {}, queueFile }), false);
 
@@ -140,6 +142,45 @@ test('a verified PayPal refund webhook revokes the buyer access link', async () 
     const access = await getAccess('ORDER-WH-REFUND-1');
     assert.equal(access.statusCode, 410);
     assert.match(access.body, /refunded/i);
+  } finally {
+    restoreFetch();
+  }
+});
+
+test('a partial PayPal refund does not revoke the buyer access link', async () => {
+  fs.appendFileSync(queueFile, JSON.stringify({
+    order_id: 'ORDER-WH-PARTIAL-1',
+    capture_id: 'CAP-WH-PARTIAL-1',
+    status: 'DELIVERED',
+    amount: 19.00,
+    currency: 'USD'
+  }) + '\n');
+
+  const sentEmails = [];
+  const restoreFetch = fakePayPal({ sentEmails });
+  try {
+    const res = await postWebhook({
+      id: 'WH-REFUND-PARTIAL-1',
+      event_type: 'PAYMENT.CAPTURE.REFUNDED',
+      create_time: '2026-12-21T10:30:00.000Z',
+      resource: {
+        id: 'REFUND-WH-PARTIAL-1',
+        status: 'COMPLETED',
+        amount: { value: '5.00', currency_code: 'USD' },
+        links: [
+          { rel: 'self', href: 'https://api.paypal.com/v2/payments/refunds/REFUND-WH-PARTIAL-1' },
+          { rel: 'up', href: 'https://api.paypal.com/v2/payments/captures/CAP-WH-PARTIAL-1' }
+        ]
+      }
+    });
+
+    assert.equal(res.statusCode, 200, res.body);
+    const payload = JSON.parse(res.body);
+    assert.equal(payload.accessRevocation.applied, false);
+    assert.equal(payload.accessRevocation.reason, 'PARTIAL_REFUND');
+    assert.deepEqual(payload.accessRevocation.partial_order_ids, ['ORDER-WH-PARTIAL-1']);
+    assert.equal(await isOrderRevoked('ORDER-WH-PARTIAL-1', { env: {}, queueFile }), false);
+    assert.equal(sentEmails.length, 0);
   } finally {
     restoreFetch();
   }

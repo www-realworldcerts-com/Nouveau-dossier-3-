@@ -1,3 +1,16 @@
+const ALERT_TIMEOUT_MS = 10000;
+
+function withTimeout(promise, ms, label) {
+  let timer;
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+      timer.unref?.();
+    })
+  ]).finally(() => clearTimeout(timer));
+}
+
 export async function maybeSendAlert(base44, { subject, body }) {
   const enabled = (process.env.BASE44_ENABLE_ALERTS ?? "false").toLowerCase() === "true";
   if (!enabled) return { sent: false };
@@ -12,12 +25,16 @@ export async function maybeSendAlert(base44, { subject, body }) {
     throw new Error("Base44 SendEmail integration not available on this client");
   }
 
-  const result = await integrations.Core.SendEmail({
-    to,
-    subject,
-    body,
-    ...(fromName ? { from_name: fromName } : {})
-  });
+  const result = await withTimeout(
+    integrations.Core.SendEmail({
+      to,
+      subject,
+      body,
+      ...(fromName ? { from_name: fromName } : {})
+    }),
+    ALERT_TIMEOUT_MS,
+    "Base44 alert email"
+  );
 
   return { sent: true, result };
 }

@@ -823,6 +823,61 @@ test('Postgres saves a PayPal webhook event ID and skips a repeated refund webho
   assert.equal(row.payload.revoked_at, '2026-12-22T10:00:00.000Z', 'a repeated webhook does not write a second revocation');
 });
 
+test('Postgres rolls back the REFUNDED queue write when saving the event outcome fails', async (t) => {
+  const { db, client: baseClient } = await openMigratedDb(t);
+  await insertQueueRow(db, { orderId: 'ORD-WH-PG-TXROLLBACK-1', captureId: 'CAP-WH-PG-TXROLLBACK-1' });
+  const sent = [];
+  const client = {
+    async query(text, params = []) {
+      if (/^\s*UPDATE\s+paypal_webhook_events\b/i.test(String(text))) {
+        throw new Error('outcome write failed');
+      }
+      return baseClient.query(text, params);
+    }
+  };
+  const fetchImpl = async (url, init) => {
+    sent.push(JSON.parse(init.body));
+    return new Response(JSON.stringify({ id: `email-${sent.length}` }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' }
+    });
+  };
+  const event = {
+    id: 'WH-PG-TXROLLBACK-1',
+    event_type: 'PAYMENT.CAPTURE.REFUNDED',
+    create_time: '2026-12-22T10:00:00.000Z',
+    resource: {
+      id: 'REF-PG-TXROLLBACK-1',
+      status: 'COMPLETED',
+      amount: { value: '19.00', currency_code: 'USD' },
+      links: [
+        { rel: 'self', href: 'https://api.paypal.com/v2/payments/refunds/REF-PG-TXROLLBACK-1' },
+        { rel: 'up', href: 'https://api.paypal.com/v2/payments/captures/CAP-WH-PG-TXROLLBACK-1' }
+      ]
+    }
+  };
+
+  const result = await processPayPalRevocationEvent(event, {
+    env,
+    client,
+    fetchImpl,
+    now: new Date('2026-12-22T10:00:00.000Z')
+  });
+  assert.equal(result.applied, false);
+  assert.equal(result.reason, 'QUEUE_WRITE_FAILED');
+  assert.equal(result.alert.ok, true);
+  assert.equal(sent.length, 1);
+
+  const row = (await db.query(
+    "SELECT status FROM fulfillment_queue WHERE order_id = 'ORD-WH-PG-TXROLLBACK-1'"
+  )).rows[0];
+  assert.equal(row.status, 'DELIVERED', 'the REFUNDED queue write rolled back with the failed event save');
+  const saved = await db.query(
+    "SELECT event_id FROM paypal_webhook_events WHERE event_id = 'refund:REF-PG-TXROLLBACK-1'"
+  );
+  assert.equal(saved.rows.length, 0, 'the claim was released and no outcome was saved');
+});
+
 test('Postgres saves a webhook event after its support alert and the repeat does not revoke or alert again', async (t) => {
   const { db, client: baseClient } = await openMigratedDb(t);
   await insertQueueRow(db, { orderId: 'ORD-WH-PG-ALERT-1', captureId: 'CAP-WH-PG-ALERT-1' });

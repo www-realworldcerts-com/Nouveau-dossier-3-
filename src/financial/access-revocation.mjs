@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
-import { getPostgresClient } from '../data/postgres-store.mjs';
+import { getPostgresClient, withPostgresTransaction } from '../data/postgres-store.mjs';
 import { DEFAULT_SUPPORT_EMAIL, sendResendEmail } from './fulfillment-service.mjs';
 import { refundAlertIdempotencyKey, revocationFailureAlert } from './refund-service.mjs';
 import {
@@ -30,15 +30,26 @@ const REVOCATION_EVENT_TYPES = new Set([
   'PAYMENT.CAPTURE.REVERSED',
   'CUSTOMER.DISPUTE.CREATED'
 ]);
-const DEFAULT_WEBHOOK_CLAIM_TTL_MS = 15 * 60 * 1000;
-
-function webhookClaimTtlMs(env) {
-  const value = Number(env?.PAYPAL_WEBHOOK_EVENT_CLAIM_TTL_MS);
-  return Number.isFinite(value) && value > 0 ? value : DEFAULT_WEBHOOK_CLAIM_TTL_MS;
-}
 
 export function isRevokedRecord(entry) {
   return isRefundedStatus(entry?.status);
+}
+
+function refundAmountOf(evt, type) {
+  if (type !== 'PAYMENT.CAPTURE.REFUNDED') return null;
+  const amount = Number(evt?.resource?.amount?.value);
+  const currency = String(evt?.resource?.amount?.currency_code ?? '').trim().toUpperCase();
+  if (!Number.isFinite(amount) || amount <= 0 || !currency) return null;
+  return { amount, currency };
+}
+
+function isPartialRefund(refund, entry) {
+  if (!refund) return false;
+  const orderAmount = Number(entry?.amount);
+  const orderCurrency = String(entry?.currency ?? '').trim().toUpperCase();
+  if (!Number.isFinite(orderAmount) || orderAmount <= 0) return false;
+  if (orderCurrency && orderCurrency !== refund.currency) return false;
+  return refund.amount < orderAmount - 1e-9;
 }
 
 function selectedStore(env, explicitFile) {
@@ -98,7 +109,7 @@ export function payPalWebhookEventKey(evt, { captureIds = [], orderIds = new Set
   return eventId ? `event:${eventId}` : null;
 }
 
-function fileWebhookEventStore(queueFile, ttlMs) {
+function fileWebhookEventStore(queueFile) {
   const eventsFile = `${queueFile}.webhook-events.json`;
   const claimsDir = `${queueFile}.webhook-events.claims`;
   const read = () => {
@@ -128,54 +139,28 @@ function fileWebhookEventStore(queueFile, ttlMs) {
       fs.mkdirSync(claimsDir, { recursive: true });
       const owner = crypto.randomUUID();
       const claimFile = claimFileFor(eventId);
-      let recovered = false;
-      for (let attempt = 0; attempt < 3; attempt += 1) {
-        try {
-          fs.writeFileSync(
-            claimFile,
-            JSON.stringify({ event_id: eventId, owner, claimed_at: new Date().toISOString() }),
-            { flag: 'wx' }
-          );
-          const savedAfterClaim = read()[eventId];
-          if (savedAfterClaim && typeof savedAfterClaim === 'object') {
-            if (readClaim(claimFile)?.owner === owner) {
-              try {
-                fs.unlinkSync(claimFile);
-              } catch {
-                // A leftover claim file is harmless because the saved outcome wins.
-              }
-            }
-            return { claimed: false, saved: savedAfterClaim };
-          }
-          if (recovered) {
-            process.stderr.write(
-              `FINDING PAYPAL_WEBHOOK_EVENT_CLAIM_RECOVERED [warning] Recovered an expired PROCESSING claim for ${eventId}.\n`
-            );
-          }
-          return { claimed: true, owner };
-        } catch (error) {
-          if (error?.code !== 'EEXIST') throw error;
-        }
-        const existing = readClaim(claimFile);
-        const claimedAt = Date.parse(existing?.claimed_at ?? '');
-        if (Number.isFinite(claimedAt) && Date.now() - claimedAt < ttlMs) {
-          return { claimed: false, saved: { outcome: 'PROCESSING' } };
-        }
-        const staleFile = `${claimFile}.stale-${crypto.randomUUID()}`;
-        try {
-          fs.renameSync(claimFile, staleFile);
-          recovered = true;
-        } catch (error) {
-          if (error?.code === 'ENOENT') continue;
-          throw error;
-        }
-        try {
-          fs.unlinkSync(staleFile);
-        } catch {
-          // The stale claim file is out of the way. A failed cleanup is harmless.
-        }
+      try {
+        fs.writeFileSync(
+          claimFile,
+          JSON.stringify({ event_id: eventId, owner }),
+          { flag: 'wx' }
+        );
+      } catch (error) {
+        if (error?.code !== 'EEXIST') throw error;
+        return { claimed: false, saved: { outcome: 'PROCESSING' } };
       }
-      return { claimed: false, saved: { outcome: 'PROCESSING' } };
+      const savedAfterClaim = read()[eventId];
+      if (savedAfterClaim && typeof savedAfterClaim === 'object') {
+        if (readClaim(claimFile)?.owner === owner) {
+          try {
+            fs.unlinkSync(claimFile);
+          } catch {
+            // A leftover claim file is harmless because the saved outcome wins.
+          }
+        }
+        return { claimed: false, saved: savedAfterClaim };
+      }
+      return { claimed: true, owner };
     },
     async complete(eventId, owner, outcome, aliases = []) {
       const claimFile = claimFileFor(eventId);
@@ -276,14 +261,13 @@ function postgresWebhookEventStore(pg) {
 }
 
 async function openWebhookEventStore({ env = process.env, client = null, queueFile = null } = {}) {
-  const ttlMs = webhookClaimTtlMs(env);
   try {
     const pg = client || await getPostgresClient(env);
     if (pg) return postgresWebhookEventStore(pg);
   } catch {
     // A saved-event check must not stop a refund or dispute revocation.
   }
-  if (queueFile) return fileWebhookEventStore(queueFile, ttlMs);
+  if (queueFile) return fileWebhookEventStore(queueFile);
   return null;
 }
 
@@ -299,7 +283,8 @@ export async function revokeAccessForPayPalEvent(evt, {
   env = process.env,
   client = null,
   queueFile = null,
-  now = new Date()
+  now = new Date(),
+  atomic = false
 } = {}) {
   const type = String(evt?.event_type ?? '').trim().toUpperCase();
   if (!REVOCATION_EVENT_TYPES.has(type)) {
@@ -355,11 +340,18 @@ export async function revokeAccessForPayPalEvent(evt, {
 
   const revoked = [];
   const failed = [];
+  const partial = [];
+  const refund = refundAmountOf(evt, type);
   for (const orderId of orderIds) {
     let done = false;
-    for (let attempt = 1; attempt <= 2 && !done; attempt += 1) {
+    let isPartial = false;
+    for (let attempt = 1; attempt <= 2 && !done && !isPartial; attempt += 1) {
       try {
         const existing = useFile ? latestFileEntry(orderId, file) : await pgQueue.latest(orderId);
+        if (isPartialRefund(refund, existing)) {
+          isPartial = true;
+          break;
+        }
         const record = {
           ...(existing ?? {}),
           order_id: orderId,
@@ -372,19 +364,22 @@ export async function revokeAccessForPayPalEvent(evt, {
           await pgQueue.append(record);
         }
         done = true;
-      } catch {
+      } catch (error) {
+        if (atomic) throw error;
         // One retry keeps a refund from leaving a working access link.
       }
     }
-    if (done) revoked.push(orderId);
+    if (isPartial) partial.push(orderId);
+    else if (done) revoked.push(orderId);
     else failed.push(orderId);
   }
 
   if (!revoked.length) {
     return {
       applied: false,
-      reason: 'QUEUE_WRITE_FAILED',
+      reason: partial.length && !failed.length ? 'PARTIAL_REFUND' : 'QUEUE_WRITE_FAILED',
       orderIds: [],
+      partial_order_ids: partial,
       unrevoked_order_ids: failed,
       capture_ids: captureIds,
       revoked_at: revokedAt,
@@ -395,6 +390,7 @@ export async function revokeAccessForPayPalEvent(evt, {
     applied: true,
     reason: failed.length ? 'PARTIAL' : 'REVOKED',
     orderIds: revoked,
+    partial_order_ids: partial,
     unrevoked_order_ids: failed,
     capture_ids: captureIds,
     revoked_at: revokedAt,
@@ -484,18 +480,55 @@ async function processPayPalRevocationEventImpl(evt, {
   }
 
   let revocation;
-  try {
-    revocation = await revokeAccessForPayPalEvent(evt, { env, client, queueFile, now });
-  } catch (err) {
-    revocation = {
-      applied: false,
-      reason: 'REVOCATION_FAILED',
-      error: String(err?.message ?? err).slice(0, 300),
-      orderIds: []
-    };
+  let savedInTransaction = false;
+  const usePostgresTransaction = !useFile && Boolean(pgClient) && eventClaim?.claimed === true;
+  if (usePostgresTransaction) {
+    try {
+      await withPostgresTransaction(pgClient, async (connection) => {
+        const txRevocation = await revokeAccessForPayPalEvent(evt, {
+          env,
+          client: connection,
+          queueFile,
+          now,
+          atomic: true
+        });
+        if (txRevocation.reason === 'REVOKED') {
+          const saved = await postgresWebhookEventStore(connection).complete(
+            dedupeKey,
+            eventClaim.owner,
+            txRevocation.reason,
+            [eventId]
+          );
+          if (!saved) throw new Error('The event claim was not in PROCESSING state.');
+          savedInTransaction = true;
+        }
+        revocation = txRevocation;
+      });
+    } catch (err) {
+      savedInTransaction = false;
+      revocation = {
+        applied: false,
+        reason: 'QUEUE_WRITE_FAILED',
+        error: String(err?.message ?? err).slice(0, 300),
+        orderIds: []
+      };
+    }
+  }
+  if (!revocation) {
+    try {
+      revocation = await revokeAccessForPayPalEvent(evt, { env, client, queueFile, now });
+    } catch (err) {
+      revocation = {
+        applied: false,
+        reason: 'REVOCATION_FAILED',
+        error: String(err?.message ?? err).slice(0, 300),
+        orderIds: []
+      };
+    }
   }
 
-  if (revocation.reason !== 'REVOKED') {
+  const partialRefund = revocation.reason === 'PARTIAL_REFUND';
+  if (revocation.reason !== 'REVOKED' && !partialRefund) {
     process.stderr.write(
       `FINDING ACCESS_NOT_REVOKED [critical] A verified ${evt?.event_type ?? 'refund'} ` +
       `could not revoke access (${revocation.reason})` +
@@ -519,8 +552,8 @@ async function processPayPalRevocationEventImpl(evt, {
     }
   }
 
-  const completed = revocation.reason === 'REVOKED' || revocation.alert?.ok === true;
-  if (eventClaim?.claimed) {
+  const completed = revocation.reason === 'REVOKED' || partialRefund || revocation.alert?.ok === true;
+  if (eventClaim?.claimed && !savedInTransaction) {
     const owner = eventClaim.owner;
     if (completed) {
       try {

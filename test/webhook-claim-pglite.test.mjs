@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { Readable } from 'node:stream';
 import test from 'node:test';
 
@@ -309,4 +311,70 @@ test('reconciliation detects a stuck PROCESSING claim through real Postgres SQL'
   assert.equal(report.stuck_webhook_events[0].event_id, 'refund:REF-STUCK-PG-1');
   assert.equal(report.stuck_webhook_alert.ok, true);
   assert.equal(sent.length, 1);
+});
+
+test('two identical PayPal webhooks at once are deduped in the file store', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wh-concurrent-file-'));
+  const queueFile = path.join(dir, 'fulfillment_queue.log');
+  fs.writeFileSync(queueFile, JSON.stringify({
+    order_id: 'ORDER-WH-CONCURRENT-FILE-1',
+    capture_id: 'CAP-WH-CONCURRENT-FILE-1',
+    status: 'DELIVERED',
+    access_revoked: false
+  }) + '\n');
+  const event = {
+    id: 'WH-CONCURRENT-FILE-1',
+    event_type: 'PAYMENT.CAPTURE.REFUNDED',
+    create_time: '2026-12-22T10:00:00.000Z',
+    resource: {
+      id: 'REF-CONCURRENT-FILE-1',
+      status: 'COMPLETED',
+      amount: { value: '19.00', currency_code: 'USD' },
+      links: [
+        { rel: 'self', href: 'https://api.paypal.com/v2/payments/refunds/REF-CONCURRENT-FILE-1' },
+        { rel: 'up', href: 'https://api.paypal.com/v2/payments/captures/CAP-WH-CONCURRENT-FILE-1' }
+      ]
+    }
+  };
+  const env = { FULFILLMENT_QUEUE_FILE: queueFile };
+  const results = await Promise.all([
+    processPayPalRevocationEvent(event, { env, queueFile, now: new Date('2026-12-22T10:00:00.000Z') }),
+    processPayPalRevocationEvent(event, { env, queueFile, now: new Date('2026-12-22T10:00:00.001Z') })
+  ]);
+  assert.equal(results.filter((r) => r.reason === 'REVOKED').length, 1);
+  assert.equal(results.filter((r) => r.deduped === true).length, 1);
+  const rows = fs.readFileSync(queueFile, 'utf8').trim().split(/\n/).map((line) => JSON.parse(line));
+  const latest = rows.filter((row) => row.order_id === 'ORDER-WH-CONCURRENT-FILE-1').at(-1);
+  assert.equal(latest.status, 'REFUNDED');
+  assert.equal(latest.access_revoked, true);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('two identical PayPal webhooks at once are deduped in the Postgres store', async () => {
+  await insertQueueRow('ORDER-WH-CONCURRENT-PG-1', 'CAP-WH-CONCURRENT-PG-1');
+  const event = {
+    id: 'WH-CONCURRENT-PG-1',
+    event_type: 'PAYMENT.CAPTURE.REFUNDED',
+    create_time: '2026-12-22T10:00:00.000Z',
+    resource: {
+      id: 'REF-CONCURRENT-PG-1',
+      status: 'COMPLETED',
+      amount: { value: '19.00', currency_code: 'USD' },
+      links: [
+        { rel: 'self', href: 'https://api.paypal.com/v2/payments/refunds/REF-CONCURRENT-PG-1' },
+        { rel: 'up', href: 'https://api.paypal.com/v2/payments/captures/CAP-WH-CONCURRENT-PG-1' }
+      ]
+    }
+  };
+  const results = await Promise.all([
+    processPayPalRevocationEvent(event, { env: process.env, now: new Date('2026-12-22T10:00:00.000Z') }),
+    processPayPalRevocationEvent(event, { env: process.env, now: new Date('2026-12-22T10:00:00.001Z') })
+  ]);
+  assert.equal(results.filter((r) => r.reason === 'REVOKED').length, 1);
+  assert.equal(results.filter((r) => r.deduped === true).length, 1);
+  const row = await db.query(
+    "SELECT status, payload FROM fulfillment_queue WHERE order_id = 'ORDER-WH-CONCURRENT-PG-1'"
+  );
+  assert.equal(row.rows[0].status, 'REFUNDED');
+  assert.equal(await isOrderRevoked('ORDER-WH-CONCURRENT-PG-1'), true);
 });

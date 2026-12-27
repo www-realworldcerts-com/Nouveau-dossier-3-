@@ -209,39 +209,6 @@ test('seller-won dispute through the route restores access and saves the outcome
     assert.equal(JSON.parse(second.body).accessRevocation.deduped, true);
 });
 
-test('late dispute creation after a seller-won resolution does not revoke access', async t => {
-    await insertQueueRow('ORDER-REPLAY-EARLY-1', 'CAP-REPLAY-EARLY-1');
-    const restoreFetch = installFetch({});
-    t.after(restoreFetch);
-
-    const resolved = await postWebhook({
-        id: 'WH-REPLAY-EARLY-RESOLVE-1',
-        event_type: 'CUSTOMER.DISPUTE.RESOLVED',
-        resource: {
-            dispute_id: 'PP-D-REPLAY-EARLY-1',
-            status: 'RESOLVED',
-            dispute_outcome: { outcome_code: 'RESOLVED_SELLER_FAVOUR' },
-            disputed_transactions: [{ seller_transaction_id: 'CAP-REPLAY-EARLY-1' }]
-        }
-    });
-    assert.equal(resolved.statusCode, 200, resolved.body);
-    assert.equal(JSON.parse(resolved.body).accessRevocation.reason, 'NOT_REVOKED');
-
-    const created = await postWebhook({
-        id: 'WH-REPLAY-EARLY-CREATE-1',
-        event_type: 'CUSTOMER.DISPUTE.CREATED',
-        resource: {
-            dispute_id: 'PP-D-REPLAY-EARLY-1',
-            disputed_transactions: [{ seller_transaction_id: 'CAP-REPLAY-EARLY-1' }]
-        }
-    });
-    assert.equal(created.statusCode, 200, created.body);
-    const createdBody = JSON.parse(created.body);
-    assert.equal(createdBody.accessRevocation.applied, false);
-    assert.equal(createdBody.accessRevocation.reason, 'DISPUTE_ALREADY_RESOLVED');
-    assert.equal(await isOrderRevoked('ORDER-REPLAY-EARLY-1'), false);
-});
-
 test('failed support alert through the route is retried after release', async t => {
     const sentEmails = [];
     const restoreFetch = installFetch({ sentEmails, resendStatus: 500 });
@@ -300,7 +267,7 @@ test('failed restore support alert through the route is retried after release', 
         reason: 'CUSTOMER.DISPUTE.CREATED',
         previous_status: 'DELIVERED',
         dispute_id: disputeId,
-        open_dispute_ids: [disputeId],
+        open_dispute_count: 1,
         access_revoked: true,
         timestamp: '2026-12-26T00:00:00.000Z'
     };

@@ -51,19 +51,20 @@ const RESTORE_HANDLED_REASONS = new Set([
   'RESTORED',
   'NOT_REVOKED',
   'REFUND_REVOCATION_KEPT',
-  'DIFFERENT_DISPUTE',
   'OTHER_DISPUTE_OPEN',
   'ORDER_NOT_FOUND',
   'NO_CAPTURE'
 ]);
 
-/** Dispute ids that still keep the order revoked, including older single-id rows. */
-function openDisputeIdsOf(entry) {
-  if (Array.isArray(entry?.open_dispute_ids)) {
-    return [...new Set(entry.open_dispute_ids.map((id) => String(id ?? '').trim()).filter(Boolean))];
+/** Number of disputes that still keep the order revoked. */
+function openDisputeCountOf(entry) {
+  if (Number.isFinite(entry?.open_dispute_count)) {
+    return Math.max(0, Number(entry.open_dispute_count));
   }
-  const disputeId = String(entry?.dispute_id ?? '').trim();
-  return disputeId ? [disputeId] : [];
+  if (Array.isArray(entry?.open_dispute_ids)) {
+    return entry.open_dispute_ids.filter(Boolean).length;
+  }
+  return entry?.dispute_id ? 1 : 0;
 }
 
 function disputeOutcomeCode(evt) {
@@ -332,14 +333,15 @@ export async function revokeAccessForPayPalEvent(evt, {
             ...(previousStatus ? { previous_status: previousStatus } : {}),
             ...revocation,
             ...(isDisputeCreated && revocation.dispute_id
-              ? { open_dispute_ids: [...new Set([...openDisputeIdsOf(existing), revocation.dispute_id])] }
+              ? { open_dispute_count: openDisputeCountOf(existing) + 1 }
               : {})
           };
           delete record.access_restored;
           delete record.restored_at;
           delete record.restored_by;
           delete record.dispute_outcome;
-          if (!isDisputeCreated) delete record.open_dispute_ids;
+          delete record.open_dispute_ids;
+          if (!isDisputeCreated) delete record.open_dispute_count;
           await writeQueueEntry(lockedStore, record, revokedAt);
           done = true;
         } catch (error) {
@@ -391,7 +393,7 @@ function disputeCaptureIds(evt) {
 /**
  * Restore access when a PayPal dispute closes in the seller's favour. Only an
  * order revoked by a dispute is restored: a refund or reversal revocation
- * stays in place, and a different dispute id keeps the order revoked.
+ * stays in place. Access stays revoked while other disputes are open.
  */
 export async function restoreAccessForPayPalDispute(evt, {
   env = process.env,
@@ -457,16 +459,9 @@ export async function restoreAccessForPayPalDispute(evt, {
             skip = 'REFUND_REVOCATION_KEPT';
             break;
           }
-          const openDisputes = openDisputeIdsOf(existing);
-          if (disputeId && openDisputes.length && !openDisputes.includes(disputeId)) {
-            skip = 'DIFFERENT_DISPUTE';
-            break;
-          }
-          const remaining = disputeId
-            ? openDisputes.filter((id) => id !== disputeId)
-            : openDisputes;
-          if (remaining.length) {
-            await writeQueueEntry(lockedStore, { ...existing, order_id: orderId, open_dispute_ids: remaining }, restoredAt);
+          const openCount = openDisputeCountOf(existing);
+          if (openCount > 1) {
+            await writeQueueEntry(lockedStore, { ...existing, order_id: orderId, open_dispute_count: openCount - 1 }, restoredAt);
             skip = 'OTHER_DISPUTE_OPEN';
             break;
           }
@@ -490,6 +485,7 @@ export async function restoreAccessForPayPalDispute(evt, {
           delete restoredRecord.revoked_by;
           delete restoredRecord.refund_id;
           delete restoredRecord.open_dispute_ids;
+          delete restoredRecord.open_dispute_count;
           await writeQueueEntry(lockedStore, restoredRecord, restoredAt);
           done = true;
         } catch (error) {
@@ -586,25 +582,6 @@ async function processPayPalRevocationEventImpl(evt, {
       })];
     } catch {
       disputeResolutionOrderIds = [...orderIds];
-    }
-  }
-  // A resolution can arrive before its creation event. Do not revoke an order
-  // for a dispute that a seller-won resolution already settled.
-  if (eventStore && type === 'CUSTOMER.DISPUTE.CREATED' && disputeId) {
-    try {
-      const resolved = await eventStore.get(`dispute_resolved:${disputeId}`);
-      if (['RESTORED', 'NOT_REVOKED'].includes(String(resolved?.outcome ?? ''))) {
-        return {
-          applied: false,
-          reason: 'DISPUTE_ALREADY_RESOLVED',
-          orderIds: [],
-          event_type: type,
-          dispute_id: disputeId,
-          saved_outcome: resolved.outcome
-        };
-      }
-    } catch {
-      // A read failure must not stop a revocation.
     }
   }
   let eventClaim = null;

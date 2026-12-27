@@ -371,52 +371,6 @@ test('a PayPal dispute closed in the seller favor restores the buyer access link
   }
 });
 
-test('a late PayPal dispute creation does not revoke access after a seller-favour resolution', async () => {
-  fs.appendFileSync(queueFile, JSON.stringify({
-    order_id: 'ORDER-WH-DISPUTE-EARLY-1',
-    capture_id: 'CAP-WH-DISPUTE-EARLY-1',
-    status: 'DELIVERED',
-    amount: 19.00,
-    currency: 'USD'
-  }) + '\n');
-
-  const restoreFetch = fakePayPal();
-  try {
-    const resolved = await postWebhook({
-      id: 'WH-DISPUTE-EARLY-RESOLVE-1',
-      event_type: 'CUSTOMER.DISPUTE.RESOLVED',
-      create_time: '2026-12-21T12:10:00.000Z',
-      resource: {
-        dispute_id: 'PP-D-EARLY-1',
-        status: 'RESOLVED',
-        dispute_outcome: { outcome_code: 'RESOLVED_SELLER_FAVOUR' },
-        disputed_transactions: [{ seller_transaction_id: 'CAP-WH-DISPUTE-EARLY-1' }]
-      }
-    });
-    assert.equal(resolved.statusCode, 200, resolved.body);
-    assert.equal(JSON.parse(resolved.body).accessRevocation.reason, 'NOT_REVOKED');
-    assert.equal((await getAccess('ORDER-WH-DISPUTE-EARLY-1')).statusCode, 200);
-
-    const created = await postWebhook({
-      id: 'WH-DISPUTE-EARLY-CREATE-1',
-      event_type: 'CUSTOMER.DISPUTE.CREATED',
-      create_time: '2026-12-21T10:00:00.000Z',
-      resource: {
-        dispute_id: 'PP-D-EARLY-1',
-        disputed_transactions: [{ seller_transaction_id: 'CAP-WH-DISPUTE-EARLY-1' }]
-      }
-    });
-    assert.equal(created.statusCode, 200, created.body);
-    const payload = JSON.parse(created.body);
-    assert.equal(payload.accessRevocation.applied, false);
-    assert.equal(payload.accessRevocation.reason, 'DISPUTE_ALREADY_RESOLVED');
-    assert.equal(await isOrderRevoked('ORDER-WH-DISPUTE-EARLY-1', { env: {}, queueFile }), false);
-    assert.equal((await getAccess('ORDER-WH-DISPUTE-EARLY-1')).statusCode, 200);
-  } finally {
-    restoreFetch();
-  }
-});
-
 test('a PayPal dispute closed in the buyer favor keeps the buyer access link revoked', async () => {
   fs.appendFileSync(queueFile, JSON.stringify({
     order_id: 'ORDER-WH-DISPUTE-LOST-1',
@@ -863,7 +817,7 @@ test('a seller-won dispute that cannot restore access emails support', async () 
       reason: 'CUSTOMER.DISPUTE.CREATED',
       previous_status: 'DELIVERED',
       dispute_id: 'PP-D-RESTORE-FAIL-1',
-      open_dispute_ids: [],
+      open_dispute_count: 0,
       access_revoked: true,
       timestamp: '2026-12-21T10:00:00.000Z'
     }

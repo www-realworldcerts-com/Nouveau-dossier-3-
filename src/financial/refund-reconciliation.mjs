@@ -1641,8 +1641,7 @@ export async function reconcileRefundedAccess({
       try {
         outcome = await getSavedWebhookEventOutcome(`dispute_resolved:${disputeId}`, {
           env,
-          client: client ? connectionScopedClient(client) : null,
-          queueFile
+          client: client ? connectionScopedClient(client) : null
         });
       } catch (error) {
         process.stderr.write(
@@ -1761,7 +1760,6 @@ export async function reconcileRefundedAccess({
       stuckWebhookEvents = await listStuckPayPalWebhookEvents({
         env,
         client: client ? connectionScopedClient(client) : null,
-        queueFile,
         now: clockAt
       });
     } catch (error) {
@@ -1785,7 +1783,6 @@ export async function reconcileRefundedAccess({
       reclaimedWebhookEvents = await reclaimExpiredPayPalWebhookClaims({
         env,
         client: client ? connectionScopedClient(client) : null,
-        queueFile,
         now: clockAt
       });
     } catch (error) {

@@ -330,43 +330,6 @@ test('reconciliation detects a stuck PROCESSING claim through real Postgres SQL'
   assert.equal(sent.length, 1);
 });
 
-test('two identical PayPal webhooks at once are deduped in the file store', async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wh-concurrent-file-'));
-  const queueFile = path.join(dir, 'fulfillment_queue.log');
-  fs.writeFileSync(queueFile, JSON.stringify({
-    order_id: 'ORDER-WH-CONCURRENT-FILE-1',
-    capture_id: 'CAP-WH-CONCURRENT-FILE-1',
-    status: 'DELIVERED',
-    access_revoked: false
-  }) + '\n');
-  const event = {
-    id: 'WH-CONCURRENT-FILE-1',
-    event_type: 'PAYMENT.CAPTURE.REFUNDED',
-    create_time: '2026-12-22T10:00:00.000Z',
-    resource: {
-      id: 'REF-CONCURRENT-FILE-1',
-      status: 'COMPLETED',
-      amount: { value: '19.00', currency_code: 'USD' },
-      links: [
-        { rel: 'self', href: 'https://api.paypal.com/v2/payments/refunds/REF-CONCURRENT-FILE-1' },
-        { rel: 'up', href: 'https://api.paypal.com/v2/payments/captures/CAP-WH-CONCURRENT-FILE-1' }
-      ]
-    }
-  };
-  const env = { FULFILLMENT_QUEUE_FILE: queueFile };
-  const results = await Promise.all([
-    processPayPalRevocationEvent(event, { env, queueFile, now: new Date('2026-12-22T10:00:00.000Z') }),
-    processPayPalRevocationEvent(event, { env, queueFile, now: new Date('2026-12-22T10:00:00.001Z') })
-  ]);
-  assert.equal(results.filter((r) => r.reason === 'REVOKED').length, 1);
-  assert.equal(results.filter((r) => r.deduped === true).length, 1);
-  const rows = fs.readFileSync(queueFile, 'utf8').trim().split(/\n/).map((line) => JSON.parse(line));
-  const latest = rows.filter((row) => row.order_id === 'ORDER-WH-CONCURRENT-FILE-1').at(-1);
-  assert.equal(latest.status, 'REFUNDED');
-  assert.equal(latest.access_revoked, true);
-  fs.rmSync(dir, { recursive: true, force: true });
-});
-
 test('two identical PayPal webhooks at once are deduped in the Postgres store', async () => {
   await insertQueueRow('ORDER-WH-CONCURRENT-PG-1', 'CAP-WH-CONCURRENT-PG-1');
   const event = {

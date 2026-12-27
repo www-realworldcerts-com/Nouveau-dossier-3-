@@ -873,59 +873,6 @@ test('a seller-won dispute that cannot restore access emails support', async () 
   assert.match(sent[0].text, /ORDER-WH-RESTORE-FAIL-1/);
 });
 
-test('an expired file webhook claim is reclaimed and the event is processed', async () => {
-  const queueFile = path.join(dir, 'reclaim-file-fulfillment_queue.log');
-  fs.writeFileSync(queueFile, JSON.stringify({
-    order_id: 'ORDER-WH-RECLAIM-FILE-1',
-    capture_id: 'CAP-WH-RECLAIM-FILE-1',
-    status: 'DELIVERED',
-    access_revoked: false
-  }) + '\n');
-
-  const claimsDir = `${queueFile}.webhook-events.claims`;
-  fs.mkdirSync(claimsDir, { recursive: true });
-  const expiredClaim = path.join(claimsDir, 'expired.claim');
-  fs.writeFileSync(expiredClaim, JSON.stringify({
-    event_id: 'refund:REF-WH-RECLAIM-FILE-1',
-    owner: 'old-owner',
-    claimed_at: '2026-12-20T08:00:00.000Z',
-    expires_at: '2026-12-20T08:00:00.000Z'
-  }));
-
-  const previousQueueFile = process.env.FULFILLMENT_QUEUE_FILE;
-  process.env.FULFILLMENT_QUEUE_FILE = queueFile;
-  try {
-    const result = await processPayPalRevocationEvent({
-      id: 'WH-RECLAIM-FILE-1',
-      event_type: 'PAYMENT.CAPTURE.REFUNDED',
-      create_time: '2026-12-21T10:00:00.000Z',
-      resource: {
-        id: 'REF-WH-RECLAIM-FILE-1',
-        status: 'COMPLETED',
-        amount: { value: '19.00', currency_code: 'USD' },
-        links: [
-          { rel: 'self', href: 'https://api.paypal.com/v2/payments/refunds/REF-WH-RECLAIM-FILE-1' },
-          { rel: 'up', href: 'https://api.paypal.com/v2/payments/captures/CAP-WH-RECLAIM-FILE-1' }
-        ]
-      }
-    }, {
-      env: { FULFILLMENT_QUEUE_FILE: queueFile, PAYPAL_WEBHOOK_STUCK_PROCESSING_MS: '1' },
-      queueFile,
-      now: new Date('2026-12-21T10:00:00.000Z')
-    });
-
-    assert.equal(result.applied, true);
-    assert.equal(result.reason, 'REVOKED');
-
-    const rows = fs.readFileSync(queueFile, 'utf8').trim().split(/\n/).map((line) => JSON.parse(line));
-    const latest = rows.filter((row) => row.order_id === 'ORDER-WH-RECLAIM-FILE-1').at(-1);
-    assert.equal(latest.status, 'REFUNDED');
-    assert.equal(latest.access_revoked, true);
-  } finally {
-    process.env.FULFILLMENT_QUEUE_FILE = previousQueueFile;
-  }
-});
-
 test('an expired Postgres webhook claim is reclaimed and the event is processed', async () => {
   const row = {
     order_id: 'ORDER-WH-RECLAIM-PG-1',

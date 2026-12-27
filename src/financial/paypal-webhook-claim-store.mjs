@@ -76,8 +76,6 @@ export function fileWebhookEventStore(queueFile) {
       }
       const existingClaim = readClaim(claimFileFor(eventId));
       const claimedAtMs = Date.parse(existingClaim?.claimed_at || '');
-      // Match the Postgres reclaim rule: a claim is reusable only after its
-      // lease has fully elapsed (recorded_at + lease < now, strict).
       const expiryMs = Number.isFinite(claimedAtMs) ? claimedAtMs + leaseMs : NaN;
       if (Number.isFinite(expiryMs) && Date.now() > expiryMs) {
         try {
@@ -205,26 +203,24 @@ export function postgresWebhookEventStore(pg) {
   };
 }
 
-export async function openWebhookEventStore({ env = process.env, client = null, queueFile = null } = {}) {
+export async function openWebhookEventStore({ env = process.env, client = null } = {}) {
   try {
     const pg = client || await getPostgresClient(env);
     if (pg) return postgresWebhookEventStore(pg);
   } catch {
     // A saved-event check must not stop a refund or dispute revocation.
   }
-  const file = queueFile || (!usesPostgresFulfillmentQueue(env) ? fulfillmentQueueFile(env) : null);
-  return file ? fileWebhookEventStore(file) : null;
+  return null;
 }
 
 /** Saved outcome for one webhook event key, or null when none is saved. */
 export async function getSavedWebhookEventOutcome(eventId, {
   env = process.env,
-  client = null,
-  queueFile = null
+  client = null
 } = {}) {
   const key = String(eventId ?? '').trim();
   if (!key) return null;
-  const store = await openWebhookEventStore({ env, client, queueFile });
+  const store = await openWebhookEventStore({ env, client });
   if (!store) return null;
   const saved = await store.get(key);
   return saved?.outcome ? String(saved.outcome) : null;
@@ -237,14 +233,9 @@ function webhookClaimLeaseMs(env = process.env) {
   return Number.isFinite(ms) && ms > 0 ? ms : DEFAULT_STUCK_PROCESSING_MS;
 }
 
-/**
- * List PayPal webhook claims that stayed in PROCESSING longer than the stuck
- * threshold, from Postgres or the local file claim store.
- */
 export async function listStuckPayPalWebhookEvents({
   env = process.env,
   client = null,
-  queueFile = null,
   now = new Date()
 } = {}) {
   const at = now instanceof Date ? now : new Date(now);
@@ -252,35 +243,6 @@ export async function listStuckPayPalWebhookEvents({
   const thresholdMs = Number.isFinite(configuredMs) && configuredMs > 0
     ? configuredMs
     : DEFAULT_STUCK_PROCESSING_MS;
-  const useFile = Boolean(queueFile) || !usesPostgresFulfillmentQueue(env);
-  if (useFile) {
-    const file = queueFile ? path.resolve(queueFile) : fulfillmentQueueFile(env);
-    const claimsDir = `${file}.webhook-events.claims`;
-    let names = [];
-    try {
-      names = fs.readdirSync(claimsDir).filter((name) => name.endsWith('.claim'));
-    } catch {
-      return [];
-    }
-    const stuck = [];
-    for (const name of names) {
-      const claimFile = path.join(claimsDir, name);
-      let claim = null;
-      try {
-        claim = JSON.parse(fs.readFileSync(claimFile, 'utf8'));
-      } catch {
-        continue;
-      }
-      const claimedMs = Date.parse(claim?.claimed_at || '');
-      const stampMs = Number.isFinite(claimedMs) ? claimedMs : fs.statSync(claimFile).mtimeMs;
-      if (at.getTime() - stampMs < thresholdMs) continue;
-      stuck.push({
-        event_id: String(claim?.event_id ?? '').trim() || name.replace(/\.claim$/, ''),
-        recorded_at: new Date(stampMs).toISOString()
-      });
-    }
-    return stuck.sort((a, b) => a.recorded_at.localeCompare(b.recorded_at));
-  }
   const pg = client || await getPostgresClient(env);
   if (!pg) return [];
   const result = await pg.query(
@@ -299,18 +261,12 @@ export async function listStuckPayPalWebhookEvents({
       recorded_at: new Date(recordedMs).toISOString()
     });
   }
-  return stuck;
+  return stuck.sort((a, b) => a.recorded_at.localeCompare(b.recorded_at));
 }
 
-/**
- * Reclaim PayPal webhook claims that stayed in PROCESSING past the lease, so a
- * retry can act without a manual row or file deletion. Only expired claims are
- * touched; a live claim is left alone.
- */
 export async function reclaimExpiredPayPalWebhookClaims({
   env = process.env,
   client = null,
-  queueFile = null,
   now = new Date()
 } = {}) {
   const at = now instanceof Date ? now : new Date(now);
@@ -318,40 +274,6 @@ export async function reclaimExpiredPayPalWebhookClaims({
   const thresholdMs = Number.isFinite(configuredMs) && configuredMs > 0
     ? configuredMs
     : 15 * 60 * 1000;
-  const useFile = Boolean(queueFile) || !usesPostgresFulfillmentQueue(env);
-  if (useFile) {
-    const file = queueFile ? path.resolve(queueFile) : fulfillmentQueueFile(env);
-    const claimsDir = `${file}.webhook-events.claims`;
-    let names = [];
-    try {
-      names = fs.readdirSync(claimsDir).filter((name) => name.endsWith('.claim'));
-    } catch {
-      return [];
-    }
-    const reclaimed = [];
-    for (const name of names) {
-      const claimFile = path.join(claimsDir, name);
-      let claim = null;
-      try {
-        claim = JSON.parse(fs.readFileSync(claimFile, 'utf8'));
-      } catch {
-        continue;
-      }
-      const claimedMs = Date.parse(claim?.claimed_at || '');
-      const stampMs = Number.isFinite(claimedMs) ? claimedMs : NaN;
-      if (!Number.isFinite(stampMs) || at.getTime() - stampMs < thresholdMs) continue;
-      try {
-        fs.unlinkSync(claimFile);
-      } catch {
-        continue;
-      }
-      reclaimed.push({
-        event_id: String(claim?.event_id ?? '').trim() || name.replace(/\.claim$/, ''),
-        recorded_at: new Date(stampMs).toISOString()
-      });
-    }
-    return reclaimed.sort((a, b) => a.recorded_at.localeCompare(b.recorded_at));
-  }
   const pg = client || await getPostgresClient(env);
   if (!pg) return [];
   const result = await pg.query(

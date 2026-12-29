@@ -46,22 +46,18 @@ function readWebhookMetrics(body) {
 }
 
 function readDeadLetterPending(body) {
-    const candidates = [
-        body?.paypal_webhook_dead_letters
-    ];
-    for (const candidate of candidates) {
-        if (typeof candidate === 'number' && Number.isFinite(candidate)) {
-            return { pending: Math.max(0, Math.floor(candidate)), error: null };
+    const candidate = body?.paypal_webhook_dead_letters;
+    if (typeof candidate === 'number' && Number.isFinite(candidate)) {
+        return { pending: Math.max(0, Math.floor(candidate)), error: null };
+    }
+    if (candidate && typeof candidate === 'object') {
+        const value = candidate.pending ?? candidate.count;
+        const n = Number(value);
+        if (Number.isFinite(n)) {
+            return { pending: Math.max(0, Math.floor(n)), error: candidate.error ? String(candidate.error).slice(0, 200) : null };
         }
-        if (candidate && typeof candidate === 'object') {
-            const value = candidate.pending ?? candidate.count ?? candidate.pending_count ?? candidate.total;
-            const n = Number(value);
-            if (Number.isFinite(n)) {
-                return { pending: Math.max(0, Math.floor(n)), error: candidate.error ? String(candidate.error).slice(0, 200) : null };
-            }
-            if (candidate.available === false) {
-                return { pending: 0, error: candidate.error ? String(candidate.error).slice(0, 200) : 'unavailable' };
-            }
+        if (candidate.available === false) {
+            return { pending: 0, error: candidate.error ? String(candidate.error).slice(0, 200) : 'unavailable' };
         }
     }
     return { pending: 0, error: 'unavailable' };

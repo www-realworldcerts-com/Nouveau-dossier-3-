@@ -50,22 +50,21 @@ function readDeadLetterPending(body) {
         body?.paypal_webhook_dead_letters
     ];
     for (const candidate of candidates) {
-        if (candidate === null) {
-            return { count: null, available: false, error: null };
-        }
         if (typeof candidate === 'number' && Number.isFinite(candidate)) {
-            return { count: Math.max(0, Math.floor(candidate)), available: true, error: null };
+            return { pending: Math.max(0, Math.floor(candidate)), error: null };
         }
         if (candidate && typeof candidate === 'object') {
-            if (candidate.available === false) {
-                return { count: null, available: false, error: candidate.error ? String(candidate.error).slice(0, 200) : null };
-            }
             const value = candidate.pending ?? candidate.count ?? candidate.pending_count ?? candidate.total;
             const n = Number(value);
-            if (Number.isFinite(n)) return { count: Math.max(0, Math.floor(n)), available: true, error: null };
+            if (Number.isFinite(n)) {
+                return { pending: Math.max(0, Math.floor(n)), error: candidate.error ? String(candidate.error).slice(0, 200) : null };
+            }
+            if (candidate.available === false) {
+                return { pending: 0, error: candidate.error ? String(candidate.error).slice(0, 200) : 'unavailable' };
+            }
         }
     }
-    return { count: null, available: false, error: null };
+    return { pending: 0, error: 'unavailable' };
 }
 
 /**
@@ -85,8 +84,7 @@ export async function probeCheckoutGate(url, { fetchImpl = globalThis.fetch, tim
         replay_protection: null,
         money: unreadMoney,
         webhookMetrics: unreadWebhookMetrics,
-        deadLetters: null,
-        deadLetterAvailable: false,
+        deadLetters: 0,
         deadLetterError: null,
         error
     });
@@ -117,8 +115,7 @@ export async function probeCheckoutGate(url, { fetchImpl = globalThis.fetch, tim
                 missing: Array.isArray(money?.missing) ? money.missing : []
             },
             webhookMetrics: readWebhookMetrics(body),
-            deadLetters: deadLetter.count,
-            deadLetterAvailable: deadLetter.available,
+            deadLetters: deadLetter.pending,
             deadLetterError: deadLetter.error,
             error: null
         };

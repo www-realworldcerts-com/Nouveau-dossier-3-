@@ -107,10 +107,11 @@ export async function pendingPaypalWebhookDeadLetterCount(env = process.env) {
     try {
         const { getPostgresClient } = await import('../data/postgres-store.mjs');
         const pg = await getPostgresClient(env);
-        if (!pg) return null;
+        if (!pg) return { available: false, pending: 0, error: null };
         const store = postgresWebhookDeadLetterStore(pg);
-        return await store.countPending();
-    } catch {
-        return null;
+        const count = await store.countPending();
+        return { available: true, pending: count, error: null };
+    } catch (error) {
+        return { available: false, pending: 0, error: String(error?.message ?? error).slice(0, 200) };
     }
 }

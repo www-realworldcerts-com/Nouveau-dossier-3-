@@ -2652,8 +2652,9 @@ export function detectSilentFailures({
             pending: deadLetterData.count,
             pending_count: deadLetterData.count,
             count: deadLetterData.count,
+            available: deadLetterData.available !== false,
             rows: deadLetterData.rows,
-            ...(deadLetterData.available === false ? { available: false, error: deadLetterData.error ?? null } : {})
+            ...(deadLetterData.error != null ? { error: deadLetterData.error } : {})
         }
         : null;
 
@@ -2913,8 +2914,8 @@ export async function runSilentFailureAudit({
         deadLetterError = deadLetterValue.error ? String(deadLetterValue.error).slice(0, 200) : 'unavailable';
         deadLetterValue = null;
     }
-    if (deadLetterValue == null && checkoutGate?.deadLetterAvailable === false && !deadLetterError) {
-        deadLetterError = checkoutGate.deadLetterError ? String(checkoutGate.deadLetterError).slice(0, 200) : 'unavailable';
+    if (checkoutGate?.deadLetterError != null && !deadLetterError) {
+        deadLetterError = String(checkoutGate.deadLetterError).slice(0, 200) || 'unavailable';
     }
     if (deadLetterValue == null && env?.DATABASE_URL) {
         try {

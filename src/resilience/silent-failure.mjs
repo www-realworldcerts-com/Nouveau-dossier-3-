@@ -2917,17 +2917,15 @@ export async function runSilentFailureAudit({
     if (checkoutGate?.deadLetterError != null && !deadLetterError) {
         deadLetterError = String(checkoutGate.deadLetterError).slice(0, 200) || 'unavailable';
     }
-    if (deadLetterValue == null && env?.DATABASE_URL) {
+    if (deadLetterValue == null) {
         try {
-            const { getPostgresClient } = await import('../data/postgres-store.mjs');
-            const pg = await getPostgresClient(env);
-            if (pg) {
-                const result = await pg.query(
-                    `SELECT COUNT(*)::int AS count FROM paypal_webhook_dead_letters WHERE status = 'PENDING'`
-                );
-                deadLetterValue = Number(result?.rows?.[0]?.count ?? 0);
+            const { pendingPaypalWebhookDeadLetterCount } = await import('../financial/paypal-webhook-dead-letter.mjs');
+            const report = await pendingPaypalWebhookDeadLetterCount(env);
+            if (report && report.available) {
+                deadLetterValue = Number(report.pending ?? 0);
             } else {
-                deadLetterError = 'no Postgres client';
+                deadLetterValue = null;
+                deadLetterError = report?.error ? String(report.error).slice(0, 200) : (deadLetterError || 'unavailable');
             }
         } catch (error) {
             deadLetterValue = null;

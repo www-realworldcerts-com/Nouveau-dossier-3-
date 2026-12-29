@@ -92,6 +92,11 @@ node scripts/swarm-doctor.mjs --clear-stale-freeze --ack-owner \
   delivery retries raises `FULFILLMENT_DELIVERY_EXHAUSTED` in that same tick.
   Findings are written to `data/resilience/incidents/` and
   `audits/autonomous/`; disable with `SWARM_TICK_AUDIT=false`.
+* After every local tick (`npm start`), the supervisor also runs
+  `node scripts/retry-paypal-webhook-dead-letters.mjs`. This retries pending
+  PayPal webhook revocations in `paypal_webhook_dead_letters` every 15 minutes,
+  like the CI workflow does. A pending event stays in the queue and is logged;
+  the supervisor keeps running.
 * `scripts/auto-restart-loop.js` also writes a `supervising` heartbeat between
   ticks (`next_tick_in_ms`), so a running supervisor is distinguishable from a
   dead one.

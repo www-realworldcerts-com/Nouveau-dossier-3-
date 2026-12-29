@@ -47,12 +47,7 @@ function readWebhookMetrics(body) {
 
 function readDeadLetterPending(body) {
     const candidates = [
-        body?.paypal_webhook_dead_letters,
-        body?.paypal_webhook_dead_letters_pending,
-        body?.dead_letters,
-        body?.dead_letter_pending,
-        body?.dead_letter_count,
-        body?.paypal_webhook_dead_letter_pending
+        body?.paypal_webhook_dead_letters
     ];
     for (const candidate of candidates) {
         if (typeof candidate === 'number' && Number.isFinite(candidate)) return Math.max(0, Math.floor(candidate));

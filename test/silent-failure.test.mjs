@@ -8,6 +8,7 @@ import test from 'node:test';
 
 import { buildPo, transitionPo } from '../src/procurement/po.mjs';
 import { probePaymentWebhook } from '../src/resilience/webhook-probe.mjs';
+import { probeCheckoutGate } from '../src/resilience/checkout-gate-probe.mjs';
 import {
     FINDING_CATALOG,
     buildRedressPlan,
@@ -1130,6 +1131,51 @@ test('object-shaped PayPal webhook dead letter inputs are counted', () => {
         assert.ok(finding, JSON.stringify(input));
         assert.equal(finding.evidence.pending_count, expected, JSON.stringify(input));
     }
+});
+
+test('a pending dead-letter count reported by the checkout gate is a finding', () => {
+    const checkoutGate = {
+        url: 'https://checkout.example/health',
+        status: 200,
+        reported: true,
+        blocks: false,
+        money: { reported: true, can_take_paid_order: true, missing: [] },
+        webhookMetrics: { reported: false, revoke_failed: {}, alert_failed: 0 },
+        deadLetters: 2
+    };
+    const { findings, evidence } = detectSilentFailures({
+        now: NOW,
+        ...cleanOptions({ checkoutGate })
+    });
+    const finding = findings.find(item => item.code === 'PAYPAL_WEBHOOK_DEAD_LETTER_PENDING');
+    assert.ok(finding);
+    assert.equal(finding.evidence.pending_count, 2);
+    assert.equal(evidence.webhook_dead_letters.pending, 2);
+});
+
+test('probe reads a pending dead-letter count from /health and the audit raises PAYPAL_WEBHOOK_DEAD_LETTER_PENDING from it', async (t) => {
+    const server = http.createServer((req, res) => {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({
+            config: { checkout_attempts: { blocks_checkout: false } },
+            paypal_webhook_dead_letters: 3
+        }));
+    });
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    t.after(() => server.close());
+    const url = `http://127.0.0.1:${server.address().port}/health`;
+
+    const gate = await probeCheckoutGate(url);
+    assert.equal(gate.deadLetters, 3);
+
+    const { findings, evidence } = detectSilentFailures({
+        now: NOW,
+        ...cleanOptions({ checkoutGate: gate })
+    });
+    const finding = findings.find(item => item.code === 'PAYPAL_WEBHOOK_DEAD_LETTER_PENDING');
+    assert.ok(finding, 'the audit raises the dead-letter finding from the probed count');
+    assert.equal(finding.evidence.pending_count, 3);
+    assert.equal(evidence.webhook_dead_letters.pending, 3);
 });
 
 test('unchanged webhook counters or no baseline add no finding', () => {

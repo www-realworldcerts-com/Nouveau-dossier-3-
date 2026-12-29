@@ -102,3 +102,15 @@ export function postgresWebhookDeadLetterStore(pg) {
     }
   };
 }
+
+export async function pendingPaypalWebhookDeadLetterCount(env = process.env) {
+    try {
+        const { getPostgresClient } = await import('../data/postgres-store.mjs');
+        const pg = await getPostgresClient(env);
+        if (!pg) return null;
+        const store = postgresWebhookDeadLetterStore(pg);
+        return await store.countPending();
+    } catch {
+        return null;
+    }
+}

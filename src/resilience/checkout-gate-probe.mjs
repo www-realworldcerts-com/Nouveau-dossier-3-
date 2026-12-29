@@ -45,6 +45,26 @@ function readWebhookMetrics(body) {
     };
 }
 
+function readDeadLetterPending(body) {
+    const candidates = [
+        body?.paypal_webhook_dead_letters,
+        body?.paypal_webhook_dead_letters_pending,
+        body?.dead_letters,
+        body?.dead_letter_pending,
+        body?.dead_letter_count,
+        body?.paypal_webhook_dead_letter_pending
+    ];
+    for (const candidate of candidates) {
+        if (typeof candidate === 'number' && Number.isFinite(candidate)) return Math.max(0, Math.floor(candidate));
+        if (candidate && typeof candidate === 'object') {
+            const value = candidate.pending ?? candidate.count ?? candidate.pending_count ?? candidate.total;
+            const n = Number(value);
+            if (Number.isFinite(n)) return Math.max(0, Math.floor(n));
+        }
+    }
+    return 0;
+}
+
 /**
  * Read the deployed gate. `reported` is false when the response carries no
  * gate verdict, so a 404, an HTML page or a partial body can never be read as
@@ -62,6 +82,7 @@ export async function probeCheckoutGate(url, { fetchImpl = globalThis.fetch, tim
         replay_protection: null,
         money: unreadMoney,
         webhookMetrics: unreadWebhookMetrics,
+        deadLetters: 0,
         error
     });
 
@@ -90,6 +111,7 @@ export async function probeCheckoutGate(url, { fetchImpl = globalThis.fetch, tim
                 missing: Array.isArray(money?.missing) ? money.missing : []
             },
             webhookMetrics: readWebhookMetrics(body),
+            deadLetters: readDeadLetterPending(body),
             error: null
         };
     } catch (error) {

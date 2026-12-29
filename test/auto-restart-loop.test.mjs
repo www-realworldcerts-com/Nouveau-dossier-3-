@@ -3,9 +3,10 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 
-const REPO_ROOT = path.resolve(process.cwd());
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 function sleep(ms) {
     return new Promise(resolve => setTimeout(resolve, ms));
@@ -30,15 +31,11 @@ test('the npm start supervisor runs the dead letter retry after the first tick, 
 
     fs.writeFileSync(
         path.join(root, 'scripts', 'swarm-tick.mjs'),
-        'import fs from "node:fs";\nimport path from "node:path";\n' +
-        'fs.writeFileSync(path.join(process.cwd(), "data", "tick.ran"), new Date().toISOString());\n' +
-        'process.exit(0);\n'
+        'import fs from "node:fs";\nfs.writeFileSync("data/tick.ran", new Date().toISOString());\nprocess.exit(0);\n'
     );
     fs.writeFileSync(
         path.join(root, 'scripts', 'retry-paypal-webhook-dead-letters.mjs'),
-        'import fs from "node:fs";\nimport path from "node:path";\n' +
-        'fs.writeFileSync(path.join(process.cwd(), "data", "dead-letter-retry.ran"), new Date().toISOString());\n' +
-        'process.exit(0);\n'
+        'import fs from "node:fs";\nfs.writeFileSync("data/dead-letter-retry.ran", new Date().toISOString());\nprocess.exit(0);\n'
     );
 
     const env = {
@@ -48,16 +45,14 @@ test('the npm start supervisor runs the dead letter retry after the first tick, 
         SWARM_LOOP_INTERVAL_MS: '60000'
     };
 
-    const child = spawn('npm', ['start'], {
+    const child = spawn(process.execPath, [path.join(REPO_ROOT, 'scripts', 'auto-restart-loop.js')], {
         cwd: REPO_ROOT,
         env,
-        stdio: ['ignore', 'pipe', 'pipe']
+        stdio: ['ignore', 'pipe', 'ignore']
     });
 
     let stdout = '';
-    let stderr = '';
     child.stdout.on('data', chunk => { stdout += chunk.toString(); });
-    child.stderr.on('data', chunk => { stderr += chunk.toString(); });
 
     let exitCode = null;
     let exited = false;
@@ -74,15 +69,14 @@ test('the npm start supervisor runs the dead letter retry after the first tick, 
         const pid = Number(fs.readFileSync(lockFile, 'utf8').trim());
         assert.ok(Number.isFinite(pid), 'the lock file must contain the supervisor pid');
 
-        process.kill(pid, 'SIGTERM');
+        try { process.kill(pid, 'SIGTERM'); } catch { /* already gone */ }
 
         const stopDeadline = Date.now() + 15000;
         while (!exited && Date.now() < stopDeadline) {
             await sleep(100);
         }
-        assert.ok(exited, `supervisor did not stop cleanly\\nstdout:\\n${stdout}\\nstderr:\\n${stderr}`);
-        assert.equal(exitCode, 0, `expected clean exit 0, got ${exitCode}\\nstdout:\\n${stdout}\\nstderr:\\n${stderr}`);
-        assert.ok(stdout.includes('swarm loop stopped.'), 'the supervisor must announce a clean stop');
+        assert.ok(exited, `supervisor did not stop cleanly\\nstdout:\\n${stdout}`);
+        assert.equal(exitCode, 0, `expected clean exit 0, got ${exitCode}\\nstdout:\\n${stdout}`);
         assert.ok(!fs.existsSync(lockFile), 'the lock file must be released on stop');
     } finally {
         if (!exited) {

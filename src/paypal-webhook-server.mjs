@@ -35,6 +35,7 @@ import { addSecurityHeaders, validateRequest } from "./security-middleware.mjs";
 import { courseMaterialFor, escapeHtml, fulfillPaidOrder, verifyAccessToken } from "./financial/fulfillment-service.mjs";
 import { isOrderRevoked, processPayPalRevocationEvent } from "./financial/access-revocation.mjs";
 import { webhookMetricsReport } from "./financial/paypal-webhook-metrics.mjs";
+import { pendingPaypalWebhookDeadLetterCount } from "./financial/paypal-webhook-dead-letter.mjs";
 import { isCourseSellable } from "./sales/course-content.mjs";
 import { fulfillVerifiedWebhookEvent } from "./financial/webhook-fulfillment.mjs";
 import { loadCourseCatalog, productsFromCatalog, storefrontPricePayload } from "./sales/course-catalog.mjs";
@@ -1779,6 +1780,7 @@ if (args.check === true || args["config-check"] === true) {
       // A real connection and table check. Order creation and capture answer
       // 503 while this fails, so money readiness must include the same verdict.
       const storageReadiness = await checkCheckoutStorageReadiness();
+      const pendingDeadLetters = await pendingPaypalWebhookDeadLetterCount();
       json(res, 200, {
         ok: true,
         live: getEnvBool("SWARM_LIVE", false),
@@ -1801,6 +1803,7 @@ if (args.check === true || args["config-check"] === true) {
         // Counters for webhook claim, revocation, support alert and outcome
         // saves, so a failed revocation is visible without reading logs.
         paypal_webhook_metrics: await webhookMetricsReport(),
+        paypal_webhook_dead_letters: pendingDeadLetters,
         startupConfigError
       });
       return;

@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { getPostgresClient, postgresUrlFromEnv } from '../../data/postgres-store.mjs';
+import { getPostgresClient, isConnectionPool, postgresUrlFromEnv } from '../../data/postgres-store.mjs';
 import { detectServerlessRuntime, SERVERLESS_RUNTIME_LABELS as RUNTIME_LABELS } from '../../security/storage-classification.mjs';
 
 const DEFAULT_QUEUE_FILE = path.resolve(
@@ -342,7 +342,7 @@ export function createPostgresFulfillmentQueue({ client }) {
 
     async withOrderLock(orderId, work) {
       const key = `fulfillment_order:${String(orderId ?? '').trim()}`;
-      const ownsConnection = typeof client.connect === 'function';
+      const ownsConnection = isConnectionPool(client);
       const connection = ownsConnection ? await client.connect() : client;
       try {
         await connection.query('SELECT pg_advisory_lock(hashtext($1))', [key]);

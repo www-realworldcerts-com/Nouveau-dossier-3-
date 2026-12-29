@@ -408,7 +408,7 @@ test('a PayPal dispute closed in the buyer favor keeps the buyer access link rev
     assert.equal(resolved.statusCode, 200, resolved.body);
     const payload = JSON.parse(resolved.body);
     assert.equal(payload.accessRevocation.applied, false);
-    assert.equal(payload.accessRevocation.reason, 'DISPUTE_NOT_SELLER_FAVOUR');
+    assert.equal(payload.accessRevocation.reason, 'DISPUTE_BUYER_FAVOUR');
     assert.equal(await isOrderRevoked('ORDER-WH-DISPUTE-LOST-1', { env: {}, queueFile }), true);
     assert.equal((await getAccess('ORDER-WH-DISPUTE-LOST-1')).statusCode, 410);
     assert.equal(sentEmails.length, 0);
@@ -873,64 +873,128 @@ test('a seller-won dispute that cannot restore access emails support', async () 
   assert.match(sent[0].text, /ORDER-WH-RESTORE-FAIL-1/);
 });
 
-test('an expired Postgres webhook claim is reclaimed and the event is processed', async () => {
-  const row = {
-    order_id: 'ORDER-WH-RECLAIM-PG-1',
-    capture_id: 'CAP-WH-RECLAIM-PG-1',
+
+
+test('a buyer-favour dispute resolution blocks a later seller-favour resolution from restoring access', async () => {
+  fs.appendFileSync(queueFile, JSON.stringify({
+    order_id: 'ORDER-WH-BF-1',
+    capture_id: 'CAP-WH-BF-1',
     status: 'DELIVERED',
-    payload: { order_id: 'ORDER-WH-RECLAIM-PG-1', status: 'DELIVERED', timestamp: '2026-12-21T09:00:00.000Z' }
-  };
+    amount: 19.00,
+    currency: 'USD'
+  }) + '\n');
 
-  const client = {
-    async query(text) {
-      const sql = String(text).replace(/\s+/g, ' ').trim();
-      if (sql.startsWith('SELECT pg_try_advisory_lock') || sql.startsWith('SELECT pg_advisory_lock')) {
-        return { rows: [{ locked: true, pg_advisory_lock: true }] };
-      }
-      if (sql.startsWith('SELECT pg_advisory_unlock')) {
-        return { rows: [{ pg_advisory_unlock: true }] };
-      }
-      if (sql.startsWith('SELECT order_id FROM fulfillment_queue WHERE capture_id')) {
-        return { rows: [{ order_id: row.order_id }] };
-      }
-      if (sql.startsWith('SELECT * FROM fulfillment_queue WHERE order_id')) {
-        return { rows: [row] };
-      }
-      if (sql.startsWith('INSERT INTO fulfillment_queue') || sql.startsWith('UPDATE fulfillment_queue')) {
-        row.status = 'REFUNDED';
-        row.payload = { ...row.payload, status: 'REFUNDED', access_revoked: true };
-        return { rows: [], rowCount: 1 };
-      }
-      if (sql.toLowerCase().includes('paypal_webhook_events')) {
-        if (sql.toLowerCase().startsWith('select outcome')) return { rows: [] };
-        return { rows: [{ event_id: 'refund:REF-WH-RECLAIM-PG-1' }], rowCount: 1 };
-      }
-      if (sql === 'BEGIN' || sql === 'COMMIT' || sql === 'ROLLBACK') return { rows: [] };
-      if (sql.startsWith('SELECT')) return { rows: [] };
-      throw new Error(`unexpected query: ${sql}`);
+  const restoreFetch = fakePayPal();
+  try {
+    for (const disputeId of ['PP-D-BF-A', 'PP-D-BF-B']) {
+      const created = await postWebhook({
+        id: `WH-BF-CREATE-${disputeId}`,
+        event_type: 'CUSTOMER.DISPUTE.CREATED',
+        create_time: '2026-12-21T13:00:00.000Z',
+        resource: {
+          dispute_id: disputeId,
+          disputed_transactions: [{ seller_transaction_id: 'CAP-WH-BF-1' }]
+        }
+      });
+      assert.equal(created.statusCode, 200, created.body);
+      assert.equal(JSON.parse(created.body).accessRevocation.reason, 'REVOKED');
     }
-  };
 
-  const result = await processPayPalRevocationEvent({
-    id: 'WH-RECLAIM-PG-1',
-    event_type: 'PAYMENT.CAPTURE.REFUNDED',
-    create_time: '2026-12-21T10:00:00.000Z',
-    resource: {
-      id: 'REF-WH-RECLAIM-PG-1',
-      status: 'COMPLETED',
-      amount: { value: '19.00', currency_code: 'USD' },
-      links: [
-        { rel: 'self', href: 'https://api.paypal.com/v2/payments/refunds/REF-WH-RECLAIM-PG-1' },
-        { rel: 'up', href: 'https://api.paypal.com/v2/payments/captures/CAP-WH-RECLAIM-PG-1' }
-      ]
-    }
-  }, {
-    env: { DATABASE_URL: 'postgres://test', RESEND_API_KEY: 're_test', PAYPAL_WEBHOOK_STUCK_PROCESSING_MS: '1' },
-    client,
-    now: new Date('2026-12-21T10:00:00.000Z')
-  });
+    const buyerFavour = await postWebhook({
+      id: 'WH-BF-BUYER-RESOLVE-1',
+      event_type: 'CUSTOMER.DISPUTE.RESOLVED',
+      create_time: '2026-12-21T13:10:00.000Z',
+      resource: {
+        dispute_id: 'PP-D-BF-A',
+        status: 'RESOLVED',
+        dispute_outcome: { outcome_code: 'RESOLVED_BUYER_FAVOUR' },
+        disputed_transactions: [{ seller_transaction_id: 'CAP-WH-BF-1' }]
+      }
+    });
+    assert.equal(buyerFavour.statusCode, 200, buyerFavour.body);
+    const buyerPayload = JSON.parse(buyerFavour.body);
+    assert.equal(buyerPayload.accessRevocation.applied, false);
+    assert.equal(buyerPayload.accessRevocation.reason, 'DISPUTE_BUYER_FAVOUR');
+    assert.equal(await isOrderRevoked('ORDER-WH-BF-1', { env: {}, queueFile }), true);
 
-  assert.equal(result.applied, true);
-  assert.equal(result.reason, 'REVOKED');
-  assert.equal(result.deduped, undefined);
+    const sellerFavour = await postWebhook({
+      id: 'WH-BF-SELLER-RESOLVE-1',
+      event_type: 'CUSTOMER.DISPUTE.RESOLVED',
+      create_time: '2026-12-21T13:20:00.000Z',
+      resource: {
+        dispute_id: 'PP-D-BF-B',
+        status: 'RESOLVED',
+        dispute_outcome: { outcome_code: 'RESOLVED_SELLER_FAVOUR' },
+        disputed_transactions: [{ seller_transaction_id: 'CAP-WH-BF-1' }]
+      }
+    });
+    assert.equal(sellerFavour.statusCode, 200, sellerFavour.body);
+    const sellerPayload = JSON.parse(sellerFavour.body);
+    assert.equal(sellerPayload.accessRevocation.applied, false);
+    assert.equal(sellerPayload.accessRevocation.reason, 'BUYER_FAVOUR_WON');
+    assert.equal(await isOrderRevoked('ORDER-WH-BF-1', { env: {}, queueFile }), true);
+  } finally {
+    restoreFetch();
+  }
+});
+
+test('a buyer-favour dispute resolution that leaves open_dispute_count at zero does not let a later seller-favour resolution restore access', async () => {
+  fs.appendFileSync(queueFile, JSON.stringify({
+    order_id: 'ORDER-WH-BF-ZERO-1',
+    capture_id: 'CAP-WH-BF-ZERO-1',
+    status: 'DELIVERED',
+    amount: 19.00,
+    currency: 'USD'
+  }) + '\n');
+
+  const restoreFetch = fakePayPal();
+  try {
+    const created = await postWebhook({
+      id: 'WH-BF-ZERO-CREATE-1',
+      event_type: 'CUSTOMER.DISPUTE.CREATED',
+      create_time: '2026-12-21T13:00:00.000Z',
+      resource: {
+        dispute_id: 'PP-D-BF-ZERO-A',
+        disputed_transactions: [{ seller_transaction_id: 'CAP-WH-BF-ZERO-1' }]
+      }
+    });
+    assert.equal(created.statusCode, 200, created.body);
+    assert.equal(JSON.parse(created.body).accessRevocation.reason, 'REVOKED');
+
+    const buyerFavour = await postWebhook({
+      id: 'WH-BF-ZERO-BUYER-RESOLVE-1',
+      event_type: 'CUSTOMER.DISPUTE.RESOLVED',
+      create_time: '2026-12-21T13:10:00.000Z',
+      resource: {
+        dispute_id: 'PP-D-BF-ZERO-A',
+        status: 'RESOLVED',
+        dispute_outcome: { outcome_code: 'RESOLVED_BUYER_FAVOUR' },
+        disputed_transactions: [{ seller_transaction_id: 'CAP-WH-BF-ZERO-1' }]
+      }
+    });
+    assert.equal(buyerFavour.statusCode, 200, buyerFavour.body);
+    const buyerPayload = JSON.parse(buyerFavour.body);
+    assert.equal(buyerPayload.accessRevocation.applied, false);
+    assert.equal(buyerPayload.accessRevocation.reason, 'DISPUTE_BUYER_FAVOUR');
+    assert.equal(await isOrderRevoked('ORDER-WH-BF-ZERO-1', { env: {}, queueFile }), true);
+
+    const sellerFavour = await postWebhook({
+      id: 'WH-BF-ZERO-SELLER-RESOLVE-1',
+      event_type: 'CUSTOMER.DISPUTE.RESOLVED',
+      create_time: '2026-12-21T13:20:00.000Z',
+      resource: {
+        dispute_id: 'PP-D-BF-ZERO-B',
+        status: 'RESOLVED',
+        dispute_outcome: { outcome_code: 'RESOLVED_SELLER_FAVOUR' },
+        disputed_transactions: [{ seller_transaction_id: 'CAP-WH-BF-ZERO-1' }]
+      }
+    });
+    assert.equal(sellerFavour.statusCode, 200, sellerFavour.body);
+    const sellerPayload = JSON.parse(sellerFavour.body);
+    assert.equal(sellerPayload.accessRevocation.applied, false);
+    assert.equal(sellerPayload.accessRevocation.reason, 'BUYER_FAVOUR_WON');
+    assert.equal(await isOrderRevoked('ORDER-WH-BF-ZERO-1', { env: {}, queueFile }), true);
+  } finally {
+    restoreFetch();
+  }
 });

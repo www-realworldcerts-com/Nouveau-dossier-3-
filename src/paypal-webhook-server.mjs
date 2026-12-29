@@ -34,6 +34,7 @@ import { enforceAuthorityProtocol } from "./authority.mjs";
 import { addSecurityHeaders, validateRequest } from "./security-middleware.mjs";
 import { courseMaterialFor, escapeHtml, fulfillPaidOrder, verifyAccessToken } from "./financial/fulfillment-service.mjs";
 import { isOrderRevoked, processPayPalRevocationEvent } from "./financial/access-revocation.mjs";
+import { webhookMetricsReport } from "./financial/paypal-webhook-metrics.mjs";
 import { isCourseSellable } from "./sales/course-content.mjs";
 import { fulfillVerifiedWebhookEvent } from "./financial/webhook-fulfillment.mjs";
 import { loadCourseCatalog, productsFromCatalog, storefrontPricePayload } from "./sales/course-catalog.mjs";
@@ -1797,6 +1798,9 @@ if (args.check === true || args["config-check"] === true) {
         // A serverless deployment without Postgres fails on the first paid
         // order or refund, so show the backend and any misconfiguration here.
         fulfillment_storage: fulfillmentStorageReport(process.env, storageReadiness),
+        // Counters for webhook claim, revocation, support alert and outcome
+        // saves, so a failed revocation is visible without reading logs.
+        paypal_webhook_metrics: await webhookMetricsReport(),
         startupConfigError
       });
       return;

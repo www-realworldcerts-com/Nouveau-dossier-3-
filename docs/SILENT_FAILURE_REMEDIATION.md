@@ -45,6 +45,8 @@ owner authorization and is never inferred by the swarm.
 | `AUDIT_BLINDSPOT` | medium | No audit entry for 7 days while heartbeats keep arriving |
 | `PAYMENT_WEBHOOK_UNREACHABLE` | critical | Public webhook probe returns anything but `400 invalid_json` |
 | `CHECKOUT_GATE_BLOCKED` | critical | The deployed `/health` reports `blocks_checkout=true` |
+| `PAYPAL_WEBHOOK_REVOCATION_FAILED` | critical | The deployed `/health` reports more failed PayPal webhook revocations or restorations than the previous audit |
+| `PAYPAL_WEBHOOK_ALERT_FAILED` | high | The deployed `/health` reports more failed PayPal webhook support alerts than the previous audit |
 | `STOREFRONT_NOT_TRANSACTIONAL` | critical | An origin 200 response proves static HTML with no application runtime/API |
 | `STOREFRONT_UNREACHABLE` | warning | DNS/timeout/connection failure or persistent 502/503/504 after retries |
 | `STOREFRONT_HTTP_ERROR` | warning | The origin answered with an unexpected 4xx/5xx status |

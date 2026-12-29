@@ -254,7 +254,8 @@ export async function refundPaidOrder({
     fetchImpl,
     emailApiKey,
     emailFrom,
-    supportEmail
+    supportEmail,
+    existingEntry
   };
 
   // PayPal may already hold the refund even when the queue row is missing or
@@ -305,7 +306,8 @@ async function recordRefund({
   fetchImpl,
   emailApiKey,
   emailFrom,
-  supportEmail
+  supportEmail,
+  existingEntry = null
 }) {
   const productName = product?.name || details.productName || 'Paid order';
   let email = null;
@@ -337,6 +339,8 @@ async function recordRefund({
     currency: details.currency,
     status: 'REFUNDED',
     access_revoked: true,
+    // Keep the marker so a later seller-favour dispute cannot restore access.
+    ...(existingEntry?.buyer_favour_won === true ? { buyer_favour_won: true } : {}),
     revoked_at: revokedAt,
     refunded_by: refundedBy,
     refunded_at: revokedAt,

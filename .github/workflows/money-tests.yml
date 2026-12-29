@@ -195,7 +195,6 @@ jobs:
       RESEND_API_KEY: re_test_ci
       FULFILLMENT_SUPPORT_EMAIL: support@realworldcerts.com
       FULFILLMENT_FROM_EMAIL: billing@realworldcerts.com
-      PAYPAL_WEBHOOK_STUCK_PROCESSING_MS: '1'
 
     steps:
       - name: Checkout
@@ -210,8 +209,34 @@ jobs:
       - name: Install dependencies
         run: npm ci --no-audit --no-fund
 
+      - name: Verify Postgres 16 is in use
+        # PGlite cannot prove the claim lock or the rollback on a real server.
+        # Without this check a missing DATABASE_URL would fall back to PGlite
+        # and the job would pass without testing Postgres.
+        run: |
+          node --input-type=module -e '
+          import pg from "pg";
+          const url = process.env.DATABASE_URL || "";
+          if (!/^postgres(ql)?:\/\//.test(url) || /pglite/i.test(url)) {
+            throw new Error("DATABASE_URL is not a Postgres server URL");
+          }
+          const client = new pg.Client({ connectionString: url });
+          await client.connect();
+          try {
+            const { rows } = await client.query("SHOW server_version_num");
+            const version = Number(rows[0].server_version_num);
+            if (Math.trunc(version / 10000) !== 16) {
+              throw new Error("expected PostgreSQL 16, got server_version_num " + version);
+            }
+            const server = await client.query("SHOW server_version");
+            console.log("PostgreSQL " + server.rows[0].server_version);
+          } finally {
+            await client.end();
+          }
+          '
+
       - name: Apply migrations
         run: npm run db:migrate
 
       - name: Run webhook claim and reconciliation tests against Postgres
-        run: node --test test/webhook-claim-pglite.test.mjs test/refund-reconciliation-postgres.test.mjs
+        run: npm run test:webhook-claims

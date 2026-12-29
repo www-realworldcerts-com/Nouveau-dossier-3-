@@ -3,7 +3,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
-import { getPostgresClient } from '../data/postgres-store.mjs';
+import { getPostgresClient, isConnectionPool } from '../data/postgres-store.mjs';
 import {
   appendFulfillmentQueueEntry,
   createPostgresFulfillmentQueue,
@@ -14,13 +14,8 @@ import {
 } from '../real/fulfillment/PostgresFulfillmentQueue.mjs';
 import { readFulfillmentQueue } from '../real/fulfillment/paypal-reconciliation.mjs';
 import { DEFAULT_SUPPORT_EMAIL, sendResendEmail } from './fulfillment-service.mjs';
-import {
-  getSavedWebhookEventOutcome,
-  isRevokedRecord,
-  isSellerFavourOutcome,
-  listStuckPayPalWebhookEvents,
-  reclaimExpiredPayPalWebhookClaims
-} from './access-revocation.mjs';
+import { isRevokedRecord, isSellerFavourOutcome } from './access-revocation.mjs';
+import { getSavedWebhookEventOutcome } from './paypal-webhook-claim-store.mjs';
 
 /**
  * Compare PayPal refunds and disputes with the fulfillment queue. A refunded
@@ -205,7 +200,6 @@ function fileFulfillmentQueue(file) {
 
 const FILE_RUN_STATE_KEY = '__last_success_at';
 const FILE_WATCHDOG_ALERT_KEY = '__watchdog_alert_at';
-const FILE_STUCK_WEBHOOK_ALERT_KEY = '__stuck_webhook_alert_at';
 const FILE_WATCHDOG_ANCHOR_KEY = '__watchdog_anchor_at';
 const FILE_RUN_HEALTH_ANCHOR_KEY = '__run_health_anchor_at';
 const FILE_SCAN_FAILURE_ALERT_PREFIX = '__scan_failure_alert_at:';
@@ -277,7 +271,6 @@ function fileAlertStateStore(file) {
       }
       const lastSuccessAt = fileStamp(raw, FILE_RUN_STATE_KEY);
       const lastAlertAt = fileStamp(raw, FILE_WATCHDOG_ALERT_KEY);
-      const stuckWebhookAlertAt = fileStamp(raw, FILE_STUCK_WEBHOOK_ALERT_KEY);
       const scanFailureAlertAt = {};
       const scanFailureAnchorAt = {};
       for (const [key, value] of Object.entries(raw)) {
@@ -294,7 +287,6 @@ function fileAlertStateStore(file) {
         lastSuccessAt,
         lastAlertAt,
         runHealthAnchorAt: fileStamp(raw, FILE_RUN_HEALTH_ANCHOR_KEY),
-        stuckWebhookAlertAt,
         scanFailureAlertAt,
         scanFailureAnchorAt
       };
@@ -375,11 +367,6 @@ function fileAlertStateStore(file) {
       }
       write(raw);
     },
-    async saveStuckWebhookAlert(at = new Date()) {
-      const raw = read();
-      raw[FILE_STUCK_WEBHOOK_ALERT_KEY] = new Date(at).toISOString();
-      write(raw);
-    },
     async markResolved(fingerprint, at = new Date(), reason = null) {
       const raw = read();
       if (!(fingerprint in raw)) {
@@ -439,7 +426,6 @@ const CREATE_WATCHDOG_ALERT_TABLE = `CREATE TABLE IF NOT EXISTS refund_reconcili
 const RUN_JOB = 'refund_reconciliation';
 const RUN_WATCHDOG_ANCHOR_JOB = 'refund_reconciliation_watchdog_anchor';
 const RUN_HEALTH_ANCHOR_JOB = 'refund_reconciliation_run_health_anchor';
-const RUN_STUCK_WEBHOOK_ALERT_JOB = 'refund_reconciliation_stuck_webhook';
 const RUN_SCAN_FAILURE_JOB_PREFIX = 'refund_reconciliation_scan_failure:';
 const RUN_SCAN_FAILURE_ANCHOR_JOB_PREFIX = 'refund_reconciliation_scan_failure_anchor:';
 const RUN_LOCK_KEY = 'refund_reconciliation_run';
@@ -544,8 +530,7 @@ function postgresAlertStateStore(pg) {
         lastAlertAt: await loadAlertTime(RUN_JOB),
         runHealthAnchorAt: await loadAlertTime(RUN_HEALTH_ANCHOR_JOB),
         scanFailureAlertAt,
-        scanFailureAnchorAt,
-        stuckWebhookAlertAt: await loadAlertTime(RUN_STUCK_WEBHOOK_ALERT_JOB)
+        scanFailureAnchorAt
       };
     },
     async loadRunState(at = new Date()) {
@@ -684,9 +669,6 @@ function postgresAlertStateStore(pg) {
         await saveAlertTime(`${RUN_SCAN_FAILURE_ANCHOR_JOB_PREFIX}${source}`);
       }
     },
-    async saveStuckWebhookAlert() {
-      await saveAlertTime(RUN_STUCK_WEBHOOK_ALERT_JOB);
-    },
     async markResolved(fingerprint, at = new Date(), reason = null) {
       await ensureTable();
       const result = await query(
@@ -731,7 +713,7 @@ function postgresAlertStateStore(pg) {
     },
     /** Hold a session advisory lock on one connection for one scan or watchdog check. */
     async withRunLock(work, key = RUN_LOCK_KEY) {
-      const connection = typeof pg.connect === 'function' ? await pg.connect() : pg;
+      const connection = isConnectionPool(pg) ? await pg.connect() : pg;
       try {
         const result = await connection.query(
           'SELECT pg_try_advisory_lock(hashtext($1)) AS locked',
@@ -1249,34 +1231,6 @@ async function maybeSendScanFailureAlert(errors, { env, fetchImpl, store, at, lo
   return result;
 }
 
-async function maybeSendStuckWebhookAlert(events, { env = process.env, fetchImpl = globalThis.fetch, store = null, at = new Date(), loadedState = null } = {}) {
-  const nowMs = Date.parse(loadedState?.now || '') || at.getTime();
-  const lastMs = Date.parse(loadedState?.stuckWebhookAlertAt || '');
-  const cooldownMs = alertCooldownMs(env);
-  if (Number.isFinite(lastMs) && nowMs - lastMs < cooldownMs) {
-    return { ok: true, skipped: 'THROTTLED' };
-  }
-  const result = await sendStuckWebhookAlert(events, { env, fetchImpl });
-  if (result.ok === true && store) {
-    await store.saveStuckWebhookAlert(at);
-  }
-  return result;
-}
-
-async function sendStuckWebhookAlert(events, { env = process.env, fetchImpl = globalThis.fetch } = {}) {
-  const count = events.length;
-  const subject = `ACTION REQUIRED: ${count} PayPal webhook event${count === 1 ? '' : 's'} stuck in PROCESSING`;
-  const lines = events.map((item) => `- ${item.event_id} (claimed at ${item.recorded_at})`);
-  const text = [
-    `The scheduled PayPal reconciliation found ${count} webhook claim${count === 1 ? '' : 's'} that stayed in PROCESSING longer than the stuck threshold.`,
-    ...lines,
-    'A PROCESSING row blocks PayPal retries for that event. Check the webhook logs for the event IDs above. If no live request owns a row, delete or release it so a retry can act, then replay the PayPal webhook. See docs/PAYPAL_WEBHOOK_CLAIMS_RUNBOOK.md.'
-  ].join('\n\n');
-  const to = supportAddress(env);
-  const result = await sendRefundAlertEmail({ to, subject, text }, { env, fetchImpl });
-  return { to, ...result };
-}
-
 async function sendLiveAccessAlert(orders, { env = process.env, fetchImpl = globalThis.fetch, reminder = false, anchor = null } = {}) {
   const count = orders.length;
   const prefix = reminder ? 'ACTION REQUIRED (REMINDER)' : 'ACTION REQUIRED';
@@ -1755,43 +1709,6 @@ export async function reconcileRefundedAccess({
       await alertStateStore.updateDetails(refundUpdates);
     }
 
-    let stuckWebhookEvents = [];
-    try {
-      stuckWebhookEvents = await listStuckPayPalWebhookEvents({
-        env,
-        client: client ? connectionScopedClient(client) : null,
-        now: clockAt
-      });
-    } catch (error) {
-      process.stderr.write(
-        `FINDING PAYPAL_WEBHOOK_STUCK_CHECK_FAILED [warning] Could not read stuck PayPal webhook claims: ` +
-        `${error?.message ?? error}.\n`
-      );
-    }
-    const stuckWebhookAlert = alertSupport && stuckWebhookEvents.length
-      ? await maybeSendStuckWebhookAlert(stuckWebhookEvents, {
-        env,
-        fetchImpl,
-        store: alertStateStore,
-        at: clockAt,
-        loadedState: alertState
-      })
-      : null;
-
-    let reclaimedWebhookEvents = [];
-    try {
-      reclaimedWebhookEvents = await reclaimExpiredPayPalWebhookClaims({
-        env,
-        client: client ? connectionScopedClient(client) : null,
-        now: clockAt
-      });
-    } catch (error) {
-      process.stderr.write(
-        `FINDING PAYPAL_WEBHOOK_RECLAIM_FAILED [warning] Could not reclaim expired PayPal webhook claims: ` +
-        `${error?.message ?? error}.\n`
-      );
-    }
-
     const runHealth = assessRunHealth({
       lastSuccessAt: alertState?.lastSuccessAt || null,
       at: clockAt,
@@ -1857,11 +1774,6 @@ export async function reconcileRefundedAccess({
       auto_revoke_failures: autoRevokeFailures,
       alert,
       scan_error_alert: scanErrorAlert,
-      stuck_webhook_event_count: stuckWebhookEvents.length,
-      stuck_webhook_events: stuckWebhookEvents,
-      stuck_webhook_alert: stuckWebhookAlert,
-      reclaimed_webhook_event_count: reclaimedWebhookEvents.length,
-      reclaimed_webhook_events: reclaimedWebhookEvents,
       run_health: runHealth,
       errors: loaded.errors
     };
@@ -1887,11 +1799,6 @@ export async function reconcileRefundedAccess({
         auto_revoke_failures: [],
         alert: null,
         scan_error_alert: null,
-        stuck_webhook_event_count: 0,
-        stuck_webhook_events: [],
-        stuck_webhook_alert: null,
-        reclaimed_webhook_event_count: 0,
-        reclaimed_webhook_events: [],
         run_health: null,
         errors: []
       };

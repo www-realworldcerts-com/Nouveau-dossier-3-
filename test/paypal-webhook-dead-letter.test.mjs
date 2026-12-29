@@ -1,0 +1,246 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import test from 'node:test';
+
+const useRealPostgres = Boolean(process.env.DATABASE_URL && !/pglite/i.test(process.env.DATABASE_URL));
+const MIGRATIONS_DIR = new URL('../db/migrations/', import.meta.url);
+const migrations = fs.readdirSync(MIGRATIONS_DIR)
+  .filter((name) => /^\d+_.*\.up\.sql$/.test(name))
+  .sort();
+
+let db;
+let pglite;
+let connectReal = null;
+
+if (useRealPostgres) {
+  const { getPostgresClient } = await import('../src/data/postgres-store.mjs');
+  const realClient = await getPostgresClient();
+  db = { query: (text, params = []) => realClient.query(text, params) };
+  connectReal = () => realClient.connect();
+  for (const name of migrations) {
+    await realClient.query(fs.readFileSync(new URL(name, MIGRATIONS_DIR), 'utf8'));
+  }
+  await realClient.query(
+    `TRUNCATE TABLE fulfillment_queue, paypal_webhook_dead_letters,
+       paypal_webhook_events, paypal_webhook_metrics`
+  );
+} else {
+  const { PGlite } = await import('@electric-sql/pglite');
+  pglite = new PGlite();
+  for (const name of migrations) {
+    await pglite.exec(fs.readFileSync(new URL(name, MIGRATIONS_DIR), 'utf8'));
+  }
+  db = { query: (text, params = []) => pglite.query(text, params) };
+}
+
+test.after(async () => {
+  if (pglite) await pglite.close();
+});
+
+process.env.PAYPAL_WEBHOOK_ID = 'WH-TEST-123';
+process.env.PAYPAL_CLIENT_ID = 'test-client';
+process.env.PAYPAL_CLIENT_SECRET = 'test-secret';
+process.env.SWARM_LIVE = 'false';
+process.env.FULFILLMENT_ENABLED = 'true';
+process.env.FULFILLMENT_ACCESS_SECRET = 'dead-letter-secret';
+process.env.RESEND_API_KEY = 're_test_dead_letter';
+process.env.FULFILLMENT_SUPPORT_EMAIL = 'support@realworldcerts.com';
+process.env.FULFILLMENT_FROM_EMAIL = 'billing@realworldcerts.com';
+process.env.DATABASE_URL ||= 'postgres://pglite-dead-letter/test';
+delete process.env.FULFILLMENT_QUEUE_FILE;
+
+const { processPayPalRevocationEvent } = await import('../src/financial/access-revocation.mjs');
+const { retryPaypalWebhookDeadLetters } = await import('../src/financial/paypal-webhook-retry.mjs');
+
+const env = { ...process.env };
+
+async function insertQueueRow(orderId, captureId) {
+  const payload = { order_id: orderId, capture_id: captureId, status: 'DELIVERED', timestamp: '2026-12-26T00:00:00.000Z' };
+  await db.query(
+    `INSERT INTO fulfillment_queue (order_id, capture_id, status, payload)
+     VALUES ($1, $2, $3, $4::jsonb)
+     ON CONFLICT (order_id) DO UPDATE SET capture_id = EXCLUDED.capture_id, status = EXCLUDED.status, payload = EXCLUDED.payload`,
+    [orderId, captureId, 'DELIVERED', JSON.stringify(payload)]
+  );
+}
+
+function refundEvent({ eventId, refundId, captureId }) {
+  return {
+    id: eventId,
+    event_type: 'PAYMENT.CAPTURE.REFUNDED',
+    create_time: '2026-12-27T10:00:00.000Z',
+    resource: {
+      id: refundId,
+      status: 'COMPLETED',
+      amount: { value: '19.00', currency_code: 'USD' },
+      links: [
+        { rel: 'self', href: `https://api.paypal.com/v2/payments/refunds/${refundId}` },
+        { rel: 'up', href: `https://api.paypal.com/v2/payments/captures/${captureId}` }
+      ]
+    }
+  };
+}
+
+function queuedPool({ failQueueWrites }) {
+  const guard = (run) => async (text, params = []) => {
+    const sql = String(text).replace(/\s+/g, ' ').trim();
+    if (failQueueWrites() && /^(INSERT|UPDATE) INTO fulfillment_queue\b/i.test(sql)) {
+      throw new Error('connection lost');
+    }
+    return run(text, params);
+  };
+  const pool = {
+    async query(text, params = []) { return guard((t, p) => db.query(t, p))(text, params); }
+  };
+  pool.connect = async () => {
+    if (!connectReal) {
+      return {
+        query: guard((text, params) => db.query(text, params)),
+        release() {}
+      };
+    }
+    const connection = await connectReal();
+    return {
+      query: guard((text, params) => connection.query(text, params)),
+      release: () => connection.release()
+    };
+  };
+  return pool;
+}
+
+function emailFetch(status) {
+  return async (url) => {
+    if (!String(url).includes('api.resend.com')) throw new Error(`unexpected fetch: ${url}`);
+    return new Response(JSON.stringify(status >= 400 ? { message: 'alert down' } : { id: 'email-1' }), {
+      status,
+      headers: { 'content-type': 'application/json' }
+    });
+  };
+}
+
+for (const mode of useRealPostgres ? ['real-postgres'] : ['pglite']) {
+  test(`[${mode}] a failed revocation with a failed alert is saved and a retry revokes and resolves it`, async () => {
+    await insertQueueRow('ORDER-DLQ-1', 'CAP-DLQ-1');
+    let failQueue = true;
+    const client = queuedPool({ failQueueWrites: () => failQueue });
+    const event = refundEvent({ eventId: 'WH-DLQ-1', refundId: 'REF-DLQ-1', captureId: 'CAP-DLQ-1' });
+
+    const first = await processPayPalRevocationEvent(event, {
+      env,
+      client,
+      fetchImpl: emailFetch(500),
+      now: new Date('2026-12-27T10:00:00.000Z')
+    });
+    assert.equal(first.reason, 'QUEUE_WRITE_FAILED');
+    assert.equal(first.alert.ok, false);
+    assert.equal(first.dead_letter_key, 'refund:REF-DLQ-1');
+
+    const saved = (await db.query(
+      "SELECT * FROM paypal_webhook_dead_letters WHERE dead_letter_key = 'refund:REF-DLQ-1'"
+    )).rows[0];
+    assert.equal(saved.status, 'PENDING');
+    assert.equal(saved.attempts, 1);
+    assert.equal(saved.failure_reason, 'QUEUE_WRITE_FAILED');
+    assert.equal(saved.event_id, 'WH-DLQ-1');
+    assert.ok(saved.alert_reason);
+    assert.equal(saved.payload.id, 'WH-DLQ-1');
+    const claim = await db.query(
+      "SELECT event_id FROM paypal_webhook_events WHERE event_id = 'refund:REF-DLQ-1'"
+    );
+    assert.equal(claim.rows.length, 0, 'the failed claim is released for the retry');
+
+    failQueue = false;
+    const report = await retryPaypalWebhookDeadLetters({
+      env,
+      client,
+      fetchImpl: emailFetch(200),
+      limit: 50,
+      now: new Date('2026-12-27T10:05:00.000Z')
+    });
+    assert.equal(report.pending, 1);
+    assert.equal(report.resolved.length, 1);
+    assert.equal(report.resolved[0].reason, 'REVOKED');
+    assert.equal(report.still_pending.length, 0);
+    const resolved = (await db.query(
+      "SELECT status, resolved_outcome FROM paypal_webhook_dead_letters WHERE dead_letter_key = 'refund:REF-DLQ-1'"
+    )).rows[0];
+    assert.equal(resolved.status, 'RESOLVED');
+    assert.equal(resolved.resolved_outcome, 'REVOKED');
+    const order = (await db.query(
+      "SELECT status FROM fulfillment_queue WHERE order_id = 'ORDER-DLQ-1'"
+    )).rows[0];
+    assert.equal(order.status, 'REFUNDED');
+  });
+
+  test(`[${mode}] a dead letter retry that fails again stays pending and counts the attempt`, async () => {
+    await insertQueueRow('ORDER-DLQ-2', 'CAP-DLQ-2');
+    const client = queuedPool({ failQueueWrites: () => true });
+    const event = refundEvent({ eventId: 'WH-DLQ-2', refundId: 'REF-DLQ-2', captureId: 'CAP-DLQ-2' });
+
+    const first = await processPayPalRevocationEvent(event, {
+      env,
+      client,
+      fetchImpl: emailFetch(500),
+      now: new Date('2026-12-27T10:00:00.000Z')
+    });
+    assert.equal(first.dead_letter_key, 'refund:REF-DLQ-2');
+
+    const report = await retryPaypalWebhookDeadLetters({
+      env,
+      client,
+      fetchImpl: emailFetch(500),
+      limit: 50,
+      now: new Date('2026-12-27T10:05:00.000Z')
+    });
+    assert.equal(report.resolved.length, 0);
+    assert.ok(report.still_pending.some((item) => item.dead_letter_key === 'refund:REF-DLQ-2'));
+
+    const row = (await db.query(
+      "SELECT status, attempts FROM paypal_webhook_dead_letters WHERE dead_letter_key = 'refund:REF-DLQ-2'"
+    )).rows[0];
+    assert.equal(row.status, 'PENDING');
+    assert.equal(row.attempts, 2);
+    assert.equal((await db.query(
+      "SELECT status FROM fulfillment_queue WHERE order_id = 'ORDER-DLQ-2'"
+    )).rows[0].status, 'DELIVERED');
+  });
+
+  test(`[${mode}] a dead letter for an event that a replay already processed resolves without a second revocation`, async () => {
+    await insertQueueRow('ORDER-DLQ-3', 'CAP-DLQ-3');
+    const client = queuedPool({ failQueueWrites: () => true });
+    const event = refundEvent({ eventId: 'WH-DLQ-3', refundId: 'REF-DLQ-3', captureId: 'CAP-DLQ-3' });
+
+    const first = await processPayPalRevocationEvent(event, {
+      env,
+      client,
+      fetchImpl: emailFetch(500),
+      now: new Date('2026-12-27T10:00:00.000Z')
+    });
+    assert.equal(first.dead_letter_key, 'refund:REF-DLQ-3');
+
+    await db.query(
+      `INSERT INTO paypal_webhook_events (event_id, outcome, recorded_at)
+       VALUES ('refund:REF-DLQ-3', 'REVOKED', now())
+       ON CONFLICT (event_id) DO UPDATE SET outcome = 'REVOKED'`
+    );
+    const report = await retryPaypalWebhookDeadLetters({
+      env,
+      client: queuedPool({ failQueueWrites: () => false }),
+      fetchImpl: emailFetch(200),
+      limit: 50,
+      now: new Date('2026-12-27T10:05:00.000Z')
+    });
+    const resolved = report.resolved.find((item) => item.dead_letter_key === 'refund:REF-DLQ-3');
+    assert.ok(resolved);
+    assert.equal(resolved.reason, 'ALREADY_PROCESSED');
+    assert.equal(resolved.deduped, true);
+    const row = (await db.query(
+      "SELECT status, resolved_outcome FROM paypal_webhook_dead_letters WHERE dead_letter_key = 'refund:REF-DLQ-3'"
+    )).rows[0];
+    assert.equal(row.status, 'RESOLVED');
+    assert.equal(row.resolved_outcome, 'ALREADY_PROCESSED');
+    assert.equal((await db.query(
+      "SELECT status FROM fulfillment_queue WHERE order_id = 'ORDER-DLQ-3'"
+    )).rows[0].status, 'DELIVERED', 'the replay counts as done and no second revocation runs');
+  });
+}

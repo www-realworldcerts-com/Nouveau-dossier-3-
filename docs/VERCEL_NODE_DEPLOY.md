@@ -272,16 +272,18 @@ created dispute) claims a dedupe key before any revocation or alert. The key is
 the refund ID, dispute ID, capture ID, or order ID when those are available,
 and the event ID only as a fallback, so two different PayPal events for the same
 refund, dispute or order cannot both revoke access or alert support. The claim
-is atomic: the first request inserts a `PROCESSING` row in
-`paypal_webhook_events` in Postgres (migration 010; run `npm run db:migrate`).
-A repeated or concurrent webhook that cannot claim the event returns
-`accessRevocation.deduped: true` with `reason: 'ALREADY_PROCESSED'` and does
-not revoke access, send another email or alert support again. After the
-revocation succeeds or the support alert is sent, the outcome is saved in
-`paypal_webhook_events`. If the alert fails, the row is released so a retry
- can act. If the event store cannot be claimed, saved or released, the webhook
-logs a warning. A row left in `PROCESSING` blocks retries until it is removed;
-see `docs/PAYPAL_WEBHOOK_CLAIMS_RUNBOOK.md` for operator recovery steps.
+is atomic: the first request inserts a row in `paypal_webhook_events` in
+Postgres (migration 010; run `npm run db:migrate`) inside the same transaction
+as the revocation. A repeated or concurrent webhook that cannot claim the event
+returns `accessRevocation.deduped: true` with `reason: 'ALREADY_PROCESSED'` and
+does not revoke access, send another email or alert support again. If the
+revocation succeeds, the outcome is saved in the same transaction. If the
+revocation fails, the transaction rolls back and the support alert runs; if
+the alert fails too, the event is saved to `paypal_webhook_dead_letters`. The
+`Swarm Tick` workflow runs `node scripts/retry-paypal-webhook-dead-letters.mjs`
+every 15 minutes to retry pending rows; run it by hand with
+`npm run webhooks:retry-dead-letters`. See
+`docs/PAYPAL_WEBHOOK_CLAIMS_RUNBOOK.md` for operator recovery steps.
 
 ### Scheduled refund and dispute reconciliation
 

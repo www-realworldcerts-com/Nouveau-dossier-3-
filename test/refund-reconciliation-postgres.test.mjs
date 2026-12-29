@@ -19,16 +19,39 @@ import {
 
 const MIGRATIONS_DIR = new URL('../db/migrations/', import.meta.url);
 
+const useRealPostgres = Boolean(process.env.DATABASE_URL && !/pglite/i.test(process.env.DATABASE_URL));
+
 async function openMigratedDb(t) {
-  const db = new PGlite();
-  t.after(() => db.close());
+  let db;
+  let client;
   const migrations = fs.readdirSync(MIGRATIONS_DIR)
     .filter((name) => /^\d+_.*\.up\.sql$/.test(name))
     .sort();
-  for (const name of migrations) {
-    await db.exec(fs.readFileSync(new URL(name, MIGRATIONS_DIR), 'utf8'));
+  if (useRealPostgres) {
+    const { getPostgresClient } = await import('../src/data/postgres-store.mjs');
+    const realClient = await getPostgresClient();
+    db = { query: (text, params = []) => realClient.query(text, params) };
+    client = realClient;
+    for (const name of migrations) {
+      await realClient.query(fs.readFileSync(new URL(name, MIGRATIONS_DIR), 'utf8'));
+    }
+    // PGlite gives every test a fresh database. The shared Postgres database
+    // needs the same clean start, or rows and findings leak between tests.
+    await realClient.query(
+      `TRUNCATE TABLE orders, ledger_entries, fulfillment_queue, webhook_receipts,
+         refund_reconciliation_state, refund_reconciliation_runs, refund_reconciliation_watchdog,
+         paypal_webhook_events, paypal_webhook_dead_letters, paypal_webhook_metrics`
+    );
+  } else {
+    const { PGlite } = await import('@electric-sql/pglite');
+    db = new PGlite();
+    t.after(() => db.close());
+    for (const name of migrations) {
+      await db.exec(fs.readFileSync(new URL(name, MIGRATIONS_DIR), 'utf8'));
+    }
+    client = { query: (text, params = []) => db.query(text, params) };
   }
-  return { db, client: { query: (text, params = []) => db.query(text, params) } };
+  return { db, client };
 }
 
 function fakePaypal({ refunds = [], disputes = [] } = {}) {
@@ -96,6 +119,30 @@ function singleConnectionPool(client, onQuery = () => {}) {
   };
 }
 
+/**
+ * Wrap a pool with the same query interception a single client would see.
+ * `connect()` checks out a real connection, so transactions and advisory
+ * locks stay on one connection instead of hopping across the pool.
+ */
+function wrappedClient(baseClient, onQuery) {
+  const wrap = (run) => ({
+    async query(text, params = []) {
+      onQuery(String(text), params);
+      return run(text, params);
+    }
+  });
+  const wrapped = wrap((text, params) => baseClient.query(text, params));
+  if (typeof baseClient.connect !== 'function') return wrapped;
+  wrapped.connect = async () => {
+    const connection = await baseClient.connect();
+    return {
+      ...wrap((text, params) => connection.query(text, params)),
+      release: () => connection.release?.()
+    };
+  };
+  return wrapped;
+}
+
 function emailCapture() {
   const sent = [];
   return {
@@ -139,14 +186,11 @@ const env = {
 
 test('Postgres reminder continues for an unresolved finding after the PayPal lookback window', async (t) => {
   const { db, client: baseClient } = await openMigratedDb(t);
-  const client = {
-    async query(text, params = []) {
-      if (/^\s*INSERT INTO fulfillment_queue\b/i.test(String(text))) {
-        throw new Error('queue write failed');
-      }
-      return baseClient.query(text, params);
+  const client = wrappedClient(baseClient, (sql) => {
+    if (/^\s*INSERT INTO fulfillment_queue\b/i.test(sql)) {
+      throw new Error('queue write failed');
     }
-  };
+  });
   await insertQueueRow(db, { orderId: 'ORD-REMIND', captureId: 'CAP-REMIND' });
   const { sent, fetchImpl } = emailCapture();
 
@@ -880,14 +924,11 @@ test('Postgres rolls back the REFUNDED queue write when saving the event outcome
   const { db, client: baseClient } = await openMigratedDb(t);
   await insertQueueRow(db, { orderId: 'ORD-WH-PG-TXROLLBACK-1', captureId: 'CAP-WH-PG-TXROLLBACK-1' });
   const sent = [];
-  const client = {
-    async query(text, params = []) {
-      if (/^\s*UPDATE\s+paypal_webhook_events\b/i.test(String(text))) {
-        throw new Error('outcome write failed');
-      }
-      return baseClient.query(text, params);
+  const client = wrappedClient(baseClient, (sql) => {
+    if (sql.includes('paypal_webhook_events') && /DO UPDATE/i.test(sql)) {
+      throw new Error('outcome write failed');
     }
-  };
+  });
   const fetchImpl = async (url, init) => {
     sent.push(JSON.parse(init.body));
     return new Response(JSON.stringify({ id: `email-${sent.length}` }), {
@@ -936,14 +977,10 @@ test('Postgres saves a webhook event after its support alert and the repeat does
   await insertQueueRow(db, { orderId: 'ORD-WH-PG-ALERT-1', captureId: 'CAP-WH-PG-ALERT-1' });
   let queueQueries = 0;
   let emailRequests = 0;
-  const client = {
-    async query(text, params = []) {
-      const sql = String(text);
-      if (sql.includes('fulfillment_queue')) queueQueries += 1;
-      if (/^\s*INSERT INTO fulfillment_queue\b/.test(sql)) throw new Error('connection lost');
-      return baseClient.query(text, params);
-    }
-  };
+  const client = wrappedClient(baseClient, (sql) => {
+    if (sql.includes('fulfillment_queue')) queueQueries += 1;
+    if (/^\s*INSERT INTO fulfillment_queue\b/.test(sql)) throw new Error('connection lost');
+  });
   const fetchImpl = async (url, init) => {
     if (!String(url).includes('api.resend.com')) throw new Error(`unexpected fetch: ${url}`);
     emailRequests += 1;
@@ -976,7 +1013,7 @@ test('Postgres saves a webhook event after its support alert and the repeat does
   assert.equal(queueQueries, queueQueriesAfterFirst, 'a repeated webhook does not attempt to revoke again');
   assert.equal(emailRequests, 1, 'a repeated webhook does not send a second email');
   const saved = await db.query(
-    "SELECT outcome FROM paypal_webhook_events WHERE event_id = 'WH-PG-EVENT-ALERT-1'"
+    "SELECT outcome FROM paypal_webhook_events WHERE event_id = 'refund:REF-PG-ALERT-1'"
   );
   assert.equal(saved.rows[0].outcome, 'QUEUE_WRITE_FAILED');
 });
@@ -986,12 +1023,9 @@ test('Postgres lets only one concurrent webhook revoke or alert for the same eve
   await insertQueueRow(db, { orderId: 'ORD-WH-RACE-1', captureId: 'CAP-WH-RACE-1' });
   let queueWrites = 0;
   let emailRequests = 0;
-  const client = {
-    async query(text, params = []) {
-      if (/^\s*INSERT INTO fulfillment_queue\b/.test(String(text))) queueWrites += 1;
-      return baseClient.query(text, params);
-    }
-  };
+  const client = wrappedClient(baseClient, (sql) => {
+    if (/^\s*INSERT INTO fulfillment_queue\b/.test(sql)) queueWrites += 1;
+  });
   const fetchImpl = async (url) => {
     if (!String(url).includes('api.resend.com')) throw new Error(`unexpected fetch: ${url}`);
     emailRequests += 1;
@@ -1079,7 +1113,7 @@ test('Postgres lets only one concurrent webhook revoke or alert for the same eve
   assert.ok(skipped?.saved_outcome);
   assert.equal(emailRequests, 1, 'only one concurrent webhook sends the alert email');
   const saved = await db.query(
-    "SELECT outcome FROM paypal_webhook_events WHERE event_id = 'WH-PG-RACE-DISPUTE-1'"
+    "SELECT outcome FROM paypal_webhook_events WHERE event_id = 'dispute:PP-D-PG-RACE-1'"
   );
   assert.equal(saved.rows[0].outcome, 'ORDER_NOT_FOUND');
 });
@@ -1198,49 +1232,6 @@ test('Postgres dedupes different refund events without a refund ID by order', as
   assert.equal(row.status, 'REFUNDED');
 });
 
-test('Postgres reconciliation alerts support for a stuck PROCESSING webhook row', async (t) => {
-  const { db, client } = await openMigratedDb(t);
-  const { sent, fetchImpl } = emailCapture();
-  await db.query(
-    `INSERT INTO paypal_webhook_events (event_id, outcome, recorded_at)
-     VALUES ('refund:REF-STUCK-PG-1', 'PROCESSING', now() - interval '30 minutes')`
-  );
-  await db.query(
-    `INSERT INTO paypal_webhook_events (event_id, outcome, recorded_at)
-     VALUES ('refund:REF-FRESH-PG-1', 'PROCESSING', now() - interval '1 minute')`
-  );
-  await db.query(
-    `INSERT INTO paypal_webhook_events (event_id, outcome, recorded_at)
-     VALUES ('refund:REF-DONE-PG-1', 'REVOKED', now() - interval '30 minutes')`
-  );
-
-  const report = await reconcileRefundedAccess({ paypal: fakePaypal({}), env, client, fetchImpl });
-
-  assert.equal(report.stuck_webhook_event_count, 1);
-  assert.equal(report.stuck_webhook_events[0].event_id, 'refund:REF-STUCK-PG-1');
-  assert.equal(report.stuck_webhook_alert.ok, true);
-  assert.equal(sent.length, 1);
-  assert.match(sent[0].subject, /stuck in PROCESSING/);
-  assert.match(sent[0].text, /REF-STUCK-PG-1/);
-  assert.doesNotMatch(sent[0].text, /REF-FRESH-PG-1/);
-  assert.doesNotMatch(sent[0].text, /REF-DONE-PG-1/);
-});
-
-test('Postgres reconciliation reclaims an expired PROCESSING webhook row', async (t) => {
-  const { db, client } = await openMigratedDb(t);
-  await db.query(
-    `INSERT INTO paypal_webhook_events (event_id, outcome, recorded_at)
-     VALUES ('refund:REF-RECLAIM-PG-1', 'PROCESSING', now() - interval '30 minutes')`
-  );
-  const { fetchImpl } = emailCapture();
-  const report = await reconcileRefundedAccess({ paypal: fakePaypal({}), env, client, fetchImpl });
-  assert.equal(report.reclaimed_webhook_event_count, 1);
-  assert.equal(report.reclaimed_webhook_events[0].event_id, 'refund:REF-RECLAIM-PG-1');
-  const remaining = await db.query(
-    "SELECT count(*)::int AS n FROM paypal_webhook_events WHERE event_id = 'refund:REF-RECLAIM-PG-1'"
-  );
-  assert.equal(remaining.rows[0].n, 0);
-});
 
 test('Postgres throttles scan failures per source and clears the alerts after a successful scan', async (t) => {
   const { db, client } = await openMigratedDb(t);
@@ -1328,6 +1319,72 @@ test('Postgres alerts for a skipped dispute detail, keeps the scan successful, a
   assert.equal(cleared.rows[0].n, 0, 'a clean scan clears the disputes cooldown');
 });
 
+
+test('Postgres saves a webhook event after a failed restore alert and the repeat does not restore or alert again', async (t) => {
+  const { db, client: baseClient } = await openMigratedDb(t);
+  const orderId = 'ORD-WH-PG-RESTORE-ALERT-1';
+  const captureId = 'CAP-WH-PG-RESTORE-ALERT-1';
+  const disputeId = 'PP-D-PG-RESTORE-ALERT-1';
+  await db.query(
+    `INSERT INTO fulfillment_queue (order_id, capture_id, status, payload)
+     VALUES ($1, $2, 'REFUNDED', $3::jsonb)`,
+    [orderId, captureId, JSON.stringify({
+      order_id: orderId,
+      capture_id: captureId,
+      status: 'REFUNDED',
+      reason: 'CUSTOMER.DISPUTE.CREATED',
+      previous_status: 'DELIVERED',
+      dispute_id: disputeId,
+      open_dispute_count: 1,
+      access_revoked: true,
+      timestamp: '2026-12-22T10:00:00.000Z'
+    })]
+  );
+  let queueWrites = 0;
+  let emailRequests = 0;
+  const client = wrappedClient(baseClient, (sql) => {
+    if (/^\s*(INSERT|UPDATE)\s+INTO\s+fulfillment_queue\b/i.test(sql)) {
+      queueWrites += 1;
+      throw new Error('connection lost');
+    }
+  });
+  const fetchImpl = async (url, init) => {
+    if (!String(url).includes('api.resend.com')) throw new Error(`unexpected fetch: ${url}`);
+    emailRequests += 1;
+    return new Response(JSON.stringify({ id: `email-${emailRequests}` }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' }
+    });
+  };
+  const event = {
+    id: 'WH-PG-RESTORE-ALERT-EVENT-1',
+    event_type: 'CUSTOMER.DISPUTE.RESOLVED',
+    resource: {
+      dispute_id: disputeId,
+      dispute_outcome: { outcome_code: 'RESOLVED_SELLER_FAVOUR' },
+      disputed_transactions: [{ seller_transaction_id: captureId }]
+    }
+  };
+
+  const first = await processPayPalRevocationEvent(event, { env, client, fetchImpl });
+  assert.equal(first.reason, 'QUEUE_WRITE_FAILED');
+  assert.equal(first.alert.ok, true);
+  assert.equal(emailRequests, 1);
+  assert.ok(queueWrites > 0, 'the first webhook tried to restore');
+  const queueWritesAfterFirst = queueWrites;
+
+  const second = await processPayPalRevocationEvent(event, { env, client, fetchImpl });
+  assert.equal(second.deduped, true);
+  assert.equal(second.reason, 'ALREADY_PROCESSED');
+  assert.equal(second.saved_outcome, 'QUEUE_WRITE_FAILED');
+  assert.equal(second.alert, undefined, 'a repeated webhook does not alert support again');
+  assert.equal(queueWrites, queueWritesAfterFirst, 'a repeated webhook does not attempt to restore again');
+  assert.equal(emailRequests, 1, 'a repeated webhook does not send a second email');
+  const saved = await db.query(
+    "SELECT outcome FROM paypal_webhook_events WHERE event_id = 'dispute_resolved:PP-D-PG-RESTORE-ALERT-1'"
+  );
+  assert.equal(saved.rows[0].outcome, 'QUEUE_WRITE_FAILED');
+});
 
 
 

@@ -9,39 +9,65 @@ Webhook claims are Postgres-only in production. Dedupe keys live in the
 Postgres table `paypal_webhook_events`. Run `npm run db:migrate` before using
 it. Migration 010 creates the table.
 
-A small file store exists only for tests. Production code never uses it. When
-Postgres is not available, the webhook continues without event dedupe.
+Tests use PGlite for the claim path. When Postgres is not available, the
+webhook continues without event dedupe.
 
 ## Dedupe lifecycle
 
 1. A verified webhook inserts a dedupe key before revocation or alert.
 2. The key is the refund ID, dispute ID, capture ID or order ID when one is
    available. The event ID is used only as a fallback.
-3. The row starts with outcome `PROCESSING`.
-4. If revocation succeeds, or the support alert succeeds, the row is saved
-   with that outcome.
-5. If the alert fails, the row is deleted so a retry can act.
+3. The insert and the revocation run in one transaction. The row starts with
+   outcome `PROCESSING`.
+4. If revocation succeeds, the row is saved with that outcome in the same
+   transaction.
+5. If revocation fails, the transaction rolls back and the claim row is gone,
+   so a retry can act. The support alert runs after the rollback. If the alert
+   succeeds, the failed outcome is saved. If the alert fails, the event goes to
+   the dead letter queue.
 6. A repeat or concurrent webhook with the same key returns `ALREADY_PROCESSED`
    without a second revocation, email or support alert.
 
+## Counters
+
+Postgres keeps counters in `paypal_webhook_metrics` (migration 013). Each
+row is a `(metric, label)` pair with a total `value`:
+
+- `claim`: `claimed` or `deduped`.
+- `revoke`: the revocation reason, such as `REVOKED`, `PARTIAL_REFUND`,
+  `QUEUE_WRITE_FAILED` or `ORDER_NOT_FOUND`.
+- `revoke_failed`: the reason of a revocation or restoration that failed and
+  started a support alert.
+- `alert`: `sent` or `failed`.
+- `save_outcome`: `saved` or `failed`.
+
+The deployment `/health` endpoint reports the totals in
+`paypal_webhook_metrics`. The silent-failure audit reads `/health`, compares
+the `revoke_failed` total and the `alert` `failed` total with the previous run
+saved in `data/resilience/silent-state.json`, and raises
+`PAYPAL_WEBHOOK_REVOCATION_FAILED` or `PAYPAL_WEBHOOK_ALERT_FAILED` when a
+total rises. The first reading sets the baseline, so an old failure is not
+reported again on every run.
+
+```sql
+SELECT metric, label, value FROM paypal_webhook_metrics ORDER BY metric, label;
+```
+
 ## Findings
 
-- `FINDING PAYPAL_WEBHOOK_EVENT_CLAIM_FAILED [warning]`: the event store
-  could not be claimed. The webhook continues without event dedupe.
 - `FINDING PAYPAL_WEBHOOK_EVENT_STORE_WRITE_FAILED [warning]`: the outcome
-  could not be saved. The row is released for retry.
-- `FINDING PAYPAL_WEBHOOK_EVENT_CLAIM_NOT_RELEASED [critical]`: a failed
-  claim could not be released. A repeat webhook may skip the event.
+  could not be saved after the support alert. A repeat webhook can act again.
 - `FINDING ACCESS_NOT_REVOKED [critical]`: revocation did not write a
   `REFUNDED` queue row.
 - `FINDING ACCESS_REVOCATION_ALERT_NOT_SENT [critical]`: support was not
   emailed about the failed revocation.
-- `FINDING PAYPAL_WEBHOOK_STUCK_CHECK_FAILED [warning]`: the reconciliation
-  job could not read the claim store to check for stuck `PROCESSING` rows.
+- `FINDING PAYPAL_WEBHOOK_DEAD_LETTER_WRITE_FAILED [critical]`: the failed
+  revocation could not be saved to the dead letter queue. A repeat webhook can
+  still act.
 
 ## Inspect dedupe rows
 
-List stuck rows:
+List in-flight claims:
 
 ```sql
 SELECT event_id, outcome, recorded_at
@@ -49,6 +75,9 @@ FROM paypal_webhook_events
 WHERE outcome = 'PROCESSING'
 ORDER BY recorded_at;
 ```
+
+The current code does not commit `PROCESSING` rows. Old rows from an earlier
+version may still appear here.
 
 List saved outcomes for one key:
 
@@ -59,40 +88,23 @@ WHERE event_id = '<dedupe-key>'
 ORDER BY recorded_at;
 ```
 
-## Stuck PROCESSING reconciliation alert
+## Claims and transactions
 
-The scheduled reconciliation job also checks for webhook claims that stayed
-in `PROCESSING` for too long. It reads rows in `paypal_webhook_events` with
-outcome `PROCESSING`, using the row `recorded_at` time and the database clock.
-
-A claim is stuck when its age is at least the threshold. The default is
-15 minutes. Set `PAYPAL_WEBHOOK_STUCK_PROCESSING_MS` to change it in
-milliseconds. For example, `900000` is 15 minutes.
-
-When a stuck claim is found, the job emails support with the subject
-`ACTION REQUIRED: <n> PayPal webhook event stuck in PROCESSING`. The email
-lists each event ID and its claim time. The report includes
-`stuck_webhook_event_count`, `stuck_webhook_events`, and
-`stuck_webhook_alert`. With `--no-alert`, the report still lists stuck claims
-but sends no email.
-
-The job also reclaims expired `PROCESSING` claims older than the lease, so a
-retry can act without manual cleanup. The report includes
-`reclaimed_webhook_event_count` and `reclaimed_webhook_events`.
-
-## Recover a stuck row
-
-A stuck claim blocks retries for its event ID. First check the webhook logs to
-confirm that no live request still owns it. Remove it only when no live
-request owns it.
-
-For Postgres:
+A claim and its revocation run in one database transaction. If the request
+fails, the transaction rolls back and no `PROCESSING` row remains, so a retry
+can act without manual cleanup. No `PROCESSING` row is ever committed by the
+current code. If an old `PROCESSING` row remains from an earlier version, a
+repeat webhook returns `ALREADY_PROCESSED`. Delete that row only when no live
+request owns it:
 
 ```sql
 DELETE FROM paypal_webhook_events
 WHERE event_id = '<dedupe-key>'
   AND outcome = 'PROCESSING';
 ```
+
+A failed revocation that sends its support alert saves the event outcome. A
+retry then returns `ALREADY_PROCESSED` without a second revocation or alert.
 
 1. Replay the PayPal webhook, or wait for PayPal to retry it.
 2. Confirm that the row now has a saved outcome such as `REVOKED`,
@@ -124,15 +136,53 @@ curl -i https://<host>/access/<token>
 ```
 
 The response should be `410`.
-5. If the row was released, replay the webhook after the release. If the row
-   was saved, do not replay it; the saved outcome will make the webhook return
-   `ALREADY_PROCESSED`.
+5. If the dead letter queue has the event, run the retry job. Otherwise replay
+   the webhook. If an outcome was saved, do not replay it; the saved outcome
+   will make the webhook return `ALREADY_PROCESSED`.
 6. Send or resend the support email by hand if Resend is still failing.
 7. Mark the finding resolved when reminders should stop:
 
 ```bash
 npm run reconcile:refunds -- --resolve order:<ORDER_ID>
 ```
+
+## Dead letter queue for failed revocations
+
+When a revocation fails and its support alert also fails, the event is saved
+to the Postgres table `paypal_webhook_dead_letters` (migration 012). The row
+keeps the full webhook payload, the failure reason and the alert error, with
+status `PENDING`.
+
+The `Swarm Tick` workflow (`.github/workflows/swarm-tick.yml`) runs this retry
+every 15 minutes with `--limit 10`. Pending rows retry without a manual
+command. A row that still fails keeps its step red, and the run fails at the
+final check so support sees it.
+
+Retry the pending events by hand with:
+
+```bash
+npm run webhooks:retry-dead-letters
+```
+
+Use `--limit <n>` for more events in one run, and `--json` for a machine
+report. Each retry runs through the normal webhook handler, so the claim,
+dedupe, queue write and alert rules are the same as a PayPal replay. A retry
+that revokes access or sends the support alert marks the row `RESOLVED`. A
+retry that fails again keeps the row `PENDING` and increments `attempts`.
+
+Inspect pending rows:
+
+```sql
+SELECT dead_letter_key, event_type, failure_reason, alert_reason, attempts, created_at
+FROM paypal_webhook_dead_letters
+WHERE status = 'PENDING'
+ORDER BY created_at;
+```
+
+If the retry log shows `FINDING PAYPAL_WEBHOOK_DEAD_LETTER_WRITE_FAILED`, the
+row could not be saved. A PayPal webhook replay can still act because the
+claim transaction rolled back. If a row stays `PENDING` after several runs,
+revoke the order by hand with the steps in the failed support alert section.
 
 ## Scheduled reconciliation fallback
 
@@ -145,6 +195,17 @@ npm run reconcile:refunds
 
 Use `--lookback-days <n>` for a longer scan. The job can auto-revoke
 confirmed findings and email support.
+
+## Running tests against a live Postgres
+
+Set `DATABASE_URL` to a Postgres 16 instance. The webhook claim and
+reconciliation tests then use that database instead of PGlite:
+
+```bash
+DATABASE_URL='postgres://user:pass@host:5432/db' node --test test/webhook-claim-pglite.test.mjs test/refund-reconciliation-postgres.test.mjs
+```
+
+Migrations run automatically and are idempotent. Use a throwaway database.
 
 ## Safety rules
 

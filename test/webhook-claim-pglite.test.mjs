@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
-import test from 'node:test';
+import test, { beforeEach } from 'node:test';
 
 const useRealPostgres = Boolean(process.env.DATABASE_URL && !/pglite/i.test(process.env.DATABASE_URL));
 
@@ -37,12 +37,22 @@ if (useRealPostgres) {
   for (const name of migrations) {
     await db.exec(fs.readFileSync(new URL(name, MIGRATIONS_DIR), 'utf8'));
   }
+  let connectionLock = Promise.resolve();
   pool = {
     async query(text, params = []) { return db.query(text, params); },
     async connect() {
+      let releaseLock;
+      const previous = connectionLock;
+      connectionLock = new Promise((resolve) => { releaseLock = resolve; });
+      await previous;
+      let released = false;
       return {
         async query(text, params = []) { return db.query(text, params); },
-        release() {}
+        release() {
+          if (released) return;
+          released = true;
+          releaseLock();
+        }
       };
     }
   };
@@ -59,7 +69,6 @@ process.env.FULFILLMENT_ACCESS_SECRET = 'pglite-claim-secret';
 process.env.RESEND_API_KEY = 're_test_pglite';
 process.env.FULFILLMENT_SUPPORT_EMAIL = 'support@realworldcerts.com';
 process.env.FULFILLMENT_FROM_EMAIL = 'billing@realworldcerts.com';
-process.env.PAYPAL_WEBHOOK_STUCK_PROCESSING_MS = '1';
 if (!process.env.DATABASE_URL) process.env.DATABASE_URL = 'postgres://pglite-claim/test';
 
 delete process.env.FULFILLMENT_QUEUE_FILE;
@@ -82,6 +91,14 @@ async function insertQueueRow(orderId, captureId) {
     [orderId, captureId, 'DELIVERED', JSON.stringify(payload)]
   );
 }
+
+beforeEach(async () => {
+  await db.query(
+    `TRUNCATE TABLE fulfillment_queue, paypal_webhook_events, paypal_webhook_dead_letters,
+       paypal_webhook_metrics, refund_reconciliation_state, refund_reconciliation_runs,
+       refund_reconciliation_watchdog`
+  );
+});
 
 function fakePaypal({ refunds = [], disputes = [] } = {}) {
   return {
@@ -117,12 +134,12 @@ function fakePaypal({ refunds = [], disputes = [] } = {}) {
   };
 }
 
-test('a real Postgres claim is reclaimed after expiry and the event is processed', async () => {
+test('a saved PROCESSING row is deduped and not reclaimed', async () => {
   await insertQueueRow('ORDER-PG-RECLAIM-1', 'CAP-PG-RECLAIM-1');
 
   await db.query(
-    `INSERT INTO paypal_webhook_events (event_id, outcome, claim_owner, recorded_at)
-     VALUES ('refund:REF-PG-RECLAIM-1', 'PROCESSING', 'old-owner', now() - interval '30 minutes')`
+    `INSERT INTO paypal_webhook_events (event_id, outcome, recorded_at)
+     VALUES ('refund:REF-PG-RECLAIM-1', 'PROCESSING', now() - interval '30 minutes')`
   );
 
   const result = await processPayPalRevocationEvent({
@@ -143,21 +160,20 @@ test('a real Postgres claim is reclaimed after expiry and the event is processed
     now: new Date('2026-12-22T10:00:00.000Z')
   });
 
-  assert.equal(result.deduped, undefined);
-  assert.equal(result.applied, true);
-  assert.equal(result.reason, 'REVOKED');
+  assert.equal(result.deduped, true);
+  assert.equal(result.reason, 'ALREADY_PROCESSED');
+  assert.equal(result.saved_outcome, 'PROCESSING');
 
   const saved = await db.query(
-    "SELECT outcome, claim_owner FROM paypal_webhook_events WHERE event_id = 'refund:REF-PG-RECLAIM-1'"
+    "SELECT outcome FROM paypal_webhook_events WHERE event_id = 'refund:REF-PG-RECLAIM-1'"
   );
-  assert.equal(saved.rows[0].outcome, 'REVOKED');
-  assert.equal(saved.rows[0].claim_owner, null);
+  assert.equal(saved.rows[0].outcome, 'PROCESSING');
 
   const row = await db.query(
-    "SELECT status, payload FROM fulfillment_queue WHERE order_id = 'ORDER-PG-RECLAIM-1'"
+    "SELECT status FROM fulfillment_queue WHERE order_id = 'ORDER-PG-RECLAIM-1'"
   );
-  assert.equal(row.rows[0].status, 'REFUNDED');
-  assert.equal(await isOrderRevoked('ORDER-PG-RECLAIM-1'), true);
+  assert.equal(row.rows[0].status, 'DELIVERED');
+  assert.equal(await isOrderRevoked('ORDER-PG-RECLAIM-1'), false);
 });
 
 test('a real Postgres claim completes and a repeat is deduped', async () => {
@@ -187,33 +203,130 @@ test('a real Postgres claim completes and a repeat is deduped', async () => {
   assert.equal(second.saved_outcome, 'REVOKED');
 });
 
+test('seller-won dispute resolutions keep their open dispute count in the claim transaction', async () => {
+  await insertQueueRow('ORDER-PG-MULTI-DISPUTE-1', 'CAP-PG-MULTI-DISPUTE-1');
+  const created = (id, disputeId) => ({
+    id,
+    event_type: 'CUSTOMER.DISPUTE.CREATED',
+    resource: {
+      dispute_id: disputeId,
+      disputed_transactions: [{ seller_transaction_id: 'CAP-PG-MULTI-DISPUTE-1' }]
+    }
+  });
+  const resolved = (id, disputeId) => ({
+    id,
+    event_type: 'CUSTOMER.DISPUTE.RESOLVED',
+    resource: {
+      dispute_id: disputeId,
+      dispute_outcome: { outcome_code: 'RESOLVED_SELLER_FAVOUR' },
+      disputed_transactions: [{ seller_transaction_id: 'CAP-PG-MULTI-DISPUTE-1' }]
+    }
+  });
+
+  const options = { env: process.env, now: new Date('2026-12-22T10:00:00.000Z') };
+  assert.equal((await processPayPalRevocationEvent(created('WH-PG-MULTI-CREATE-1', 'PP-D-MULTI-1'), options)).reason, 'REVOKED');
+  assert.equal((await processPayPalRevocationEvent(created('WH-PG-MULTI-CREATE-2', 'PP-D-MULTI-2'), options)).reason, 'REVOKED');
+
+  const firstResolved = await processPayPalRevocationEvent(resolved('WH-PG-MULTI-RESOLVE-1', 'PP-D-MULTI-1'), options);
+  assert.equal(firstResolved.reason, 'OTHER_DISPUTE_OPEN');
+  assert.equal(await isOrderRevoked('ORDER-PG-MULTI-DISPUTE-1'), true);
+  const repeat = await processPayPalRevocationEvent(resolved('WH-PG-MULTI-RESOLVE-1-REPEAT', 'PP-D-MULTI-1'), options);
+  assert.equal(repeat.deduped, true);
+  assert.equal(repeat.saved_outcome, 'OTHER_DISPUTE_OPEN');
+
+  const secondResolved = await processPayPalRevocationEvent(resolved('WH-PG-MULTI-RESOLVE-2', 'PP-D-MULTI-2'), options);
+  assert.equal(secondResolved.reason, 'RESTORED');
+  assert.equal(await isOrderRevoked('ORDER-PG-MULTI-DISPUTE-1'), false);
+});
+
+test('a buyer-favour loss survives queue rewrites and blocks a later seller-favour restore', async () => {
+  await insertQueueRow('ORDER-PG-BUYER-FAVOUR-1', 'CAP-PG-BUYER-FAVOUR-1');
+  const created = (id, disputeId) => ({
+    id,
+    event_type: 'CUSTOMER.DISPUTE.CREATED',
+    resource: {
+      dispute_id: disputeId,
+      disputed_transactions: [{ seller_transaction_id: 'CAP-PG-BUYER-FAVOUR-1' }]
+    }
+  });
+  const resolved = (id, disputeId, outcomeCode) => ({
+    id,
+    event_type: 'CUSTOMER.DISPUTE.RESOLVED',
+    resource: {
+      dispute_id: disputeId,
+      dispute_outcome: { outcome_code: outcomeCode },
+      disputed_transactions: [{ seller_transaction_id: 'CAP-PG-BUYER-FAVOUR-1' }]
+    }
+  });
+  const payloadOf = async () => {
+    const result = await db.query(
+      "SELECT payload FROM fulfillment_queue WHERE order_id = 'ORDER-PG-BUYER-FAVOUR-1'"
+    );
+    return result.rows[0].payload;
+  };
+
+  const options = { env: process.env, now: new Date('2026-12-22T10:00:00.000Z') };
+  assert.equal((await processPayPalRevocationEvent(created('WH-PG-BF-CREATE-1', 'PP-D-BF-1'), options)).reason, 'REVOKED');
+  assert.equal((await processPayPalRevocationEvent(created('WH-PG-BF-CREATE-2', 'PP-D-BF-2'), options)).reason, 'REVOKED');
+
+  const buyerWon = await processPayPalRevocationEvent(
+    resolved('WH-PG-BF-RESOLVE-1', 'PP-D-BF-1', 'RESOLVED_BUYER_FAVOUR'),
+    options
+  );
+  assert.equal(buyerWon.reason, 'DISPUTE_BUYER_FAVOUR');
+  assert.equal(await isOrderRevoked('ORDER-PG-BUYER-FAVOUR-1'), true);
+
+  // The marker survives the Postgres jsonb payload round-trip.
+  let payload = await payloadOf();
+  assert.equal(payload.buyer_favour_won, true);
+  assert.equal(Number(payload.open_dispute_count), 1);
+
+  // A later queue rewrite on the same order keeps the marker.
+  assert.equal((await processPayPalRevocationEvent(created('WH-PG-BF-CREATE-3', 'PP-D-BF-3'), options)).reason, 'REVOKED');
+  payload = await payloadOf();
+  assert.equal(payload.buyer_favour_won, true);
+  assert.equal(Number(payload.open_dispute_count), 2);
+
+  const sellerWon = await processPayPalRevocationEvent(
+    resolved('WH-PG-BF-RESOLVE-2', 'PP-D-BF-2', 'RESOLVED_SELLER_FAVOUR'),
+    options
+  );
+  assert.equal(sellerWon.reason, 'BUYER_FAVOUR_WON');
+  assert.equal(await isOrderRevoked('ORDER-PG-BUYER-FAVOUR-1'), true);
+  assert.equal((await payloadOf()).buyer_favour_won, true);
+});
+
 test('a real Postgres claim is released on failure and a retry can act', async (t) => {
   await insertQueueRow('ORDER-PG-RELEASE-1', 'CAP-PG-RELEASE-1');
 
   const originalQuery = db.query.bind(db);
-  t.after(() => { db.query = originalQuery; pool.query = originalQuery; });
+  const originalConnect = pool.connect.bind(pool);
+  t.after(() => { db.query = originalQuery; pool.query = originalQuery; pool.connect = originalConnect; });
   const fetchImpl = async (url, init) => {
     return new Response(JSON.stringify({ id: 'email-release' }), {
       status: 200,
       headers: { 'content-type': 'application/json' }
     });
   };
-  const failingQuery = async (text, params) => {
+  const guard = (run) => async (text, params) => {
     const sql = String(text).replace(/\s+/g, ' ').trim().toUpperCase();
     if (sql.includes('FULFILLMENT_QUEUE') && (sql.startsWith('INSERT') || sql.startsWith('UPDATE'))) {
       throw new Error('queue write failed');
     }
-    if (sql.includes('PAYPAL_WEBHOOK_EVENTS') && sql.startsWith('UPDATE')) {
+    if (sql.includes('PAYPAL_WEBHOOK_EVENTS') && sql.includes('DO UPDATE')) {
       throw new Error('outcome write failed');
     }
-    return originalQuery(text, params);
+    return run(text, params);
   };
-  db.query = failingQuery;
-  pool.query = failingQuery;
-  pool.connect = async () => ({
-    async query(text, params) { return failingQuery(text, params); },
-    release() {}
-  });
+  db.query = guard(originalQuery);
+  pool.query = guard(originalQuery);
+  pool.connect = async () => {
+    const connection = await originalConnect();
+    return {
+      query: guard((text, params) => connection.query(text, params)),
+      release: () => connection.release()
+    };
+  };
 
   const event = {
     id: 'WH-PG-RELEASE-1',
@@ -235,10 +348,7 @@ test('a real Postgres claim is released on failure and a retry can act', async (
 
   db.query = originalQuery;
   pool.query = originalQuery;
-  pool.connect = async () => ({
-    async query(text, params) { return originalQuery(text, params); },
-    release() {}
-  });
+  pool.connect = originalConnect;
 
   const retryEvent = { ...event, id: 'WH-PG-RELEASE-2' };
   const second = await processPayPalRevocationEvent(retryEvent, { env: process.env, fetchImpl });
@@ -296,39 +406,6 @@ test('reconciliation reopens a seller-won finding through real Postgres SQL', as
   assert.equal(state.rows[0].resolved_at, null);
 });
 
-test('reconciliation detects a stuck PROCESSING claim through real Postgres SQL', async () => {
-  await db.query(
-    `INSERT INTO paypal_webhook_events (event_id, outcome, recorded_at)
-     VALUES ('refund:REF-STUCK-PG-1', 'PROCESSING', now() - interval '30 minutes')`
-  );
-  await db.query(
-    `INSERT INTO paypal_webhook_events (event_id, outcome, recorded_at)
-     VALUES ('refund:REF-FRESH-PG-1', 'PROCESSING', now() - interval '1 minute')`
-  );
-  await db.query(
-    `INSERT INTO paypal_webhook_events (event_id, outcome, recorded_at)
-     VALUES ('refund:REF-DONE-PG-1', 'REVOKED', now() - interval '30 minutes')`
-  );
-
-  const sent = [];
-  const report = await reconcileRefundedAccess({
-    paypal: fakePaypal({}),
-    env: { ...process.env, PAYPAL_WEBHOOK_STUCK_PROCESSING_MS: '900000' },
-    client: pool,
-    fetchImpl: async (url, init) => {
-      sent.push(JSON.parse(init.body));
-      return new Response(JSON.stringify({ id: `email-${sent.length}` }), {
-        status: 200,
-        headers: { 'content-type': 'application/json' }
-      });
-    }
-  });
-
-  assert.equal(report.stuck_webhook_event_count, 1);
-  assert.equal(report.stuck_webhook_events[0].event_id, 'refund:REF-STUCK-PG-1');
-  assert.equal(report.stuck_webhook_alert.ok, true);
-  assert.equal(sent.length, 1);
-});
 
 test('two identical PayPal webhooks at once are deduped in the Postgres store', async () => {
   await insertQueueRow('ORDER-WH-CONCURRENT-PG-1', 'CAP-WH-CONCURRENT-PG-1');
@@ -357,4 +434,108 @@ test('two identical PayPal webhooks at once are deduped in the Postgres store', 
   );
   assert.equal(row.rows[0].status, 'REFUNDED');
   assert.equal(await isOrderRevoked('ORDER-WH-CONCURRENT-PG-1'), true);
+});
+
+test('webhook counters record claim, revoke, alert and outcome save results', async (t) => {
+  await insertQueueRow('ORDER-PG-METRICS-1', 'CAP-PG-METRICS-1');
+  const event = {
+    id: 'WH-PG-METRICS-1',
+    event_type: 'PAYMENT.CAPTURE.REFUNDED',
+    resource: {
+      id: 'REF-PG-METRICS-1',
+      status: 'COMPLETED',
+      amount: { value: '19.00', currency_code: 'USD' },
+      links: [{ rel: 'up', href: 'https://api.paypal.com/v2/payments/captures/CAP-PG-METRICS-1' }]
+    }
+  };
+  const first = await processPayPalRevocationEvent(event, { env: process.env });
+  assert.equal(first.reason, 'REVOKED');
+  const second = await processPayPalRevocationEvent(event, { env: process.env });
+  assert.equal(second.reason, 'ALREADY_PROCESSED');
+
+  await insertQueueRow('ORDER-PG-METRICS-2', 'CAP-PG-METRICS-2');
+  const originalQuery = db.query.bind(db);
+  const originalConnect = pool.connect.bind(pool);
+  t.after(() => { db.query = originalQuery; pool.query = originalQuery; pool.connect = originalConnect; });
+  const guard = (run) => async (text, params) => {
+    const sql = String(text).replace(/\s+/g, ' ').trim().toUpperCase();
+    if (sql.includes('FULFILLMENT_QUEUE') && (sql.startsWith('INSERT') || sql.startsWith('UPDATE'))) {
+      throw new Error('queue write failed');
+    }
+    return run(text, params);
+  };
+  db.query = guard(originalQuery);
+  pool.query = guard(originalQuery);
+  pool.connect = async () => {
+    const connection = await originalConnect();
+    return {
+      query: guard((text, params) => connection.query(text, params)),
+      release: () => connection.release()
+    };
+  };
+  const failed = await processPayPalRevocationEvent({
+    id: 'WH-PG-METRICS-2',
+    event_type: 'PAYMENT.CAPTURE.REFUNDED',
+    resource: {
+      id: 'REF-PG-METRICS-2',
+      links: [{ rel: 'up', href: 'https://api.paypal.com/v2/payments/captures/CAP-PG-METRICS-2' }]
+    }
+  }, {
+    env: process.env,
+    fetchImpl: async () => new Response(JSON.stringify({ id: 'email-metrics' }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' }
+    })
+  });
+  assert.equal(failed.reason, 'QUEUE_WRITE_FAILED');
+  assert.equal(failed.alert.ok, true);
+  db.query = originalQuery;
+  pool.query = originalQuery;
+  pool.connect = originalConnect;
+
+  const counters = await db.query('SELECT metric, label, value FROM paypal_webhook_metrics');
+  const count = (metric, label) => Number(
+    counters.rows.find((row) => row.metric === metric && row.label === label)?.value ?? 0
+  );
+  assert.ok(count('claim', 'claimed') >= 2);
+  assert.ok(count('claim', 'deduped') >= 1);
+  assert.ok(count('revoke', 'REVOKED') >= 1);
+  assert.ok(count('revoke', 'QUEUE_WRITE_FAILED') >= 1);
+  assert.ok(count('revoke_failed', 'QUEUE_WRITE_FAILED') >= 1);
+  assert.ok(count('alert', 'sent') >= 1);
+  assert.ok(count('save_outcome', 'saved') >= 2);
+});
+
+test('many identical PayPal webhooks at once are deduped under load', async () => {
+  await insertQueueRow('ORDER-WH-LOAD-PG-1', 'CAP-WH-LOAD-PG-1');
+  const event = {
+    id: 'WH-LOAD-PG-1',
+    event_type: 'PAYMENT.CAPTURE.REFUNDED',
+    create_time: '2026-12-22T10:00:00.000Z',
+    resource: {
+      id: 'REF-LOAD-PG-1',
+      status: 'COMPLETED',
+      amount: { value: '19.00', currency_code: 'USD' },
+      links: [
+        { rel: 'self', href: 'https://api.paypal.com/v2/payments/refunds/REF-LOAD-PG-1' },
+        { rel: 'up', href: 'https://api.paypal.com/v2/payments/captures/CAP-WH-LOAD-PG-1' }
+      ]
+    }
+  };
+  const N = 10;
+  const results = await Promise.all(
+    Array.from({ length: N }, (_, i) =>
+      processPayPalRevocationEvent(event, {
+        env: process.env,
+        now: new Date(`2026-12-22T10:00:00.${String(i).padStart(3, '0')}Z`)
+      })
+    )
+  );
+  assert.equal(results.filter((r) => r.reason === 'REVOKED').length, 1);
+  assert.equal(results.filter((r) => r.deduped === true).length, N - 1);
+  const row = await db.query(
+    "SELECT status FROM fulfillment_queue WHERE order_id = 'ORDER-WH-LOAD-PG-1'"
+  );
+  assert.equal(row.rows[0].status, 'REFUNDED');
+  assert.equal(await isOrderRevoked('ORDER-WH-LOAD-PG-1'), true);
 });

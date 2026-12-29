@@ -27,6 +27,24 @@ export function resolveCheckoutGateUrl({ flag = null, env = process.env } = {}) 
     return null;
 }
 
+function readWebhookMetrics(body) {
+    const metrics = body?.paypal_webhook_metrics ?? null;
+    const reported = metrics?.available === true;
+    const failedRevocations = {};
+    if (reported && metrics.revoke_failed && typeof metrics.revoke_failed === 'object') {
+        for (const [reason, value] of Object.entries(metrics.revoke_failed)) {
+            const count = Number(value);
+            if (Number.isFinite(count) && count > 0) failedRevocations[reason] = count;
+        }
+    }
+    const alertFailed = reported ? Number(metrics.alert?.failed ?? 0) : 0;
+    return {
+        reported,
+        revoke_failed: failedRevocations,
+        alert_failed: Number.isFinite(alertFailed) && alertFailed > 0 ? alertFailed : 0
+    };
+}
+
 /**
  * Read the deployed gate. `reported` is false when the response carries no
  * gate verdict, so a 404, an HTML page or a partial body can never be read as
@@ -34,6 +52,7 @@ export function resolveCheckoutGateUrl({ flag = null, env = process.env } = {}) 
  */
 export async function probeCheckoutGate(url, { fetchImpl = globalThis.fetch, timeoutMs = 8000 } = {}) {
     const unreadMoney = { reported: false, can_take_paid_order: false, missing: [] };
+    const unreadWebhookMetrics = { reported: false, revoke_failed: {}, alert_failed: 0 };
     const unread = (target, error) => ({
         url: target,
         status: null,
@@ -42,6 +61,7 @@ export async function probeCheckoutGate(url, { fetchImpl = globalThis.fetch, tim
         block_reason: null,
         replay_protection: null,
         money: unreadMoney,
+        webhookMetrics: unreadWebhookMetrics,
         error
     });
 
@@ -69,6 +89,7 @@ export async function probeCheckoutGate(url, { fetchImpl = globalThis.fetch, tim
                 can_take_paid_order: money?.can_take_paid_order === true,
                 missing: Array.isArray(money?.missing) ? money.missing : []
             },
+            webhookMetrics: readWebhookMetrics(body),
             error: null
         };
     } catch (error) {

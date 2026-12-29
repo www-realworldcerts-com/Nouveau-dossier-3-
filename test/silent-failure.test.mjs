@@ -1040,6 +1040,81 @@ test('a ready deployment, or one that does not report readiness, adds no finding
     );
 });
 
+function metricsGate({ revoke_failed = {}, alert_failed = 0 } = {}) {
+    return {
+        url: 'https://checkout.example/health',
+        status: 200,
+        reported: true,
+        blocks: false,
+        money: { reported: true, can_take_paid_order: true, missing: [] },
+        webhookMetrics: { reported: true, revoke_failed, alert_failed }
+    };
+}
+
+test('a rise in failed webhook revocations or alerts is a finding', () => {
+    const checkoutGate = metricsGate({ revoke_failed: { QUEUE_WRITE_FAILED: 2 }, alert_failed: 3 });
+    const { findings } = detectSilentFailures({
+        now: NOW,
+        ...cleanOptions({ checkoutGate, webhookMetricsBaseline: { revoke_failed: 1, alert_failed: 3 } })
+    });
+    const revoke = findings.find(item => item.code === 'PAYPAL_WEBHOOK_REVOCATION_FAILED');
+    assert.ok(revoke);
+    assert.equal(revoke.severity, 'critical');
+    assert.match(revoke.detail, /QUEUE_WRITE_FAILED=2/);
+    assert.equal(revoke.evidence.rise, 1);
+    assert.equal(findings.some(item => item.code === 'PAYPAL_WEBHOOK_ALERT_FAILED'), false, 'an unchanged alert count is not a new failure');
+});
+
+test('a rise in failed webhook alerts is a high finding', () => {
+    const checkoutGate = metricsGate({ revoke_failed: { QUEUE_WRITE_FAILED: 1 }, alert_failed: 2 });
+    const { findings } = detectSilentFailures({
+        now: NOW,
+        ...cleanOptions({ checkoutGate, webhookMetricsBaseline: { revoke_failed: 1, alert_failed: 1 } })
+    });
+    const alert = findings.find(item => item.code === 'PAYPAL_WEBHOOK_ALERT_FAILED');
+    assert.ok(alert);
+    assert.equal(alert.severity, 'high');
+    assert.equal(alert.evidence.rise, 1);
+    assert.equal(findings.some(item => item.code === 'PAYPAL_WEBHOOK_REVOCATION_FAILED'), false);
+});
+
+test('unchanged webhook counters or no baseline add no finding', () => {
+    const checkoutGate = metricsGate({ revoke_failed: { ORDER_NOT_FOUND: 1 }, alert_failed: 1 });
+    const unchanged = detectSilentFailures({
+        now: NOW,
+        ...cleanOptions({ checkoutGate, webhookMetricsBaseline: { revoke_failed: 1, alert_failed: 1 } })
+    });
+    assert.equal(unchanged.findings.length, 0);
+    assert.equal(unchanged.evidence.webhook_metrics.revoke_failed, 1);
+
+    const first = detectSilentFailures({ now: NOW, ...cleanOptions({ checkoutGate }) });
+    assert.equal(first.findings.length, 0, 'the first reading is a baseline, not a rise');
+    assert.equal(first.evidence.webhook_metrics.baseline, null);
+});
+
+test('the audit records the webhook metric baseline and flags only the next rise', () => {
+    const root = tempRoot();
+    const first = runSilentFailureAudit({
+        root,
+        now: NOW,
+        ...cleanOptions({ checkoutGate: metricsGate({ revoke_failed: { QUEUE_WRITE_FAILED: 1 }, alert_failed: 0 }) }),
+        write: true
+    });
+    assert.equal(first.findings.some(item => item.code.startsWith('PAYPAL_WEBHOOK_')), false);
+    const state = JSON.parse(fs.readFileSync(path.join(root, 'data', 'resilience', 'silent-state.json'), 'utf8'));
+    assert.deepEqual(state.webhook_metrics, { revoke_failed: 1, alert_failed: 0 });
+
+    const alertRise = runSilentFailureAudit({
+        root,
+        now: new Date(NOW.getTime() + 15 * 60000),
+        ...cleanOptions({ checkoutGate: metricsGate({ revoke_failed: { QUEUE_WRITE_FAILED: 1 }, alert_failed: 1 }) }),
+        write: true
+    });
+    const alertFinding = alertRise.findings.find(item => item.code === 'PAYPAL_WEBHOOK_ALERT_FAILED');
+    assert.ok(alertFinding);
+    assert.equal(alertRise.findings.some(item => item.code === 'PAYPAL_WEBHOOK_REVOCATION_FAILED'), false);
+});
+
 test('the CLI records a blocked checkout gate from CHECKOUT_HEALTH_URL', async (t) => {
     const server = http.createServer((req, res) => {
         res.writeHead(200, { 'content-type': 'application/json' });

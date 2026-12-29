@@ -756,6 +756,32 @@ export const FINDING_CATALOG = {
         owner_action: 'Add the named credentials to the deployment, redeploy, then rerun the tick audit.',
         sla_hours: 5
     },
+    PAYPAL_WEBHOOK_REVOCATION_FAILED: {
+        domain: 'revenue',
+        severity: 'critical',
+        title: 'PayPal webhook revocation or restoration failures rose',
+        impact: 'A verified refund, reversal or dispute webhook could not revoke or restore buyer access. A refunded buyer may keep access, or a buyer who won a dispute may stay blocked, and until now the failure reached only a log line.',
+        containment: 'Treat the affected orders as unresolved: check the failed reasons and revoke or restore them by hand before trusting the access state.',
+        obligation: 'Find every order behind the new failures, correct its fulfillment queue state, and fix the cause of the failed writes or lookups.',
+        remedy: 'Read the failed reasons in the finding evidence and in paypal_webhook_metrics, fix the queue or Postgres fault, then run `npm run webhooks:retry-dead-letters` or replay the events.',
+        mitigation: 'Each webhook counts failed revocations in paypal_webhook_metrics, /health reports the totals, and this audit compares them with the previous run so a new failure enters the incident ledger.',
+        verification: 'The next audit reports no rise in failed revocations and the affected orders show the right access state.',
+        owner_action: 'Review the failed reasons, repair the affected orders by hand or with the retry job, then rerun the tick audit.',
+        sla_hours: 4
+    },
+    PAYPAL_WEBHOOK_ALERT_FAILED: {
+        domain: 'revenue',
+        severity: 'high',
+        title: 'PayPal webhook support alert failures rose',
+        impact: 'Support was not told that a PayPal webhook revocation or restoration failed. A failed revocation can go unnoticed while the buyer keeps access.',
+        containment: 'Do not rely on the support alert for the failed webhook events; check the dead letter queue and the failed revocation reasons.',
+        obligation: 'Restore the alert transport and make sure support saw every failed webhook event or an operator handled it by hand.',
+        remedy: 'Check RESEND_API_KEY, FULFILLMENT_FROM_EMAIL and the Resend status, fix the send failure, then run `npm run webhooks:retry-dead-letters` for pending events.',
+        mitigation: 'Each webhook counts every alert attempt as sent or failed in paypal_webhook_metrics, /health reports the totals, and this audit compares them with the previous run.',
+        verification: 'A later alert is sent and the next audit reports no rise in failed alerts.',
+        owner_action: 'Fix the email transport, review the dead letter queue, then confirm every failed webhook event reached support.',
+        sla_hours: 4
+    },
     SHOPIFY_PRICE_DRIFT: {
         domain: 'revenue',
         severity: 'high',
@@ -1278,6 +1304,7 @@ export function detectSilentFailures({
     storefrontProbe,
     shopifyPriceDrift,
     checkoutGate,
+    webhookMetricsBaseline,
     reversals,
     reversalWindowDays = DEFAULT_REVERSAL_WINDOW_DAYS,
     unmatchedReversals,
@@ -2519,6 +2546,43 @@ export function detectSilentFailures({
         });
     }
 
+    // The webhook counters are cumulative. A rise since the previous audit is a
+    // new failure; an unchanged total is history that was already recorded. The
+    // first reading sets the baseline, so an old failure is not accused forever.
+    const webhookMetrics = checkoutGate?.webhookMetrics || null;
+    const webhookMetricsReported = webhookMetrics?.reported === true;
+    const failedReasons = webhookMetricsReported ? webhookMetrics.revoke_failed || {} : {};
+    const failedRevocations = Object.values(failedReasons).reduce((sum, value) => sum + Number(value || 0), 0);
+    const failedAlerts = webhookMetricsReported ? Number(webhookMetrics.alert_failed || 0) : 0;
+    const metricsBaseline = webhookMetricsBaseline && typeof webhookMetricsBaseline === 'object'
+        ? {
+            revoke_failed: Math.max(0, Number(webhookMetricsBaseline.revoke_failed) || 0),
+            alert_failed: Math.max(0, Number(webhookMetricsBaseline.alert_failed) || 0)
+        }
+        : null;
+    if (webhookMetricsReported && metricsBaseline) {
+        if (failedRevocations > metricsBaseline.revoke_failed) {
+            const reasons = Object.entries(failedReasons)
+                .map(([reason, count]) => `${reason}=${count}`)
+                .join(', ');
+            add('PAYPAL_WEBHOOK_REVOCATION_FAILED', `${checkoutGate.url} reports ${failedRevocations} failed PayPal webhook revocation(s), up from ${metricsBaseline.revoke_failed}${reasons ? ` (${reasons})` : ''}.`, {
+                url: checkoutGate.url,
+                previous: metricsBaseline.revoke_failed,
+                total: failedRevocations,
+                rise: failedRevocations - metricsBaseline.revoke_failed,
+                by_reason: failedReasons
+            });
+        }
+        if (failedAlerts > metricsBaseline.alert_failed) {
+            add('PAYPAL_WEBHOOK_ALERT_FAILED', `${checkoutGate.url} reports ${failedAlerts} failed PayPal webhook support alert(s), up from ${metricsBaseline.alert_failed}.`, {
+                url: checkoutGate.url,
+                previous: metricsBaseline.alert_failed,
+                total: failedAlerts,
+                rise: failedAlerts - metricsBaseline.alert_failed
+            });
+        }
+    }
+
     const monotony = tickMonotony === undefined ? readTickMonotony(root) : tickMonotony;
     const duplicates = pos.length
         ? Object.entries(pos.reduce((acc, po) => {
@@ -2619,6 +2683,15 @@ export function detectSilentFailures({
             audit: { latest_at: audit, age_days: auditAgeDays === null ? null : round(auditAgeDays) },
             webhook_probes: probes,
             checkout_gate: checkoutGate || null,
+            webhook_metrics: webhookMetricsReported
+                ? {
+                    url: checkoutGate.url,
+                    revoke_failed: failedRevocations,
+                    revoke_failed_by_reason: failedReasons,
+                    alert_failed: failedAlerts,
+                    baseline: metricsBaseline
+                }
+                : null,
             paypal_reconciliation: paypalReconciliation || null,
             storefront_probe: storefrontProbe || null,
             shopify_price_drift: shopifyPriceDrift || null,
@@ -2738,7 +2811,6 @@ export function runSilentFailureAudit({
     exportConfirmDays = DEFAULT_EXPORT_CONFIRM_DAYS
 } = {}) {
     const at = now instanceof Date ? now : new Date(now);
-    const detected = detectSilentFailures({ root, now: at, env, heartbeat, maxSilenceMin, stallDays, webhookProbes, paypalReconciliation, storefrontProbe, shopifyPriceDrift, checkoutGate, reversals, reversalWindowDays, unmatchedReversals, settlementBlocks, payoutClaims, settlementHealth, payoutClaimStorage, exportConfirmDays });
     const stamp = iso(at);
     const stateFile = path.join(root, 'data', 'resilience', 'silent-state.json');
     const previous = readJson(stateFile) || { findings: {} };
@@ -2746,6 +2818,14 @@ export function runSilentFailureAudit({
         ? previous.drifts
         : {};
     const previousResolved = Array.isArray(previous.resolved_drifts) ? previous.resolved_drifts : [];
+    const previousWebhookMetrics = previous.webhook_metrics && typeof previous.webhook_metrics === 'object'
+        ? previous.webhook_metrics
+        : null;
+    const detected = detectSilentFailures({ root, now: at, env, heartbeat, maxSilenceMin, stallDays, webhookProbes, paypalReconciliation, storefrontProbe, shopifyPriceDrift, checkoutGate, webhookMetricsBaseline: previousWebhookMetrics, reversals, reversalWindowDays, unmatchedReversals, settlementBlocks, payoutClaims, settlementHealth, payoutClaimStorage, exportConfirmDays });
+    const metricsEvidence = detected.evidence?.webhook_metrics;
+    const nextWebhookMetrics = metricsEvidence
+        ? { revoke_failed: metricsEvidence.revoke_failed, alert_failed: metricsEvidence.alert_failed }
+        : previousWebhookMetrics;
     const nextFindings = {};
     const openDrifts = {};
     const activeFingerprints = new Set();
@@ -2860,7 +2940,8 @@ export function runSilentFailureAudit({
             updated_at: stamp,
             findings: nextFindings,
             drifts: openDrifts,
-            resolved_drifts: cappedResolvedDrifts
+            resolved_drifts: cappedResolvedDrifts,
+            webhook_metrics: nextWebhookMetrics
         }, null, 2));
         fs.writeFileSync(
             path.join(root, 'data', 'resilience', 'contentieux.json'),
@@ -2909,7 +2990,8 @@ export function runSilentFailureAudit({
             updated_at: stamp,
             findings: nextFindings,
             drifts: openDrifts,
-            resolved_drifts: cappedResolvedDrifts
+            resolved_drifts: cappedResolvedDrifts,
+            webhook_metrics: nextWebhookMetrics
         },
         resolved_drifts: newlyResolvedDrifts,
         triggered,

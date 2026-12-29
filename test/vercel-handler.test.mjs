@@ -325,7 +325,12 @@ test('a streamed webhook body reaches signature verification intact', async () =
                 host: 'localhost',
                 'user-agent': 'test',
                 accept: '*/*',
-                'content-type': 'application/json'
+                'content-type': 'application/json',
+                'paypal-transmission-id': 'txn-evt-42',
+                'paypal-transmission-time': '2026-12-26T00:00:00Z',
+                'paypal-transmission-sig': 'sig',
+                'paypal-cert-url': 'https://api.paypal.com/cert',
+                'paypal-auth-algo': 'SHA256withRSA'
             },
             socket: { remoteAddress: '127.0.0.1' }
         });

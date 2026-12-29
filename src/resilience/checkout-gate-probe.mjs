@@ -50,14 +50,22 @@ function readDeadLetterPending(body) {
         body?.paypal_webhook_dead_letters
     ];
     for (const candidate of candidates) {
-        if (typeof candidate === 'number' && Number.isFinite(candidate)) return Math.max(0, Math.floor(candidate));
+        if (candidate === null) {
+            return { count: null, available: false, error: null };
+        }
+        if (typeof candidate === 'number' && Number.isFinite(candidate)) {
+            return { count: Math.max(0, Math.floor(candidate)), available: true, error: null };
+        }
         if (candidate && typeof candidate === 'object') {
+            if (candidate.available === false) {
+                return { count: null, available: false, error: candidate.error ? String(candidate.error).slice(0, 200) : null };
+            }
             const value = candidate.pending ?? candidate.count ?? candidate.pending_count ?? candidate.total;
             const n = Number(value);
-            if (Number.isFinite(n)) return Math.max(0, Math.floor(n));
+            if (Number.isFinite(n)) return { count: Math.max(0, Math.floor(n)), available: true, error: null };
         }
     }
-    return 0;
+    return { count: null, available: false, error: null };
 }
 
 /**
@@ -77,7 +85,9 @@ export async function probeCheckoutGate(url, { fetchImpl = globalThis.fetch, tim
         replay_protection: null,
         money: unreadMoney,
         webhookMetrics: unreadWebhookMetrics,
-        deadLetters: 0,
+        deadLetters: null,
+        deadLetterAvailable: false,
+        deadLetterError: null,
         error
     });
 
@@ -93,6 +103,7 @@ export async function probeCheckoutGate(url, { fetchImpl = globalThis.fetch, tim
         const body = await response.json().catch(() => null);
         const attempts = body?.config?.checkout_attempts ?? null;
         const money = body?.money_readiness ?? null;
+        const deadLetter = readDeadLetterPending(body);
         return {
             url: target,
             status: response.status,
@@ -106,7 +117,9 @@ export async function probeCheckoutGate(url, { fetchImpl = globalThis.fetch, tim
                 missing: Array.isArray(money?.missing) ? money.missing : []
             },
             webhookMetrics: readWebhookMetrics(body),
-            deadLetters: readDeadLetterPending(body),
+            deadLetters: deadLetter.count,
+            deadLetterAvailable: deadLetter.available,
+            deadLetterError: deadLetter.error,
             error: null
         };
     } catch (error) {

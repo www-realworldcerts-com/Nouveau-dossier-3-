@@ -2618,7 +2618,7 @@ export function detectSilentFailures({
         }
         if (typeof value === 'object') {
             if (value.available === false) {
-                return { count: 0, rows: null, available: false, error: value.error ?? null };
+                return { count: 0, rows: null, error: value.error ?? null };
             }
             const rowArray = value.rows || value.items || value.dead_letters || value.still_pending || value.pending_rows || value.records || value.pending_items;
             if (Array.isArray(rowArray)) {
@@ -2909,6 +2909,13 @@ export async function runSilentFailureAudit({
     const deadLetterInput = deadLetters ?? paypalWebhookDeadLetters ?? deadLetterRows ?? checkoutGate?.deadLetters;
     let deadLetterValue = deadLetterInput;
     let deadLetterError = null;
+    if (deadLetterValue && typeof deadLetterValue === 'object' && deadLetterValue.available === false) {
+        deadLetterError = deadLetterValue.error ? String(deadLetterValue.error).slice(0, 200) : 'unavailable';
+        deadLetterValue = null;
+    }
+    if (deadLetterValue == null && checkoutGate?.deadLetterAvailable === false && !deadLetterError) {
+        deadLetterError = checkoutGate.deadLetterError ? String(checkoutGate.deadLetterError).slice(0, 200) : 'unavailable';
+    }
     if (deadLetterValue == null && env?.DATABASE_URL) {
         try {
             const { getPostgresClient } = await import('../data/postgres-store.mjs');

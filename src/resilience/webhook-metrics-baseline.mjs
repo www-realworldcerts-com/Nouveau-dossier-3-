@@ -2,40 +2,30 @@ import { getPostgresClient } from '../data/postgres-store.mjs';
 
 const BASELINE_NAME = 'paypal_webhook_metrics';
 
-async function resolveClient(client, env) {
-  if (client) return client;
-  try {
-    return await getPostgresClient(env);
-  } catch {
-    return null;
-  }
-}
-
 /**
  * Last PayPal webhook failure counters seen by the silent-failure audit.
  * Stored in Postgres so a fresh CI checkout and a local run compare against
  * the same baseline. Returns null when Postgres is not configured.
  */
-export async function loadWebhookMetricsBaseline({ env = process.env, client = null } = {}) {
-  const pg = await resolveClient(client, env);
-  if (!pg) return null;
+export async function loadWebhookMetricsBaseline(env = process.env) {
   try {
+    const pg = await getPostgresClient(env);
+    if (!pg) return null;
     const result = await pg.query(
       'SELECT value FROM silent_failure_baseline WHERE name = $1',
       [BASELINE_NAME]
     );
-    const value = result?.rows?.[0]?.value;
-    return value && typeof value === 'object' ? value : null;
+    return result?.rows?.[0]?.value ?? null;
   } catch {
     return null;
   }
 }
 
 /** Save the baseline so the next audit compares against this reading. */
-export async function saveWebhookMetricsBaseline(baseline, { env = process.env, client = null } = {}) {
-  const pg = await resolveClient(client, env);
-  if (!pg) return false;
+export async function saveWebhookMetricsBaseline(baseline, env = process.env) {
   try {
+    const pg = await getPostgresClient(env);
+    if (!pg) return;
     await pg.query(
       `INSERT INTO silent_failure_baseline (name, value, updated_at)
        VALUES ($1, $2::jsonb, now())
@@ -44,11 +34,9 @@ export async function saveWebhookMetricsBaseline(baseline, { env = process.env, 
               updated_at = now()`,
       [BASELINE_NAME, JSON.stringify(baseline)]
     );
-    return true;
   } catch (error) {
     process.stderr.write(
       `silent-failure: could not save webhook metrics baseline: ${error?.message ?? error}\n`
     );
-    return false;
   }
 }

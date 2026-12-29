@@ -92,16 +92,10 @@ jobs:
         # are configured, because the read-only audit would otherwise only
         # report an unavailable source on every scheduled tick.
         env:
+          <<: *swarm_env
           # DATABASE_URL keeps the webhook metrics baseline in Postgres, where
           # a fresh CI checkout and local runs share it.
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
-          SWARM_LIVE: ${{ secrets.SWARM_LIVE }}
-          BASE44_APP_ID: ${{ secrets.BASE44_APP_ID }}
-          BASE44_SERVICE_TOKEN: ${{ secrets.BASE44_SERVICE_TOKEN }}
-          PAYPAL_CLIENT_ID: ${{ secrets.PAYPAL_CLIENT_ID }}
-          PAYPAL_CLIENT_SECRET: ${{ secrets.PAYPAL_CLIENT_SECRET }}
-          PAYPAL_MODE: ${{ secrets.PAYPAL_MODE }}
-          AUTONOMOUS_ALLOWED_PAYPAL_RECIPIENTS: ${{ secrets.AUTONOMOUS_ALLOWED_PAYPAL_RECIPIENTS }}
           PAYMENT_WEBHOOK_URL: ${{ vars.PAYMENT_WEBHOOK_URL }}
           CHECKOUT_HEALTH_URL: ${{ vars.CHECKOUT_HEALTH_URL }}
           STOREFRONT_URL: ${{ vars.STOREFRONT_URL }}

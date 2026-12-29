@@ -22,15 +22,12 @@ import {
 const NOW = new Date('2026-11-11T10:00:00Z');
 const DAY = 86400000;
 
-// Keep the audit off the host's data folder, which other tests may write to.
-process.env.UNMATCHED_REVERSAL_LOG = path.join(
-    fs.mkdtempSync(path.join(os.tmpdir(), 'silent-unmatched-')),
-    'unmatched-reversals.ndjson'
-);
-
 function tempRoot() {
     return fs.mkdtempSync(path.join(os.tmpdir(), 'silent-'));
 }
+
+// Keep the audit off the host's data folder, which other tests may write to.
+process.env.UNMATCHED_REVERSAL_LOG = path.join(tempRoot(), 'unmatched-reversals.ndjson');
 
 function request(overrides = {}) {
     return {

@@ -109,4 +109,22 @@ export function runFulfillmentDrain({
     return runNode({ scriptPath, args: ['--apply'], root, env, stdio: 'inherit', timeoutMs });
 }
 
+/**
+ * Retry PayPal webhook revocations that failed and whose support alert also
+ * failed. The CI workflow runs this step every 15 minutes; the local supervisor
+ * runs it after each tick so a local deployment also drains the dead letter
+ * queue. The retry runs through the normal webhook handler, so it cannot
+ * revoke twice. A still-pending event is reported in the loop log, not as a
+ * supervisor crash.
+ */
+export function runWebhookDeadLetterRetry({
+    root = process.cwd(),
+    script = path.join('scripts', 'retry-paypal-webhook-dead-letters.mjs'),
+    env = process.env,
+    timeoutMs = 120000
+} = {}) {
+    const scriptPath = path.isAbsolute(script) ? script : path.join(root, script);
+    return runNode({ scriptPath, args: [], root, env, stdio: 'inherit', timeoutMs });
+}
+
 export default runTickAudit;

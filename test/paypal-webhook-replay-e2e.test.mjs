@@ -123,6 +123,7 @@ test.after(async () => {
     setPostgresPoolFactory();
     resetPostgresRuntimeForTests();
     await db.close();
+    fs.rmSync(tempDir, { recursive: true, force: true });
 });
 
 test('duplicate refund webhook through the route is deduped', async t => {

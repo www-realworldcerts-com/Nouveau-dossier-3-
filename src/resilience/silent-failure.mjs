@@ -2825,7 +2825,7 @@ export async function runSilentFailureAudit({
     const fileWebhookMetrics = previous.webhook_metrics && typeof previous.webhook_metrics === 'object'
         ? previous.webhook_metrics
         : null;
-    const previousWebhookMetrics = (await loadWebhookMetricsBaseline({ env })) ?? fileWebhookMetrics;
+    const previousWebhookMetrics = (await loadWebhookMetricsBaseline(env)) ?? fileWebhookMetrics;
     const detected = detectSilentFailures({ root, now: at, env, heartbeat, maxSilenceMin, stallDays, webhookProbes, paypalReconciliation, storefrontProbe, shopifyPriceDrift, checkoutGate, webhookMetricsBaseline: previousWebhookMetrics, reversals, reversalWindowDays, unmatchedReversals, settlementBlocks, payoutClaims, settlementHealth, payoutClaimStorage, exportConfirmDays });
     const metricsEvidence = detected.evidence?.webhook_metrics;
     const nextWebhookMetrics = metricsEvidence
@@ -2949,7 +2949,7 @@ export async function runSilentFailureAudit({
             webhook_metrics: nextWebhookMetrics
         }, null, 2));
         if (metricsEvidence) {
-            await saveWebhookMetricsBaseline(nextWebhookMetrics, { env });
+            await saveWebhookMetricsBaseline(nextWebhookMetrics, env);
         }
         fs.writeFileSync(
             path.join(root, 'data', 'resilience', 'contentieux.json'),

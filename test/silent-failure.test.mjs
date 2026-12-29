@@ -9,6 +9,8 @@ import test from 'node:test';
 import { buildPo, transitionPo } from '../src/procurement/po.mjs';
 import { probePaymentWebhook } from '../src/resilience/webhook-probe.mjs';
 import { probeCheckoutGate } from '../src/resilience/checkout-gate-probe.mjs';
+import { pendingPaypalWebhookDeadLetterCount } from '../src/financial/paypal-webhook-dead-letter.mjs';
+import { setPostgresPoolFactory, resetPostgresRuntimeForTests, createPostgresPool } from '../src/data/postgres-store.mjs';
 import {
     FINDING_CATALOG,
     buildRedressPlan,
@@ -1176,6 +1178,48 @@ test('probe reads a pending dead-letter count from /health and the audit raises 
     assert.ok(finding, 'the audit raises the dead-letter finding from the probed count');
     assert.equal(finding.evidence.pending_count, 3);
     assert.equal(evidence.webhook_dead_letters.pending, 3);
+});
+
+test('pendingPaypalWebhookDeadLetterCount reports a failed query as unavailable', async () => {
+    resetPostgresRuntimeForTests();
+    setPostgresPoolFactory(() => ({
+        query: async () => { throw new Error('boom dead letter'); },
+        connect: async () => ({ query: async () => { throw new Error('boom dead letter'); }, release() {} })
+    }));
+    const previousDatabaseUrl = process.env.DATABASE_URL;
+    process.env.DATABASE_URL = 'postgres://example.invalid/db';
+    try {
+        const result = await pendingPaypalWebhookDeadLetterCount();
+        assert.equal(result.available, false);
+        assert.match(result.error, /boom dead letter/);
+    } finally {
+        if (previousDatabaseUrl) process.env.DATABASE_URL = previousDatabaseUrl; else delete process.env.DATABASE_URL;
+        setPostgresPoolFactory(createPostgresPool);
+        resetPostgresRuntimeForTests();
+    }
+});
+
+test('runSilentFailureAudit reports a failed dead-letter query as unavailable', async () => {
+    resetPostgresRuntimeForTests();
+    setPostgresPoolFactory(() => ({
+        query: async () => { throw new Error('audit boom'); },
+        connect: async () => ({ query: async () => { throw new Error('audit boom'); }, release() {} })
+    }));
+    const previousDatabaseUrl = process.env.DATABASE_URL;
+    process.env.DATABASE_URL = 'postgres://example.invalid/db';
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dead-letter-fail-'));
+    try {
+        const result = await runSilentFailureAudit({ root, now: NOW, write: false, env: process.env });
+        assert.ok(result.evidence.webhook_dead_letters);
+        assert.equal(result.evidence.webhook_dead_letters.available, false);
+        assert.match(result.evidence.webhook_dead_letters.error, /audit boom/);
+        assert.equal(result.findings.some(f => f.code === 'PAYPAL_WEBHOOK_DEAD_LETTER_PENDING'), false);
+    } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+        if (previousDatabaseUrl) process.env.DATABASE_URL = previousDatabaseUrl; else delete process.env.DATABASE_URL;
+        setPostgresPoolFactory(createPostgresPool);
+        resetPostgresRuntimeForTests();
+    }
 });
 
 test('unchanged webhook counters or no baseline add no finding', () => {

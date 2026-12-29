@@ -783,6 +783,19 @@ export const FINDING_CATALOG = {
         owner_action: 'Fix the email transport, review the dead letter queue, then confirm every failed webhook event reached support.',
         sla_hours: 4
     },
+    PAYPAL_WEBHOOK_DEAD_LETTER_PENDING: {
+        domain: 'revenue',
+        severity: 'critical',
+        title: 'PayPal webhook dead letter queue has pending revocations',
+        impact: 'A verified refund, reversal or dispute webhook could not revoke or restore buyer access, and its support alert also failed. The event is saved in paypal_webhook_dead_letters and is waiting for a retry or manual revocation, so the buyer may keep or lose access until it is handled.',
+        containment: 'Treat the affected orders as unresolved: check the pending dead letters and revoke or restore them by hand before trusting the access state.',
+        obligation: 'Retry or manually revoke every pending dead letter and fix the cause of the failed writes or lookups.',
+        remedy: 'Run `npm run webhooks:retry-dead-letters`, read the still-pending reasons, repair the affected orders by hand if needed, then rerun the audit.',
+        mitigation: 'The retry job and this audit read paypal_webhook_dead_letters, so a pending revocation is an incident until it is resolved.',
+        verification: 'The next audit reports no pending rows in paypal_webhook_dead_letters.',
+        owner_action: 'Review the pending dead letters, retry or repair them, then rerun the tick audit.',
+        sla_hours: 4
+    },
     SHOPIFY_PRICE_DRIFT: {
         domain: 'revenue',
         severity: 'high',
@@ -1313,7 +1326,11 @@ export function detectSilentFailures({
     payoutClaims,
     settlementHealth,
     payoutClaimStorage,
-    exportConfirmDays = DEFAULT_EXPORT_CONFIRM_DAYS
+    exportConfirmDays = DEFAULT_EXPORT_CONFIRM_DAYS,
+    paypalWebhookDeadLetters,
+    deadLetters,
+    deadLetterRows,
+    paypalDeadLetters
 } = {}) {
     const at = now instanceof Date ? now : new Date(now);
     const findings = [];
@@ -2584,6 +2601,59 @@ export function detectSilentFailures({
         }
     }
 
+    // Pending rows in paypal_webhook_dead_letters mean a verified refund,
+    // reversal or dispute webhook could not be revoked and its support alert
+    // also failed. They stay open until the retry job or a manual revocation
+    // clears them, so report them as an incident instead of leaving them in
+    // the table only.
+    const deadLetterInput = paypalWebhookDeadLetters ?? deadLetters ?? deadLetterRows ?? paypalDeadLetters;
+    const normalizeDeadLetters = (value) => {
+        if (value == null) return null;
+        if (typeof value === 'number' || typeof value === 'string') {
+            const n = Number(value);
+            if (!Number.isFinite(n)) return null;
+            return { count: Math.max(0, Math.floor(n)), rows: null };
+        }
+        if (Array.isArray(value)) {
+            return { count: value.length, rows: value };
+        }
+        if (typeof value === 'object') {
+            const rowArray = value.rows || value.items || value.dead_letters || value.still_pending || value.pending_rows || value.records || value.pending_items;
+            if (Array.isArray(rowArray)) {
+                return { count: rowArray.length, rows: rowArray };
+            }
+            const n = value.pending ?? value.pending_count ?? value.count ?? value.total ?? value.length ?? value.pending_dead_letters;
+            if (n != null) {
+                const num = Number(n);
+                if (Number.isFinite(num)) return { count: Math.max(0, Math.floor(num)), rows: null };
+            }
+        }
+        return null;
+    };
+    const deadLetterData = normalizeDeadLetters(deadLetterInput);
+    if (deadLetterData && deadLetterData.count > 0) {
+        const keys = Array.isArray(deadLetterData.rows)
+            ? deadLetterData.rows
+                .map((row) => (row && typeof row === 'object' ? (row.dead_letter_key ?? row.key ?? row.id ?? null) : row))
+                .filter((value) => value != null && value !== '')
+            : null;
+        add('PAYPAL_WEBHOOK_DEAD_LETTER_PENDING', `${deadLetterData.count} PayPal webhook revocation(s) are still pending in paypal_webhook_dead_letters.`, {
+            pending_count: deadLetterData.count,
+            pending: deadLetterData.count,
+            count: deadLetterData.count,
+            ...(keys && keys.length ? { dead_letter_keys: keys, dead_letters: deadLetterData.rows } : {})
+        });
+    }
+
+    const deadLetterEvidence = deadLetterData
+        ? {
+            pending: deadLetterData.count,
+            pending_count: deadLetterData.count,
+            count: deadLetterData.count,
+            rows: deadLetterData.rows
+        }
+        : null;
+
     const monotony = tickMonotony === undefined ? readTickMonotony(root) : tickMonotony;
     const duplicates = pos.length
         ? Object.entries(pos.reduce((acc, po) => {
@@ -2693,6 +2763,9 @@ export function detectSilentFailures({
                     baseline: metricsBaseline
                 }
                 : null,
+            webhook_dead_letters: deadLetterEvidence,
+            paypal_webhook_dead_letters: deadLetterEvidence,
+            dead_letters: deadLetterEvidence,
             paypal_reconciliation: paypalReconciliation || null,
             storefront_probe: storefrontProbe || null,
             shopify_price_drift: shopifyPriceDrift || null,
@@ -2809,7 +2882,11 @@ export async function runSilentFailureAudit({
     payoutClaims,
     settlementHealth,
     payoutClaimStorage,
-    exportConfirmDays = DEFAULT_EXPORT_CONFIRM_DAYS
+    exportConfirmDays = DEFAULT_EXPORT_CONFIRM_DAYS,
+    paypalWebhookDeadLetters,
+    deadLetters,
+    deadLetterRows,
+    paypalDeadLetters
 } = {}) {
     const at = now instanceof Date ? now : new Date(now);
     const stamp = iso(at);
@@ -2826,7 +2903,26 @@ export async function runSilentFailureAudit({
         ? previous.webhook_metrics
         : null;
     const previousWebhookMetrics = (await loadWebhookMetricsBaseline(env)) ?? fileWebhookMetrics;
-    const detected = detectSilentFailures({ root, now: at, env, heartbeat, maxSilenceMin, stallDays, webhookProbes, paypalReconciliation, storefrontProbe, shopifyPriceDrift, checkoutGate, webhookMetricsBaseline: previousWebhookMetrics, reversals, reversalWindowDays, unmatchedReversals, settlementBlocks, payoutClaims, settlementHealth, payoutClaimStorage, exportConfirmDays });
+    // Pending PayPal webhook dead letters: prefer an explicit caller value,
+    // otherwise read the count from Postgres so a local audit sees rows the
+    // retry job has not cleared yet.
+    const deadLetterInput = paypalWebhookDeadLetters ?? deadLetters ?? deadLetterRows ?? paypalDeadLetters;
+    let deadLetterValue = deadLetterInput;
+    if (deadLetterValue == null && env?.DATABASE_URL) {
+        try {
+            const { getPostgresClient } = await import('../data/postgres-store.mjs');
+            const pg = await getPostgresClient(env);
+            if (pg) {
+                const result = await pg.query(
+                    `SELECT COUNT(*)::int AS count FROM paypal_webhook_dead_letters WHERE status = 'PENDING'`
+                );
+                deadLetterValue = Number(result?.rows?.[0]?.count ?? 0);
+            }
+        } catch {
+            deadLetterValue = null;
+        }
+    }
+    const detected = detectSilentFailures({ root, now: at, env, heartbeat, maxSilenceMin, stallDays, webhookProbes, paypalReconciliation, storefrontProbe, shopifyPriceDrift, checkoutGate, webhookMetricsBaseline: previousWebhookMetrics, reversals, reversalWindowDays, unmatchedReversals, settlementBlocks, payoutClaims, settlementHealth, payoutClaimStorage, exportConfirmDays, paypalWebhookDeadLetters: deadLetterValue, deadLetters: deadLetterValue, deadLetterRows: deadLetterValue, paypalDeadLetters: deadLetterValue });
     const metricsEvidence = detected.evidence?.webhook_metrics;
     const nextWebhookMetrics = metricsEvidence
         ? { revoke_failed: metricsEvidence.revoke_failed, alert_failed: metricsEvidence.alert_failed }

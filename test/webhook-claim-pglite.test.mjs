@@ -340,6 +340,35 @@ test('the webhook metrics baseline survives a fresh audit root through Postgres'
   assert.equal(finding.evidence.rise, 1);
 });
 
+test('runSilentFailureAudit reads pending PayPal dead letters from Postgres', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dead-letter-audit-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  await db.query(
+    `INSERT INTO paypal_webhook_dead_letters
+       (dead_letter_key, event_id, event_type, payload, failure_reason, alert_reason, attempts, status)
+     VALUES ($1, $2, $3, $4::jsonb, $5, $6, 1, 'PENDING')`,
+    ['refund:AUDIT-1', 'EV-1', 'PAYMENT.CAPTURE.REFUNDED', '{}', 'REVOCATION_FAILED', 'ALERT_FAILED']
+  );
+
+  const first = await runSilentFailureAudit({ root, now: new Date(), write: false, env: process.env });
+  const pending = first.findings.find((item) => item.code === 'PAYPAL_WEBHOOK_DEAD_LETTER_PENDING');
+  assert.ok(pending, 'a pending dead letter row is a finding');
+  assert.equal(pending.evidence.pending_count, 1);
+
+  await db.query(
+    `UPDATE paypal_webhook_dead_letters SET status = 'RESOLVED', resolved_outcome = 'REVOKED', resolved_at = now() WHERE dead_letter_key = $1`,
+    ['refund:AUDIT-1']
+  );
+
+  const second = await runSilentFailureAudit({ root: fs.mkdtempSync(path.join(os.tmpdir(), 'dead-letter-audit-2-')), now: new Date(), write: false, env: process.env });
+  assert.equal(
+    second.findings.some((item) => item.code === 'PAYPAL_WEBHOOK_DEAD_LETTER_PENDING'),
+    false,
+    'resolving the row clears the finding'
+  );
+});
+
 test('a real Postgres claim is released on failure and a retry can act', async (t) => {
   await insertQueueRow('ORDER-PG-RELEASE-1', 'CAP-PG-RELEASE-1');
 

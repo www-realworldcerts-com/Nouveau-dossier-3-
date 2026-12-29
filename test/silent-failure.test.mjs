@@ -1081,6 +1081,57 @@ test('a rise in failed webhook alerts is a high finding', () => {
     assert.equal(findings.some(item => item.code === 'PAYPAL_WEBHOOK_REVOCATION_FAILED'), false);
 });
 
+test('no pending PayPal webhook dead letters adds no finding', () => {
+    const { findings } = detectSilentFailures({
+        now: NOW,
+        ...cleanOptions({ deadLetters: 0 })
+    });
+    assert.equal(findings.some(item => item.code === 'PAYPAL_WEBHOOK_DEAD_LETTER_PENDING'), false);
+});
+
+test('a positive PayPal webhook dead letter count is a critical finding', () => {
+    const { findings, evidence } = detectSilentFailures({
+        now: NOW,
+        ...cleanOptions({ deadLetters: 3 })
+    });
+    const finding = findings.find(item => item.code === 'PAYPAL_WEBHOOK_DEAD_LETTER_PENDING');
+    assert.ok(finding);
+    assert.equal(finding.severity, 'critical');
+    assert.equal(finding.evidence.pending_count, 3);
+    assert.equal(evidence.webhook_dead_letters.pending, 3);
+    assert.equal(evidence.webhook_dead_letters.pending_count, 3);
+});
+
+test('PayPal webhook dead letter array rows count as pending', () => {
+    const rows = [{ dead_letter_key: 'refund:R1' }, { dead_letter_key: 'refund:R2' }];
+    const { findings } = detectSilentFailures({
+        now: NOW,
+        ...cleanOptions({ deadLetters: rows })
+    });
+    const finding = findings.find(item => item.code === 'PAYPAL_WEBHOOK_DEAD_LETTER_PENDING');
+    assert.ok(finding);
+    assert.equal(finding.evidence.pending_count, 2);
+    assert.deepEqual(finding.evidence.dead_letter_keys, ['refund:R1', 'refund:R2']);
+});
+
+test('object-shaped PayPal webhook dead letter inputs are counted', () => {
+    const cases = [
+        { input: { count: 4 }, expected: 4 },
+        { input: { pending: 2 }, expected: 2 },
+        { input: { still_pending: [{ dead_letter_key: 'a' }] }, expected: 1 },
+        { input: { rows: [{ dead_letter_key: 'b' }, { dead_letter_key: 'c' }] }, expected: 2 }
+    ];
+    for (const { input, expected } of cases) {
+        const { findings } = detectSilentFailures({
+            now: NOW,
+            ...cleanOptions({ deadLetters: input })
+        });
+        const finding = findings.find(item => item.code === 'PAYPAL_WEBHOOK_DEAD_LETTER_PENDING');
+        assert.ok(finding, JSON.stringify(input));
+        assert.equal(finding.evidence.pending_count, expected, JSON.stringify(input));
+    }
+});
+
 test('unchanged webhook counters or no baseline add no finding', () => {
     const checkoutGate = metricsGate({ revoke_failed: { ORDER_NOT_FOUND: 1 }, alert_failed: 1 });
     const unchanged = detectSilentFailures({

@@ -57,6 +57,13 @@ export function postgresWebhookDeadLetterStore(pg) {
       return true;
     },
 
+    async countPending() {
+      const result = await pg.query(
+        `SELECT COUNT(*)::int AS count FROM paypal_webhook_dead_letters WHERE status = 'PENDING'`
+      );
+      return Number(result?.rows?.[0]?.count ?? 0);
+    },
+
     async listPending({ limit = 10 } = {}) {
       const max = Number.isFinite(Number(limit)) && Number(limit) > 0 ? Math.floor(Number(limit)) : 10;
       const result = await pg.query(

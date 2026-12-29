@@ -118,7 +118,7 @@ async function main() {
         process.exit(1);
     }
 
-    const audit = runSilentFailureAudit({ root, write: false });
+    const audit = await runSilentFailureAudit({ root, write: false });
     const findings = Array.isArray(audit.findings) ? audit.findings : [];
     const findingCodes = new Set(findings.map(f => f.code));
     const byCode = new Map(findings.map(f => [f.code, f]));

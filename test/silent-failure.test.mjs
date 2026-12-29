@@ -22,6 +22,12 @@ import {
 const NOW = new Date('2026-11-11T10:00:00Z');
 const DAY = 86400000;
 
+// Keep the audit off the host's data folder, which other tests may write to.
+process.env.UNMATCHED_REVERSAL_LOG = path.join(
+    fs.mkdtempSync(path.join(os.tmpdir(), 'silent-unmatched-')),
+    'unmatched-reversals.ndjson'
+);
+
 function tempRoot() {
     return fs.mkdtempSync(path.join(os.tmpdir(), 'silent-'));
 }
@@ -300,14 +306,14 @@ test('held POs are contentieux cases even before the stall window', () => {
     assert.deepEqual(finding.evidence.cases[0].holds, ['HOLD_CITY_MISMATCH']);
 });
 
-test('the audit persists the contentieux report for JARVIS', () => {
+test('the audit persists the contentieux report for JARVIS', async () => {
     const root = tempRoot();
     const old = new Date(NOW.getTime() - 12 * DAY);
     const po = transitionPo(buildPo(request(), { now: old, seq: 1 }), 'placed', { at: old });
     fs.mkdirSync(path.join(root, 'data', 'procurement'), { recursive: true });
     fs.writeFileSync(path.join(root, 'data', 'procurement', 'pos.ndjson'), `${JSON.stringify(po)}\n`);
 
-    runSilentFailureAudit({ root, now: NOW, write: true });
+    await runSilentFailureAudit({ root, now: NOW, write: true });
     const report = JSON.parse(fs.readFileSync(path.join(root, 'data', 'resilience', 'contentieux.json'), 'utf8'));
     assert.equal(report.totals.cases, 1);
     assert.equal(report.totals.amount_at_stake_mad, 100);
@@ -442,7 +448,7 @@ test('delivered and exhausted orders are not a stalled queue', () => {
     assert.ok(codes(findings).includes('FULFILLMENT_DELIVERY_EXHAUSTED'));
 });
 
-test('an order the drain exhausted becomes a recorded silent-failure finding', () => {
+test('an order the drain exhausted becomes a recorded silent-failure finding', async () => {
     const root = tempRoot();
     fs.mkdirSync(path.join(root, 'logs'), { recursive: true });
     fs.writeFileSync(path.join(root, 'logs', 'fulfillment_queue.log'), [
@@ -473,7 +479,7 @@ test('an order the drain exhausted becomes a recorded silent-failure finding', (
     assert.equal(evidence.fulfillment.delivery_exhausted, 1);
 
     // The same finding is written to the incident ledger, not just detected.
-    const result = runSilentFailureAudit({
+    const result = await runSilentFailureAudit({
         root,
         now: NOW,
         env: {},
@@ -518,20 +524,20 @@ test('an audit blindspot is reported when the loop ticks but nothing is audited'
     assert.ok(codes(findings).includes('AUDIT_BLINDSPOT'));
 });
 
-test('silence budget escalates an unresolved finding to critical', () => {
+test('silence budget escalates an unresolved finding to critical', async () => {
     const root = tempRoot();
-    const first = runSilentFailureAudit({ root, now: NOW, heartbeat: null, write: true });
+    const first = await runSilentFailureAudit({ root, now: NOW, heartbeat: null, write: true });
     assert.equal(first.findings[0].severity, 'critical');
 
     const later = new Date(NOW.getTime() + 30 * 3600000);
-    const second = runSilentFailureAudit({ root, now: later, heartbeat: null, write: true });
+    const second = await runSilentFailureAudit({ root, now: later, heartbeat: null, write: true });
     assert.equal(second.findings[0].severity, 'critical');
     assert.equal(second.findings[0].escalated, true);
     assert.equal(second.findings[0].occurrences, 2);
     assert.match(second.findings[0].detail, /silence budget/);
 });
 
-test('a catalog entry that opts out of escalation stays advisory after the silence budget', () => {
+test('a catalog entry that opts out of escalation stays advisory after the silence budget', async () => {
     const root = tempRoot();
     const earlier = new Date(NOW.getTime() - 48 * 3600000).toISOString();
     fs.mkdirSync(path.join(root, 'data', 'resilience'), { recursive: true });
@@ -541,7 +547,7 @@ test('a catalog entry that opts out of escalation stays advisory after the silen
         resolved_drifts: []
     }));
 
-    const result = runSilentFailureAudit({
+    const result = await runSilentFailureAudit({
         root,
         now: NOW,
         ...cleanOptions(),
@@ -568,9 +574,9 @@ test('a catalog entry that opts out of escalation stays advisory after the silen
     assert.equal(result.plan.severity, 'low', 'a condition no action can clear must not force the host red');
 });
 
-test('an opted-out finding does not escalate its drifts past the silence budget', () => {
+test('an opted-out finding does not escalate its drifts past the silence budget', async () => {
     const root = tempRoot();
-    auditAt(root, NOW, driftReport(['course-one']));
+    await auditAt(root, NOW, driftReport(['course-one']));
 
     // The drift machinery is shared, so exercise the opt-out through a real
     // finding with real drifts rather than a synthetic one.
@@ -578,7 +584,7 @@ test('an opted-out finding does not escalate its drifts past the silence budget'
     FINDING_CATALOG.SHOPIFY_PRICE_DRIFT.escalates = false;
     try {
         const later = new Date(NOW.getTime() + 30 * 3600000);
-        const second = auditAt(root, later, driftReport(['course-one']));
+        const second = await auditAt(root, later, driftReport(['course-one']));
         const finding = second.findings.find(item => item.code === 'SHOPIFY_PRICE_DRIFT');
         assert.ok(!finding.escalated, 'the finding opted out of the budget');
         assert.equal(finding.severity, 'high');
@@ -608,9 +614,9 @@ test('the redress plan carries obligations, deadlines, exposure and mitigations'
     assert.equal(plan.severity, 'critical');
 });
 
-test('writing an audit persists the incident, the audit trail and finding state', () => {
+test('writing an audit persists the incident, the audit trail and finding state', async () => {
     const root = tempRoot();
-    const result = runSilentFailureAudit({ root, now: NOW, heartbeat: null, write: true });
+    const result = await runSilentFailureAudit({ root, now: NOW, heartbeat: null, write: true });
     assert.ok(result.written.incident);
     assert.ok(fs.existsSync(result.written.incident));
     assert.ok(fs.existsSync(result.written.state));
@@ -623,9 +629,9 @@ test('writing an audit persists the incident, the audit trail and finding state'
     assert.equal(state.findings.LOOP_HEARTBEAT_MISSING.occurrences, 1);
 });
 
-test('a clean write records state but no incident', () => {
+test('a clean write records state but no incident', async () => {
     const root = tempRoot();
-    const result = runSilentFailureAudit({ root, now: NOW, ...cleanOptions(), write: true });
+    const result = await runSilentFailureAudit({ root, now: NOW, ...cleanOptions(), write: true });
     assert.equal(result.findings.length, 0);
     assert.equal(result.written.incident, null);
 });
@@ -861,14 +867,14 @@ test('captured order price drifts get a stable per-order fingerprint', () => {
     assert.equal(firstFinding.drift_fingerprints[0], secondFinding.drift_fingerprints[0]);
 });
 
-test('a new drift does not inherit an already-escalated drift state', () => {
+test('a new drift does not inherit an already-escalated drift state', async () => {
     const root = tempRoot();
-    const first = auditAt(root, NOW, driftReport(['course-one']));
+    const first = await auditAt(root, NOW, driftReport(['course-one']));
     assert.equal(first.findings[0].drifts.length, 1);
     assert.equal(first.findings[0].new_drifts.length, 1);
 
     const later = new Date(NOW.getTime() + 30 * 3600000);
-    const second = auditAt(root, later, driftReport(['course-one', 'course-two']));
+    const second = await auditAt(root, later, driftReport(['course-one', 'course-two']));
     const finding = second.findings.find(item => item.code === 'SHOPIFY_PRICE_DRIFT');
     assert.equal(finding.escalated, true);
     assert.equal(finding.new_drifts.length, 1);
@@ -889,14 +895,14 @@ test('a new drift does not inherit an already-escalated drift state', () => {
     assert.equal(state.findings.SHOPIFY_PRICE_DRIFT.new_drift_fingerprints.length, 1);
 });
 
-test('a resolved drift is moved from open state into resolution history', () => {
+test('a resolved drift is moved from open state into resolution history', async () => {
     const root = tempRoot();
-    const first = auditAt(root, NOW, driftReport(['course-one', 'course-two']));
+    const first = await auditAt(root, NOW, driftReport(['course-one', 'course-two']));
     const open = first.findings[0].drifts.map(drift => drift.fingerprint);
 
     const later = new Date(NOW.getTime() + 2 * 3600000);
     const clean = { ...driftReport([]), status: 'ok' };
-    const second = auditAt(root, later, clean);
+    const second = await auditAt(root, later, clean);
     assert.equal(second.findings.length, 0);
     assert.equal(second.resolved_drifts.length, 2);
     assert.equal(second.state.drifts && Object.keys(second.state.drifts).length, 0);
@@ -906,9 +912,9 @@ test('a resolved drift is moved from open state into resolution history', () => 
     assert.equal(second.plan.resolved_drifts.length, 2);
 });
 
-test('an unavailable price audit keeps prior drifts open instead of resolving them', () => {
+test('an unavailable price audit keeps prior drifts open instead of resolving them', async () => {
     const root = tempRoot();
-    const first = auditAt(root, NOW, driftReport(['course-one']));
+    const first = await auditAt(root, NOW, driftReport(['course-one']));
     const fingerprint = first.findings[0].drifts[0].fingerprint;
 
     const later = new Date(NOW.getTime() + 2 * 3600000);
@@ -919,7 +925,7 @@ test('an unavailable price audit keeps prior drifts open instead of resolving th
         unchecked: [],
         unavailable: ['checkout_origin_unavailable: CHECKOUT_PRICE_ORIGIN_URL is not configured']
     };
-    const second = auditAt(root, later, unavailable);
+    const second = await auditAt(root, later, unavailable);
     assert.equal(second.resolved_drifts.length, 0);
     assert.equal(second.state.drifts[fingerprint].status, 'open');
     assert.ok(second.state.drifts[fingerprint].unchecked_at);
@@ -1092,9 +1098,9 @@ test('unchanged webhook counters or no baseline add no finding', () => {
     assert.equal(first.evidence.webhook_metrics.baseline, null);
 });
 
-test('the audit records the webhook metric baseline and flags only the next rise', () => {
+test('the audit records the webhook metric baseline and flags only the next rise', async () => {
     const root = tempRoot();
-    const first = runSilentFailureAudit({
+    const first = await runSilentFailureAudit({
         root,
         now: NOW,
         ...cleanOptions({ checkoutGate: metricsGate({ revoke_failed: { QUEUE_WRITE_FAILED: 1 }, alert_failed: 0 }) }),
@@ -1104,7 +1110,7 @@ test('the audit records the webhook metric baseline and flags only the next rise
     const state = JSON.parse(fs.readFileSync(path.join(root, 'data', 'resilience', 'silent-state.json'), 'utf8'));
     assert.deepEqual(state.webhook_metrics, { revoke_failed: 1, alert_failed: 0 });
 
-    const alertRise = runSilentFailureAudit({
+    const alertRise = await runSilentFailureAudit({
         root,
         now: new Date(NOW.getTime() + 15 * 60000),
         ...cleanOptions({ checkoutGate: metricsGate({ revoke_failed: { QUEUE_WRITE_FAILED: 1 }, alert_failed: 1 }) }),

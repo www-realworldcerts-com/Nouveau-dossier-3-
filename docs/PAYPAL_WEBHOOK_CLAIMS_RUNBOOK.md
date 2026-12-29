@@ -44,10 +44,12 @@ row is a `(metric, label)` pair with a total `value`:
 The deployment `/health` endpoint reports the totals in
 `paypal_webhook_metrics`. The silent-failure audit reads `/health`, compares
 the `revoke_failed` total and the `alert` `failed` total with the previous run
-saved in `data/resilience/silent-state.json`, and raises
-`PAYPAL_WEBHOOK_REVOCATION_FAILED` or `PAYPAL_WEBHOOK_ALERT_FAILED` when a
-total rises. The first reading sets the baseline, so an old failure is not
-reported again on every run.
+saved in the Postgres table `silent_failure_baseline` (migration 014), and
+raises `PAYPAL_WEBHOOK_REVOCATION_FAILED` or `PAYPAL_WEBHOOK_ALERT_FAILED`
+when a total rises. CI and local runs share this baseline, so a fresh CI
+checkout still compares with the last run. A host without Postgres falls back
+to `data/resilience/silent-state.json`. The first reading sets the baseline,
+so an old failure is not reported again on every run.
 
 ```sql
 SELECT metric, label, value FROM paypal_webhook_metrics ORDER BY metric, label;
@@ -136,9 +138,9 @@ curl -i https://<host>/access/<token>
 ```
 
 The response should be `410`.
-5. If the dead letter queue has the event, run the retry job. Otherwise replay
-   the webhook. If an outcome was saved, do not replay it; the saved outcome
-   will make the webhook return `ALREADY_PROCESSED`.
+5. If the event is in the dead letter queue, see the next section. Otherwise
+   replay the webhook. If an outcome was saved, do not replay it; the saved
+   outcome will make the webhook return `ALREADY_PROCESSED`.
 6. Send or resend the support email by hand if Resend is still failing.
 7. Mark the finding resolved when reminders should stop:
 
@@ -154,9 +156,8 @@ keeps the full webhook payload, the failure reason and the alert error, with
 status `PENDING`.
 
 The `Swarm Tick` workflow (`.github/workflows/swarm-tick.yml`) runs this retry
-every 15 minutes with `--limit 10`. Pending rows retry without a manual
-command. A row that still fails keeps its step red, and the run fails at the
-final check so support sees it.
+every 15 minutes and retries up to 10 pending rows. A row that still fails
+keeps its step red, and the run fails at the final check so support sees it.
 
 Retry the pending events by hand with:
 

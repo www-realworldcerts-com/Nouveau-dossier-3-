@@ -19,6 +19,8 @@ fs.writeFileSync(queueFile, JSON.stringify({
     status: 'DELIVERED'
 }) + '\n');
 process.env.FULFILLMENT_QUEUE_FILE = queueFile;
+process.env.REVENUE_LEDGER_DIR = path.join(tempDir, 'ledger');
+process.env.UNMATCHED_REVERSAL_LOG = path.join(tempDir, 'unmatched-reversals.ndjson');
 
 const { getRequestHandler } = await import('../src/paypal-webhook-server.mjs');
 

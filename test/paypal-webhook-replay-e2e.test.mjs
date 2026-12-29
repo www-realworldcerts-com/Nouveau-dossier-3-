@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { Readable } from 'node:stream';
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
 
 import { PGlite } from '@electric-sql/pglite';
@@ -17,6 +19,9 @@ process.env.RESEND_API_KEY = 're_test_replay';
 process.env.FULFILLMENT_SUPPORT_EMAIL = 'support@realworldcerts.com';
 process.env.FULFILLMENT_FROM_EMAIL = 'billing@realworldcerts.com';
 process.env.DATABASE_URL = 'postgres://replay-e2e/test';
+const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'paypal-webhook-replay-e2e-'));
+process.env.REVENUE_LEDGER_DIR = path.join(tempDir, 'ledger');
+process.env.UNMATCHED_REVERSAL_LOG = path.join(tempDir, 'unmatched-reversals.ndjson');
 
 const db = new PGlite();
 const MIGRATIONS_DIR = new URL('../db/migrations/', import.meta.url);

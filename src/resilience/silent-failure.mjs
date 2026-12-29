@@ -15,6 +15,7 @@ import { buildContentieuxCases } from '../procurement/contentieux.mjs';
 import { RedressEngine } from './redress.mjs';
 import { probeVerdictHint } from './webhook-probe.mjs';
 import { storefrontVerdictHint } from './storefront-probe.mjs';
+import { loadWebhookMetricsBaseline, saveWebhookMetricsBaseline } from './webhook-metrics-baseline.mjs';
 import { isCompensationReversal, readLedgerRecords } from '../real/ledger/reversals.mjs';
 import {
     assessPayoutClaimStoreBackup,
@@ -2786,7 +2787,7 @@ export function buildRedressPlan(findings, { now = new Date(), evidence = {}, re
     };
 }
 
-export function runSilentFailureAudit({
+export async function runSilentFailureAudit({
     root = process.cwd(),
     now = new Date(),
     env = process.env,
@@ -2818,9 +2819,13 @@ export function runSilentFailureAudit({
         ? previous.drifts
         : {};
     const previousResolved = Array.isArray(previous.resolved_drifts) ? previous.resolved_drifts : [];
-    const previousWebhookMetrics = previous.webhook_metrics && typeof previous.webhook_metrics === 'object'
+    // Prefer the Postgres baseline: CI starts from a fresh checkout, so the
+    // state file alone cannot carry it between runs. File-only hosts fall back
+    // to the baseline saved in silent-state.json.
+    const fileWebhookMetrics = previous.webhook_metrics && typeof previous.webhook_metrics === 'object'
         ? previous.webhook_metrics
         : null;
+    const previousWebhookMetrics = (await loadWebhookMetricsBaseline({ env })) ?? fileWebhookMetrics;
     const detected = detectSilentFailures({ root, now: at, env, heartbeat, maxSilenceMin, stallDays, webhookProbes, paypalReconciliation, storefrontProbe, shopifyPriceDrift, checkoutGate, webhookMetricsBaseline: previousWebhookMetrics, reversals, reversalWindowDays, unmatchedReversals, settlementBlocks, payoutClaims, settlementHealth, payoutClaimStorage, exportConfirmDays });
     const metricsEvidence = detected.evidence?.webhook_metrics;
     const nextWebhookMetrics = metricsEvidence
@@ -2943,6 +2948,9 @@ export function runSilentFailureAudit({
             resolved_drifts: cappedResolvedDrifts,
             webhook_metrics: nextWebhookMetrics
         }, null, 2));
+        if (metricsEvidence) {
+            await saveWebhookMetricsBaseline(nextWebhookMetrics, { env });
+        }
         fs.writeFileSync(
             path.join(root, 'data', 'resilience', 'contentieux.json'),
             JSON.stringify({

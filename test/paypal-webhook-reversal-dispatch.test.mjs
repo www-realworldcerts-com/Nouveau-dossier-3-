@@ -169,7 +169,12 @@ test('the PayPal webhook dispatches a verified refund to the ledger reversal', a
                 host: 'localhost',
                 'user-agent': 'test',
                 accept: '*/*',
-                'content-type': 'application/json'
+                'content-type': 'application/json',
+                'paypal-auth-algo': 'SHA256withRSA',
+                'paypal-cert-url': 'https://api.paypal.com/v1/notifications/certs/CERT-TEST',
+                'paypal-transmission-id': 'txn-1',
+                'paypal-transmission-time': '2026-02-10T09:00:00Z',
+                'paypal-transmission-sig': 'sig'
             },
             socket: { remoteAddress: '127.0.0.1' }
         });
@@ -232,7 +237,12 @@ test('an unmatched verified refund is persisted, not only printed', async () => 
                 host: 'localhost',
                 'user-agent': 'test',
                 accept: '*/*',
-                'content-type': 'application/json'
+                'content-type': 'application/json',
+                'paypal-auth-algo': 'SHA256withRSA',
+                'paypal-cert-url': 'https://api.paypal.com/v1/notifications/certs/CERT-TEST',
+                'paypal-transmission-id': 'txn-2',
+                'paypal-transmission-time': '2026-02-10T09:00:00Z',
+                'paypal-transmission-sig': 'sig'
             },
             socket: { remoteAddress: '127.0.0.1' }
         });

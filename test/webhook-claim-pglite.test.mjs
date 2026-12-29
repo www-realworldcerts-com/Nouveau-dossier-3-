@@ -81,6 +81,7 @@ test.after(async () => {
 
 const { processPayPalRevocationEvent, isOrderRevoked } = await import('../src/financial/access-revocation.mjs');
 const { reconcileRefundedAccess } = await import('../src/financial/refund-reconciliation.mjs');
+const { runSilentFailureAudit } = await import('../src/resilience/silent-failure.mjs');
 
 async function insertQueueRow(orderId, captureId) {
   const payload = { order_id: orderId, capture_id: captureId, status: 'DELIVERED', timestamp: '2026-12-26T00:00:00.000Z' };
@@ -95,8 +96,8 @@ async function insertQueueRow(orderId, captureId) {
 beforeEach(async () => {
   await db.query(
     `TRUNCATE TABLE fulfillment_queue, paypal_webhook_events, paypal_webhook_dead_letters,
-       paypal_webhook_metrics, refund_reconciliation_state, refund_reconciliation_runs,
-       refund_reconciliation_watchdog`
+       paypal_webhook_metrics, silent_failure_baseline, refund_reconciliation_state,
+       refund_reconciliation_runs, refund_reconciliation_watchdog`
   );
 });
 
@@ -294,6 +295,49 @@ test('a buyer-favour loss survives queue rewrites and blocks a later seller-favo
   assert.equal(sellerWon.reason, 'BUYER_FAVOUR_WON');
   assert.equal(await isOrderRevoked('ORDER-PG-BUYER-FAVOUR-1'), true);
   assert.equal((await payloadOf()).buyer_favour_won, true);
+});
+
+test('the webhook metrics baseline survives a fresh audit root through Postgres', async (t) => {
+  const gate = (revokeFailed, alertFailed) => ({
+    url: 'https://checkout.example/health',
+    status: 200,
+    reported: true,
+    blocks: false,
+    money: { reported: true, can_take_paid_order: true, missing: [] },
+    webhookMetrics: { reported: true, revoke_failed: revokeFailed, alert_failed: alertFailed }
+  });
+  const firstRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'audit-ci-'));
+  const secondRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'audit-ci-'));
+  t.after(() => {
+    fs.rmSync(firstRoot, { recursive: true, force: true });
+    fs.rmSync(secondRoot, { recursive: true, force: true });
+  });
+  const engine = { evaluate: () => ({ triggered: [] }) };
+
+  const first = await runSilentFailureAudit({
+    root: firstRoot,
+    now: new Date('2026-12-22T10:00:00.000Z'),
+    env: process.env,
+    checkoutGate: gate({ QUEUE_WRITE_FAILED: 1 }, 0),
+    write: true,
+    engine
+  });
+  assert.equal(first.findings.some((item) => item.code.startsWith('PAYPAL_WEBHOOK_')), false);
+
+  // A second root has no silent-state.json, like a fresh CI checkout.
+  assert.equal(fs.existsSync(path.join(secondRoot, 'data', 'resilience', 'silent-state.json')), false);
+  const second = await runSilentFailureAudit({
+    root: secondRoot,
+    now: new Date('2026-12-22T10:15:00.000Z'),
+    env: process.env,
+    checkoutGate: gate({ QUEUE_WRITE_FAILED: 1 }, 1),
+    write: true,
+    engine
+  });
+  const finding = second.findings.find((item) => item.code === 'PAYPAL_WEBHOOK_ALERT_FAILED');
+  assert.ok(finding, 'the baseline from the first run is read from Postgres');
+  assert.equal(finding.evidence.previous, 0);
+  assert.equal(finding.evidence.rise, 1);
 });
 
 test('a real Postgres claim is released on failure and a retry can act', async (t) => {

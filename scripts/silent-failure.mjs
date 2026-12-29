@@ -323,7 +323,7 @@ async function main() {
             }
         }
         const reversals = await collectRevenueReversals(flags.root || process.cwd());
-        const result = runSilentFailureAudit({
+        const result = await runSilentFailureAudit({
             root: flags.root || process.cwd(),
             maxSilenceMin: Number(flags['max-silence-min'] || DEFAULT_MAX_SILENCE_MIN),
             stallDays: Number(flags['stall-days'] || DEFAULT_STALL_DAYS),

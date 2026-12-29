@@ -92,6 +92,9 @@ jobs:
         # are configured, because the read-only audit would otherwise only
         # report an unavailable source on every scheduled tick.
         env:
+          # DATABASE_URL keeps the webhook metrics baseline in Postgres, where
+          # a fresh CI checkout and local runs share it.
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
           SWARM_LIVE: ${{ secrets.SWARM_LIVE }}
           BASE44_APP_ID: ${{ secrets.BASE44_APP_ID }}
           BASE44_SERVICE_TOKEN: ${{ secrets.BASE44_SERVICE_TOKEN }}
@@ -146,7 +149,7 @@ jobs:
           RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
           FULFILLMENT_FROM_EMAIL: ${{ secrets.FULFILLMENT_FROM_EMAIL }}
           FULFILLMENT_SUPPORT_EMAIL: ${{ secrets.FULFILLMENT_SUPPORT_EMAIL }}
-        run: node scripts/retry-paypal-webhook-dead-letters.mjs --limit 10
+        run: node scripts/retry-paypal-webhook-dead-letters.mjs
 
       - name: Fail the run on any failed step
         # continue-on-error keeps the later steps running but hides the failure

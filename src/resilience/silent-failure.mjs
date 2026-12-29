@@ -1327,7 +1327,9 @@ export function detectSilentFailures({
     settlementHealth,
     payoutClaimStorage,
     exportConfirmDays = DEFAULT_EXPORT_CONFIRM_DAYS,
-    deadLetters
+    deadLetters,
+    paypalWebhookDeadLetters,
+    deadLetterRows
 } = {}) {
     const at = now instanceof Date ? now : new Date(now);
     const findings = [];
@@ -2603,7 +2605,7 @@ export function detectSilentFailures({
     // also failed. They stay open until the retry job or a manual revocation
     // clears them, so report them as an incident instead of leaving them in
     // the table only.
-    const deadLetterInput = deadLetters ?? checkoutGate?.deadLetters;
+    const deadLetterInput = deadLetters ?? paypalWebhookDeadLetters ?? deadLetterRows ?? checkoutGate?.deadLetters;
     const normalizeDeadLetters = (value) => {
         if (value == null) return null;
         if (typeof value === 'number' || typeof value === 'string') {
@@ -2882,7 +2884,9 @@ export async function runSilentFailureAudit({
     settlementHealth,
     payoutClaimStorage,
     exportConfirmDays = DEFAULT_EXPORT_CONFIRM_DAYS,
-    deadLetters
+    deadLetters,
+    paypalWebhookDeadLetters,
+    deadLetterRows
 } = {}) {
     const at = now instanceof Date ? now : new Date(now);
     const stamp = iso(at);
@@ -2902,7 +2906,7 @@ export async function runSilentFailureAudit({
     // Pending PayPal webhook dead letters: prefer an explicit caller value,
     // otherwise read the count from Postgres so a local audit sees rows the
     // retry job has not cleared yet.
-    const deadLetterInput = deadLetters ?? checkoutGate?.deadLetters;
+    const deadLetterInput = deadLetters ?? paypalWebhookDeadLetters ?? deadLetterRows ?? checkoutGate?.deadLetters;
     let deadLetterValue = deadLetterInput;
     let deadLetterError = null;
     if (deadLetterValue == null && env?.DATABASE_URL) {

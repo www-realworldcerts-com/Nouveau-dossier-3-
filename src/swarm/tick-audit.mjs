@@ -50,18 +50,26 @@ function runNode({ scriptPath, args, root, env, stdio, timeoutMs }) {
         let stdout = '';
         let stderr = '';
         let timedOut = false;
+        let killTimer = null;
         if (proc.stdout) proc.stdout.on('data', chunk => { stdout += chunk.toString(); });
         if (proc.stderr) proc.stderr.on('data', chunk => { stderr += chunk.toString(); });
         const timer = setTimeout(() => {
             timedOut = true;
             try { proc.kill('SIGTERM'); } catch { /* already gone */ }
+            // A child that ignores SIGTERM would otherwise keep running and
+            // overlap the next tick. Escalate to SIGKILL after a short grace.
+            killTimer = setTimeout(() => {
+                try { proc.kill('SIGKILL'); } catch { /* already gone */ }
+            }, 2000);
         }, Math.max(1000, Number(timeoutMs)));
         proc.on('close', code => {
             clearTimeout(timer);
+            if (killTimer) clearTimeout(killTimer);
             resolve({ code: code ?? 1, timedOut, stdout, stderr, duration_ms: Date.now() - startedAt });
         });
         proc.on('error', error => {
             clearTimeout(timer);
+            if (killTimer) clearTimeout(killTimer);
             resolve({ code: 1, timedOut, stdout, stderr: `${stderr}${error.message}`, duration_ms: Date.now() - startedAt });
         });
     });

@@ -544,7 +544,7 @@ for (const mode of useRealPostgres ? ['real-postgres'] : ['pglite']) {
     const cooling = runRetryCli(['--requeue', 'refund:REF-CLI-3', ...auditArgs]);
     assert.equal(cooling.status, 1);
     assert.equal(cooling.stdout, '');
-    assert.match(cooling.stderr.trim(), /refund:REF-CLI-3 is in cooldown for \d+ more minute\(s\)/);
+    assert.match(cooling.stderr.trim(), /refund:REF-CLI-3 was requeued recently\. Try again in \d+ minutes?/);
 
     const capped = runRetryCli(['--requeue', 'refund:REF-CLI-3', ...auditArgs], {
       PAYPAL_WEBHOOK_DEAD_LETTER_MAX_REQUEUES: '1'

@@ -246,9 +246,11 @@ export function postgresWebhookDeadLetterStore(pg) {
       if (requeueCount >= maxRequeues) {
         return { ok: false, reason: 'MAX_REQUEUES', requeueCount, maxRequeues };
       }
-      const cooldownSeconds = Number(row.cooldown_left_seconds ?? 0);
-      if (cooldownSeconds > 0) return { ok: false, reason: 'COOLDOWN', requeueCount, cooldownSeconds };
-      return { ok: false, reason: 'NOT_STUCK' };
+      // The guarded update failed while the row is STUCK and below the limit,
+      // so the cooldown blocked it. Keep at least 1 second in case the cooldown
+      // ends between the update and this read.
+      const cooldownSeconds = Math.max(1, Number(row.cooldown_left_seconds ?? 0));
+      return { ok: false, reason: 'COOLDOWN', cooldownSeconds };
     },
 
     /**

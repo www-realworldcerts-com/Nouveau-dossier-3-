@@ -64,6 +64,7 @@ function positiveNumber(value, fallback) {
 }
 
 function nonNegativeNumber(value, fallback) {
+  if (value == null || (typeof value === 'string' && value.trim() === '')) return fallback;
   const n = Number(value);
   return Number.isFinite(n) && n >= 0 ? n : fallback;
 }

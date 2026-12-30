@@ -87,9 +87,10 @@ async function ownerAction(flags) {
         }
         if (requeued.reason === 'COOLDOWN') {
           const minutes = Math.max(1, Math.ceil(requeued.cooldownSeconds / 60));
+          const unit = minutes === 1 ? 'minute' : 'minutes';
           throw new Error(
-            `Requeue for ${key} is in cooldown for ${minutes} more minute(s). ` +
-            'Wait, or mark it RESOLVED with --resolve.'
+            `${key} was requeued recently. Try again in ${minutes} ${unit}, ` +
+            'or mark it RESOLVED with --resolve.'
           );
         }
         throw new Error(`No STUCK dead letter found for ${key}.`);

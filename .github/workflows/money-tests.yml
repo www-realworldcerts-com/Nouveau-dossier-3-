@@ -238,5 +238,7 @@ jobs:
       - name: Apply migrations
         run: npm run db:migrate
 
-      - name: Run webhook claim and reconciliation tests against Postgres
+      - name: Run webhook claim, dead-letter and reconciliation tests against Postgres
+        # test:webhook-claims runs webhook-claim-pglite.test.mjs,
+        # paypal-webhook-dead-letter.test.mjs and refund-reconciliation-postgres.test.mjs.
         run: npm run test:webhook-claims

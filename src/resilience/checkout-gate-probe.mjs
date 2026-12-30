@@ -45,22 +45,27 @@ function readWebhookMetrics(body) {
     };
 }
 
-function readDeadLetterPending(body) {
+// Return the pending and stuck counts, or null when they are unknown. A
+// deployment that cannot read the dead-letter table reports `available: false`,
+// and a missing or unreadable field is just as unknown as a failed request.
+function readDeadLetters(body) {
     const candidate = body?.paypal_webhook_dead_letters;
     if (typeof candidate === 'number' && Number.isFinite(candidate)) {
-        return { pending: Math.max(0, Math.floor(candidate)), error: null };
+        return { available: true, pending: Math.max(0, Math.floor(candidate)), stuck: 0, error: null };
     }
-    if (candidate && typeof candidate === 'object') {
-        const value = candidate.pending ?? candidate.count;
-        const n = Number(value);
-        if (Number.isFinite(n)) {
-            return { pending: Math.max(0, Math.floor(n)), error: candidate.error ? String(candidate.error).slice(0, 200) : null };
-        }
-        if (candidate.available === false) {
-            return { pending: 0, error: candidate.error ? String(candidate.error).slice(0, 200) : 'unavailable' };
+    if (candidate && typeof candidate === 'object' && candidate.available !== false) {
+        const pending = Number(candidate.pending);
+        const stuck = Number(candidate.stuck ?? 0);
+        if (candidate.pending != null && Number.isFinite(pending) && Number.isFinite(stuck)) {
+            return {
+                available: true,
+                pending: Math.max(0, Math.floor(pending)),
+                stuck: Math.max(0, Math.floor(stuck)),
+                error: null
+            };
         }
     }
-    return { pending: 0, error: 'unavailable' };
+    return null;
 }
 
 /**
@@ -80,8 +85,7 @@ export async function probeCheckoutGate(url, { fetchImpl = globalThis.fetch, tim
         replay_protection: null,
         money: unreadMoney,
         webhookMetrics: unreadWebhookMetrics,
-        deadLetters: 0,
-        deadLetterError: null,
+        deadLetters: null,
         error
     });
 
@@ -97,7 +101,6 @@ export async function probeCheckoutGate(url, { fetchImpl = globalThis.fetch, tim
         const body = await response.json().catch(() => null);
         const attempts = body?.config?.checkout_attempts ?? null;
         const money = body?.money_readiness ?? null;
-        const deadLetter = readDeadLetterPending(body);
         return {
             url: target,
             status: response.status,
@@ -111,8 +114,7 @@ export async function probeCheckoutGate(url, { fetchImpl = globalThis.fetch, tim
                 missing: Array.isArray(money?.missing) ? money.missing : []
             },
             webhookMetrics: readWebhookMetrics(body),
-            deadLetters: deadLetter.pending,
-            deadLetterError: deadLetter.error,
+            deadLetters: readDeadLetters(body),
             error: null
         };
     } catch (error) {

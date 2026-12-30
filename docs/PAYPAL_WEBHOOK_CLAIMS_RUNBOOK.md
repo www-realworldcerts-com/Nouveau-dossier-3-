@@ -171,19 +171,29 @@ dedupe, queue write and alert rules are the same as a PayPal replay. A retry
 that revokes access or sends the support alert marks the row `RESOLVED`. A
 retry that fails again keeps the row `PENDING` and increments `attempts`.
 
-Inspect pending rows:
+A pending row is marked `STUCK` when it reaches the attempts cap (default 10)
+or the age limit (default 24 hours). A stuck row is no longer retried. The
+audit and `/health` count it separately from pending rows, the audit raises
+`PAYPAL_WEBHOOK_DEAD_LETTER_STUCK`, and the retry command prints the same
+finding and exits 1.
+Set `PAYPAL_WEBHOOK_DEAD_LETTER_MAX_ATTEMPTS` or
+`PAYPAL_WEBHOOK_DEAD_LETTER_MAX_AGE_HOURS` to change the limits.
+
+Inspect pending and stuck rows:
 
 ```sql
-SELECT dead_letter_key, event_type, failure_reason, alert_reason, attempts, created_at
+SELECT dead_letter_key, event_type, failure_reason, alert_reason, attempts,
+       status, stuck_reason, stuck_at, created_at
 FROM paypal_webhook_dead_letters
-WHERE status = 'PENDING'
+WHERE status IN ('PENDING', 'STUCK')
 ORDER BY created_at;
 ```
 
 If the retry log shows `FINDING PAYPAL_WEBHOOK_DEAD_LETTER_WRITE_FAILED`, the
 row could not be saved. A PayPal webhook replay can still act because the
-claim transaction rolled back. If a row stays `PENDING` after several runs,
-revoke the order by hand with the steps in the failed support alert section.
+claim transaction rolled back. If a row is `STUCK` or stays `PENDING` after
+several runs, revoke the order by hand with the steps in the failed support
+alert section.
 
 ## Scheduled reconciliation fallback
 
@@ -199,14 +209,24 @@ confirmed findings and email support.
 
 ## Running tests against a live Postgres
 
-Set `DATABASE_URL` to a Postgres 16 instance. The webhook claim and
-reconciliation tests then use that database instead of PGlite:
+Set `DATABASE_URL` to a Postgres 16 instance. The webhook claim, dead-letter
+and reconciliation tests then use that database instead of PGlite:
 
 ```bash
-DATABASE_URL='postgres://user:pass@host:5432/db' node --test test/webhook-claim-pglite.test.mjs test/refund-reconciliation-postgres.test.mjs
+DATABASE_URL='postgres://user:pass@host:5432/db' npm run test:webhook-claims
 ```
 
 Migrations run automatically and are idempotent. Use a throwaway database.
+
+To start a local Postgres 16 on port 55433, apply migrations and run the same
+suite as CI:
+
+```bash
+npm run pg:local -- test
+```
+
+Set `PG_BIN` to the PostgreSQL 16 bin directory when `initdb` and `pg_ctl`
+are not on `PATH`. Stop the server with `npm run pg:local -- stop`.
 
 ## Safety rules
 

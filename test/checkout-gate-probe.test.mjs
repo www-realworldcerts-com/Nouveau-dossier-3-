@@ -112,6 +112,31 @@ test('webhook metric totals are read from the same response', async (t) => {
     assert.deepEqual(unavailable.webhookMetrics.revoke_failed, {});
 });
 
+test('the dead-letter counts are null only when they are unknown', async (t) => {
+    const gate = async (payload) => probeCheckoutGate(await withGate({
+        config: { checkout_attempts: { blocks_checkout: false } },
+        ...payload
+    }, t));
+
+    assert.deepEqual(
+        (await gate({ paypal_webhook_dead_letters: 0 })).deadLetters,
+        { available: true, pending: 0, stuck: 0, error: null }
+    );
+    assert.deepEqual(
+        (await gate({ paypal_webhook_dead_letters: { available: true, pending: 4, stuck: 1 } })).deadLetters,
+        { available: true, pending: 4, stuck: 1, error: null }
+    );
+    assert.equal((await gate({ paypal_webhook_dead_letters: { available: false, error: 'no table' } })).deadLetters, null);
+    assert.equal((await gate({})).deadLetters, null);
+});
+
+test('a failed fetch leaves the dead-letter count unknown', async () => {
+    const gate = await probeCheckoutGate('https://checkout.example/health', {
+        fetchImpl: async () => { throw new Error('getaddrinfo ENOTFOUND'); }
+    });
+    assert.equal(gate.deadLetters, null);
+});
+
 test('a response without a gate verdict is unreported, never open', async (t) => {
     const staticPage = await withGate({ status: 'ok' }, t);
     const gate = await probeCheckoutGate(staticPage);

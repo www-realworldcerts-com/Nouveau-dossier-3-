@@ -796,6 +796,32 @@ export const FINDING_CATALOG = {
         owner_action: 'Review the pending dead letters, retry or repair them, then rerun the tick audit.',
         sla_hours: 4
     },
+    PAYPAL_WEBHOOK_DEAD_LETTER_STUCK: {
+        domain: 'revenue',
+        severity: 'critical',
+        title: 'PayPal webhook dead letter queue has stuck revocations',
+        impact: 'A verified refund, reversal or dispute webhook could not revoke or restore buyer access, its support alert also failed, and the row reached the retry limit. The retry job will not retry it again, so the buyer keeps or loses access until someone acts by hand.',
+        containment: 'Treat the affected orders as unresolved and do not expect the retry job to clear them: revoke or restore them by hand before trusting the access state.',
+        obligation: 'Revoke or restore access for every stuck row by hand, then mark the row RESOLVED.',
+        remedy: 'Run `npm run webhooks:retry-dead-letters -- --json` to list the stuck rows, repair the affected orders with the steps in the failed support alert section, then mark each row RESOLVED (or replay the webhook after the cause is fixed so record() returns it to PENDING).',
+        mitigation: 'The retry job stops retrying a row at the attempts cap or age limit, marks it STUCK with a reason, and this audit reports stuck rows under their own finding.',
+        verification: 'paypal_webhook_dead_letters has no row with status STUCK and the next audit reports no PAYPAL_WEBHOOK_DEAD_LETTER_STUCK finding.',
+        owner_action: 'Revoke or restore the listed orders by hand and mark their stuck rows RESOLVED.',
+        sla_hours: 4
+    },
+    PAYPAL_WEBHOOK_DEAD_LETTER_UNAVAILABLE: {
+        domain: 'revenue',
+        severity: 'high',
+        title: 'PayPal webhook dead letter counts cannot be read',
+        impact: 'The audit could not read paypal_webhook_dead_letters, so pending and stuck failed revocations are unknown. A buyer could keep or lose access while the queue looks empty.',
+        containment: 'Do not treat the absence of a count as zero pending or stuck revocations. Treat the dead letter state as unknown until the table can be read.',
+        obligation: 'Restore read access to paypal_webhook_dead_letters and confirm the pending and stuck counts.',
+        remedy: 'Check DATABASE_URL, the Postgres connection and migrations 012 and 015, then rerun the audit and `npm run webhooks:retry-dead-letters` for any pending or stuck rows.',
+        mitigation: 'The audit raises this finding when its own Postgres read fails instead of reporting a clean dead letter state.',
+        verification: 'The next audit reads paypal_webhook_dead_letters and reports a count with no unavailable error.',
+        owner_action: 'Fix Postgres access for the audit host, then confirm the dead letter queue is empty or retried.',
+        sla_hours: 4
+    },
     SHOPIFY_PRICE_DRIFT: {
         domain: 'revenue',
         severity: 'high',
@@ -1300,6 +1326,13 @@ export function payoutClaimStoreDisagreement(measured, published) {
     };
 }
 
+function deadLetterState(value) {
+    if (typeof value === 'number' && Number.isFinite(value)) {
+        return { available: true, pending: Math.max(0, Math.floor(value)), stuck: 0, error: null };
+    }
+    return value ?? null;
+}
+
 export function detectSilentFailures({
     root = process.cwd(),
     now = new Date(),
@@ -1327,9 +1360,7 @@ export function detectSilentFailures({
     settlementHealth,
     payoutClaimStorage,
     exportConfirmDays = DEFAULT_EXPORT_CONFIRM_DAYS,
-    deadLetters,
-    paypalWebhookDeadLetters,
-    deadLetterRows
+    deadLetters
 } = {}) {
     const at = now instanceof Date ? now : new Date(now);
     const findings = [];
@@ -2605,58 +2636,36 @@ export function detectSilentFailures({
     // also failed. They stay open until the retry job or a manual revocation
     // clears them, so report them as an incident instead of leaving them in
     // the table only.
-    const deadLetterInput = deadLetters ?? paypalWebhookDeadLetters ?? deadLetterRows ?? checkoutGate?.deadLetters;
+    const deadLetterInput = deadLetterState(deadLetters ?? checkoutGate?.deadLetters);
     const normalizeDeadLetters = (value) => {
-        if (value == null) return null;
-        if (typeof value === 'number' || typeof value === 'string') {
-            const n = Number(value);
-            if (!Number.isFinite(n)) return null;
-            return { count: Math.max(0, Math.floor(n)), rows: null };
+        if (!value || typeof value !== 'object') return null;
+        if (value.available === false) {
+            return { available: false, pending: null, stuck: null, error: value.error != null ? String(value.error) : null };
         }
-        if (Array.isArray(value)) {
-            return { count: value.length, rows: value };
-        }
-        if (typeof value === 'object') {
-            if (value.available === false) {
-                return { count: 0, rows: null, error: value.error ?? null };
-            }
-            const rowArray = value.rows || value.items || value.dead_letters || value.still_pending || value.pending_rows || value.records || value.pending_items;
-            if (Array.isArray(rowArray)) {
-                return { count: rowArray.length, rows: rowArray };
-            }
-            const n = value.pending ?? value.pending_count ?? value.count ?? value.total ?? value.length ?? value.pending_dead_letters;
-            if (n != null) {
-                const num = Number(n);
-                if (Number.isFinite(num)) return { count: Math.max(0, Math.floor(num)), rows: null };
-            }
-        }
-        return null;
+        if (value.available !== true) return null;
+        const pending = Number(value.pending);
+        const stuck = Number(value.stuck ?? 0);
+        if (value.pending == null || !Number.isFinite(pending) || !Number.isFinite(stuck)) return null;
+        return {
+            available: true,
+            pending: Math.max(0, Math.floor(pending)),
+            stuck: Math.max(0, Math.floor(stuck)),
+            error: null
+        };
     };
     const deadLetterData = normalizeDeadLetters(deadLetterInput);
-    if (deadLetterData && deadLetterData.count > 0) {
-        const keys = Array.isArray(deadLetterData.rows)
-            ? deadLetterData.rows
-                .map((row) => (row && typeof row === 'object' ? (row.dead_letter_key ?? row.key ?? row.id ?? null) : row))
-                .filter((value) => value != null && value !== '')
-            : null;
-        add('PAYPAL_WEBHOOK_DEAD_LETTER_PENDING', `${deadLetterData.count} PayPal webhook revocation(s) are still pending in paypal_webhook_dead_letters.`, {
-            pending_count: deadLetterData.count,
-            pending: deadLetterData.count,
-            count: deadLetterData.count,
-            ...(keys && keys.length ? { dead_letter_keys: keys, dead_letters: deadLetterData.rows } : {})
-        });
+    if (deadLetterData && deadLetterData.available === false) {
+        add('PAYPAL_WEBHOOK_DEAD_LETTER_UNAVAILABLE', `The PayPal webhook dead letter count is unavailable${deadLetterData.error ? `: ${deadLetterData.error}` : '.'}`, { ...deadLetterData });
+    } else if (deadLetterData) {
+        if (deadLetterData.stuck > 0) {
+            add('PAYPAL_WEBHOOK_DEAD_LETTER_STUCK', `${deadLetterData.stuck} PayPal webhook revocation(s) reached the retry limit and are stuck in paypal_webhook_dead_letters.`, { ...deadLetterData });
+        }
+        if (deadLetterData.pending > 0) {
+            add('PAYPAL_WEBHOOK_DEAD_LETTER_PENDING', `${deadLetterData.pending} PayPal webhook revocation(s) are still pending in paypal_webhook_dead_letters.`, { ...deadLetterData });
+        }
     }
 
-    const deadLetterEvidence = deadLetterData
-        ? {
-            pending: deadLetterData.count,
-            pending_count: deadLetterData.count,
-            count: deadLetterData.count,
-            available: deadLetterData.available !== false,
-            rows: deadLetterData.rows,
-            ...(deadLetterData.error != null ? { error: deadLetterData.error } : {})
-        }
-        : null;
+    const deadLetterEvidence = deadLetterData ? { ...deadLetterData } : null;
 
     const monotony = tickMonotony === undefined ? readTickMonotony(root) : tickMonotony;
     const duplicates = pos.length
@@ -2885,9 +2894,7 @@ export async function runSilentFailureAudit({
     settlementHealth,
     payoutClaimStorage,
     exportConfirmDays = DEFAULT_EXPORT_CONFIRM_DAYS,
-    deadLetters,
-    paypalWebhookDeadLetters,
-    deadLetterRows
+    deadLetters
 } = {}) {
     const at = now instanceof Date ? now : new Date(now);
     const stamp = iso(at);
@@ -2907,22 +2914,20 @@ export async function runSilentFailureAudit({
     // Pending PayPal webhook dead letters: prefer an explicit caller value,
     // otherwise read the count from Postgres so a local audit sees rows the
     // retry job has not cleared yet.
-    const deadLetterInput = deadLetters ?? paypalWebhookDeadLetters ?? deadLetterRows ?? checkoutGate?.deadLetters;
+    const deadLetterInput = deadLetterState(deadLetters ?? checkoutGate?.deadLetters);
     let deadLetterValue = deadLetterInput;
     let deadLetterError = null;
     if (deadLetterValue && typeof deadLetterValue === 'object' && deadLetterValue.available === false) {
         deadLetterError = deadLetterValue.error ? String(deadLetterValue.error).slice(0, 200) : 'unavailable';
         deadLetterValue = null;
     }
-    if (checkoutGate?.deadLetterError != null && !deadLetterError) {
-        deadLetterError = String(checkoutGate.deadLetterError).slice(0, 200) || 'unavailable';
-    }
     if (deadLetterValue == null) {
         try {
             const { pendingPaypalWebhookDeadLetterCount } = await import('../financial/paypal-webhook-dead-letter.mjs');
             const report = await pendingPaypalWebhookDeadLetterCount(env);
             if (report && report.available) {
-                deadLetterValue = Number(report.pending ?? 0);
+                deadLetterValue = report;
+                deadLetterError = null;
             } else {
                 deadLetterValue = null;
                 deadLetterError = report?.error ? String(report.error).slice(0, 200) : (deadLetterError || 'unavailable');
@@ -2932,10 +2937,8 @@ export async function runSilentFailureAudit({
             deadLetterError = String(error?.message ?? error).slice(0, 200);
         }
     }
-    const detected = detectSilentFailures({ root, now: at, env, heartbeat, maxSilenceMin, stallDays, webhookProbes, paypalReconciliation, storefrontProbe, shopifyPriceDrift, checkoutGate, webhookMetricsBaseline: previousWebhookMetrics, reversals, reversalWindowDays, unmatchedReversals, settlementBlocks, payoutClaims, settlementHealth, payoutClaimStorage, exportConfirmDays, deadLetters: deadLetterValue });
-    if (deadLetterError && detected.evidence) {
-        detected.evidence.webhook_dead_letters = { available: false, error: deadLetterError };
-    }
+    const deadLetterAuditInput = deadLetterValue ?? (deadLetterError ? { available: false, pending: null, stuck: null, error: deadLetterError } : null);
+    const detected = detectSilentFailures({ root, now: at, env, heartbeat, maxSilenceMin, stallDays, webhookProbes, paypalReconciliation, storefrontProbe, shopifyPriceDrift, checkoutGate, webhookMetricsBaseline: previousWebhookMetrics, reversals, reversalWindowDays, unmatchedReversals, settlementBlocks, payoutClaims, settlementHealth, payoutClaimStorage, exportConfirmDays, deadLetters: deadLetterAuditInput });
     const metricsEvidence = detected.evidence?.webhook_metrics;
     const nextWebhookMetrics = metricsEvidence
         ? { revoke_failed: metricsEvidence.revoke_failed, alert_failed: metricsEvidence.alert_failed }

@@ -36,9 +36,13 @@ Options:
   --json       Machine-readable report
   --help       This help
 
-Exit codes: 0 every pending event was resolved, 1 some events are still
-pending or Postgres is unavailable. Re-running is safe: the normal claim and
-dedupe rules apply to each retried event.`;
+Env:
+  PAYPAL_WEBHOOK_DEAD_LETTER_MAX_ATTEMPTS   Attempts before a row is STUCK (default 10)
+  PAYPAL_WEBHOOK_DEAD_LETTER_MAX_AGE_HOURS  Hours before a row is STUCK (default 24)
+
+Exit codes: 0 no pending or stuck events remain, 1 some events are still
+pending or stuck, or Postgres is unavailable. Re-running is safe: the normal
+claim and dedupe rules apply to each retried event.`;
 
 async function main() {
   const flags = parseArgs(process.argv.slice(2));
@@ -52,19 +56,30 @@ async function main() {
     console.log(JSON.stringify(report, null, 2));
   } else {
     console.log(`PayPal webhook dead letter retry — ${report.at}`);
-    console.log(`  pending ${report.pending}; resolved ${report.resolved.length}; still pending ${report.still_pending.length}`);
+    console.log(`  pending ${report.pending}; resolved ${report.resolved.length}; pending after ${report.remaining_pending}; stuck ${report.stuck_total}`);
+    console.log(`  limits: max attempts ${report.limits.max_attempts}, max age hours ${report.limits.max_age_hours}`);
     for (const item of report.resolved) {
       console.log(`    RESOLVED ${item.dead_letter_key} (${item.reason})`);
     }
     for (const item of report.still_pending) {
       console.log(`    PENDING ${item.dead_letter_key}: ${item.reason}${item.error ? ` — ${item.error}` : ''}`);
     }
+    for (const item of report.stuck) {
+      console.log(`    STUCK ${item.dead_letter_key}: ${item.stuck_reason ?? 'LIMIT'} after ${item.attempts} attempts (${item.failure_reason})`);
+    }
   }
 
-  if (report.still_pending.length > 0) {
+  if (report.remaining_pending > 0) {
     process.stderr.write(
-      `FINDING PAYPAL_WEBHOOK_DEAD_LETTER_PENDING [critical] ${report.still_pending.length} ` +
-      'PayPal webhook revocation(s) still need a retry or manual revocation.\\n'
+      `FINDING PAYPAL_WEBHOOK_DEAD_LETTER_PENDING [critical] ${report.remaining_pending} ` +
+      'PayPal webhook revocation(s) still need a retry or manual revocation.\n'
+    );
+    process.exitCode = 1;
+  }
+  if (report.stuck_total > 0) {
+    process.stderr.write(
+      `FINDING PAYPAL_WEBHOOK_DEAD_LETTER_STUCK [critical] ${report.stuck_total} ` +
+      'PayPal webhook revocation(s) reached the retry limit and need manual revocation.\n'
     );
     process.exitCode = 1;
   }

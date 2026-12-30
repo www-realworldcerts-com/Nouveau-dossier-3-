@@ -9,6 +9,19 @@ import { postgresWebhookDeadLetterStore } from './paypal-webhook-dead-letter.mjs
  */
 const SETTLED_REASONS = new Set(['REVOKED', 'PARTIAL_REFUND']);
 
+export const DEAD_LETTER_MAX_ATTEMPTS = 10;
+export const DEAD_LETTER_MAX_AGE_HOURS = 24;
+
+function positiveInt(value, fallback) {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : fallback;
+}
+
+function positiveNumber(value, fallback) {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
 function isSettled(result) {
   if (!result) return false;
   if (result.deduped === true && result.reason === 'ALREADY_PROCESSED') return true;
@@ -19,7 +32,8 @@ function isSettled(result) {
 /**
  * Re-run pending dead letter events. Each event goes through the normal
  * webhook handler, so the claim, queue write, support alert and dedupe rules
- * are the same as a PayPal replay.
+ * are the same as a PayPal replay. A row that reaches its attempts cap or age
+ * limit is marked STUCK and is not retried again.
  */
 export async function retryPaypalWebhookDeadLetters({
   env = process.env,
@@ -31,13 +45,30 @@ export async function retryPaypalWebhookDeadLetters({
   const pg = client || await getPostgresClient(env);
   if (!pg) throw new Error('Dead letter retry needs Postgres: set DATABASE_URL.');
   const store = postgresWebhookDeadLetterStore(pg);
+  const maxAttempts = positiveInt(env.PAYPAL_WEBHOOK_DEAD_LETTER_MAX_ATTEMPTS, DEAD_LETTER_MAX_ATTEMPTS);
+  const maxAgeHours = positiveNumber(env.PAYPAL_WEBHOOK_DEAD_LETTER_MAX_AGE_HOURS, DEAD_LETTER_MAX_AGE_HOURS);
+  const maxAgeMs = maxAgeHours * 3600000;
+  const nowMs = new Date(now).getTime();
+  const before = await store.counts();
   const pending = await store.listPending({ limit });
   const resolved = [];
   const stillPending = [];
 
   for (const row of pending) {
     const key = row.dead_letter_key;
-    let result;
+    let attempts = Number(row.attempts ?? 0);
+    const createdMs = row.created_at ? new Date(row.created_at).getTime() : NaN;
+    if (Number.isFinite(createdMs) && nowMs - createdMs >= maxAgeMs) {
+      await store.markStuck(key, 'MAX_AGE');
+      continue;
+    }
+    if (attempts >= maxAttempts) {
+      await store.markStuck(key, 'MAX_ATTEMPTS');
+      continue;
+    }
+
+    let result = null;
+    let failure = null;
     try {
       result = await processPayPalRevocationEvent(row.payload, {
         env,
@@ -46,33 +77,47 @@ export async function retryPaypalWebhookDeadLetters({
         fetchImpl
       });
     } catch (error) {
-      const failure = { reason: 'RETRY_FAILED', error: String(error?.message ?? error).slice(0, 300) };
+      failure = { reason: 'RETRY_FAILED', error: String(error?.message ?? error).slice(0, 300) };
       try {
         await store.noteFailure(key, failure);
       } catch {
-        // The row stays pending; the next run tries again.
+        // The row stays pending; the next run tries again or marks it stuck.
       }
-      stillPending.push({ dead_letter_key: key, reason: failure.reason, error: failure.error });
-      continue;
     }
 
-    if (isSettled(result)) {
+    if (result && isSettled(result)) {
       await store.resolve(key, result.reason);
       resolved.push({
         dead_letter_key: key,
         reason: result.reason,
         ...(result.deduped ? { deduped: true } : {})
       });
+      continue;
+    }
+
+    // The handler recorded its own attempt when it failed without throwing.
+    if (!failure) failure = { reason: result?.reason ?? 'UNKNOWN', error: result?.error ?? null };
+    attempts = await store.attemptCount(key).catch(() => attempts + 1);
+    if (attempts >= maxAttempts) {
+      await store.markStuck(key, 'MAX_ATTEMPTS');
     } else {
-      // The handler recorded the new attempt when the alert also failed.
-      stillPending.push({ dead_letter_key: key, reason: result.reason, error: result.error ?? null });
+      stillPending.push({ dead_letter_key: key, ...failure });
     }
   }
 
+  const after = await store.counts();
+  const stuck = await store.listStuck();
   return {
     at: new Date(now).toISOString(),
-    pending: pending.length,
+    pending: before.pending,
     resolved,
-    still_pending: stillPending
+    still_pending: stillPending,
+    remaining_pending: after.pending,
+    stuck,
+    stuck_total: after.stuck,
+    limits: {
+      max_attempts: maxAttempts,
+      max_age_hours: maxAgeHours
+    }
   };
 }

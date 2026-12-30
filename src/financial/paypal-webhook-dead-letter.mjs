@@ -42,6 +42,8 @@ export function postgresWebhookDeadLetterStore(pg) {
                 status = 'PENDING',
                 resolved_outcome = NULL,
                 resolved_at = NULL,
+                stuck_reason = NULL,
+                stuck_at = NULL,
                 updated_at = now()`,
         [
           key,
@@ -57,11 +59,17 @@ export function postgresWebhookDeadLetterStore(pg) {
       return true;
     },
 
-    async countPending() {
+    async counts() {
       const result = await pg.query(
-        `SELECT COUNT(*)::int AS count FROM paypal_webhook_dead_letters WHERE status = 'PENDING'`
+        `SELECT COUNT(*) FILTER (WHERE status = 'PENDING')::int AS pending,
+                COUNT(*) FILTER (WHERE status = 'STUCK')::int AS stuck
+           FROM paypal_webhook_dead_letters
+          WHERE status IN ('PENDING', 'STUCK')`
       );
-      return Number(result?.rows?.[0]?.count ?? 0);
+      return {
+        pending: Number(result?.rows?.[0]?.pending ?? 0),
+        stuck: Number(result?.rows?.[0]?.stuck ?? 0)
+      };
     },
 
     async listPending({ limit = 10 } = {}) {
@@ -77,6 +85,39 @@ export function postgresWebhookDeadLetterStore(pg) {
       return result?.rows ?? [];
     },
 
+    async listStuck({ limit = 50 } = {}) {
+      const max = Number.isFinite(Number(limit)) && Number(limit) > 0 ? Math.floor(Number(limit)) : 50;
+      const result = await pg.query(
+        `SELECT dead_letter_key, failure_reason, attempts, stuck_reason, stuck_at, created_at
+           FROM paypal_webhook_dead_letters
+          WHERE status = 'STUCK'
+          ORDER BY stuck_at ASC NULLS FIRST, created_at ASC
+          LIMIT $1`,
+        [max]
+      );
+      return result?.rows ?? [];
+    },
+
+    async attemptCount(deadLetterKey) {
+      const result = await pg.query(
+        `SELECT attempts FROM paypal_webhook_dead_letters WHERE dead_letter_key = $1`,
+        [String(deadLetterKey)]
+      );
+      return Number(result?.rows?.[0]?.attempts ?? 0);
+    },
+
+    async markStuck(deadLetterKey, reason = 'MAX_ATTEMPTS') {
+      await pg.query(
+        `UPDATE paypal_webhook_dead_letters
+            SET status = 'STUCK',
+                stuck_reason = $2,
+                stuck_at = now(),
+                updated_at = now()
+          WHERE dead_letter_key = $1 AND status = 'PENDING'`,
+        [String(deadLetterKey), String(reason)]
+      );
+    },
+
     async resolve(deadLetterKey, outcome) {
       await pg.query(
         `UPDATE paypal_webhook_dead_letters
@@ -84,7 +125,7 @@ export function postgresWebhookDeadLetterStore(pg) {
                 resolved_outcome = $2,
                 resolved_at = now(),
                 updated_at = now()
-          WHERE dead_letter_key = $1 AND status = 'PENDING'`,
+          WHERE dead_letter_key = $1 AND status IN ('PENDING', 'STUCK')`,
         [String(deadLetterKey), String(outcome ?? 'UNKNOWN')]
       );
     },
@@ -107,11 +148,11 @@ export async function pendingPaypalWebhookDeadLetterCount(env = process.env) {
     try {
         const { getPostgresClient } = await import('../data/postgres-store.mjs');
         const pg = await getPostgresClient(env);
-        if (!pg) return { available: false, pending: 0, error: null };
+        if (!pg) return { available: false, pending: null, stuck: null, error: null };
         const store = postgresWebhookDeadLetterStore(pg);
-        const count = await store.countPending();
-        return { available: true, pending: count, error: null };
+        const { pending, stuck } = await store.counts();
+        return { available: true, pending, stuck, error: null };
     } catch (error) {
-        return { available: false, pending: 0, error: String(error?.message ?? error).slice(0, 200) };
+        return { available: false, pending: null, stuck: null, error: String(error?.message ?? error).slice(0, 200) };
     }
 }

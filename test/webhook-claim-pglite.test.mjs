@@ -350,22 +350,33 @@ test('runSilentFailureAudit reads pending PayPal dead letters from Postgres', as
      VALUES ($1, $2, $3, $4::jsonb, $5, $6, 1, 'PENDING')`,
     ['refund:AUDIT-1', 'EV-1', 'PAYMENT.CAPTURE.REFUNDED', '{}', 'REVOCATION_FAILED', 'ALERT_FAILED']
   );
+  await db.query(
+    `INSERT INTO paypal_webhook_dead_letters
+       (dead_letter_key, event_id, event_type, payload, failure_reason, alert_reason, attempts, status, stuck_reason, stuck_at)
+     VALUES ($1, $2, $3, $4::jsonb, $5, $6, 10, 'STUCK', 'MAX_ATTEMPTS', now())`,
+    ['refund:AUDIT-2', 'EV-2', 'PAYMENT.CAPTURE.REFUNDED', '{}', 'REVOCATION_FAILED', 'ALERT_FAILED']
+  );
 
   const first = await runSilentFailureAudit({ root, now: new Date(), write: false, env: process.env });
   const pending = first.findings.find((item) => item.code === 'PAYPAL_WEBHOOK_DEAD_LETTER_PENDING');
   assert.ok(pending, 'a pending dead letter row is a finding');
-  assert.equal(pending.evidence.pending_count, 1);
+  assert.equal(pending.evidence.pending, 1);
+  assert.equal(pending.evidence.stuck, 1);
+  const stuck = first.findings.find((item) => item.code === 'PAYPAL_WEBHOOK_DEAD_LETTER_STUCK');
+  assert.ok(stuck, 'a stuck dead letter row gets its own finding');
+  assert.equal(stuck.evidence.stuck, 1);
 
   await db.query(
-    `UPDATE paypal_webhook_dead_letters SET status = 'RESOLVED', resolved_outcome = 'REVOKED', resolved_at = now() WHERE dead_letter_key = $1`,
-    ['refund:AUDIT-1']
+    `UPDATE paypal_webhook_dead_letters SET status = 'RESOLVED', resolved_outcome = 'REVOKED', resolved_at = now()
+      WHERE dead_letter_key IN ($1, $2)`,
+    ['refund:AUDIT-1', 'refund:AUDIT-2']
   );
 
   const second = await runSilentFailureAudit({ root: fs.mkdtempSync(path.join(os.tmpdir(), 'dead-letter-audit-2-')), now: new Date(), write: false, env: process.env });
   assert.equal(
-    second.findings.some((item) => item.code === 'PAYPAL_WEBHOOK_DEAD_LETTER_PENDING'),
+    second.findings.some((item) => item.code === 'PAYPAL_WEBHOOK_DEAD_LETTER_PENDING' || item.code === 'PAYPAL_WEBHOOK_DEAD_LETTER_STUCK'),
     false,
-    'resolving the row clears the finding'
+    'resolving the rows clears both findings'
   );
 });
 

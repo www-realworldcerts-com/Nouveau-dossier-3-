@@ -80,6 +80,7 @@ test.after(async () => {
 });
 
 const { processPayPalRevocationEvent, isOrderRevoked } = await import('../src/financial/access-revocation.mjs');
+const { postgresWebhookDeadLetterStore } = await import('../src/financial/paypal-webhook-dead-letter.mjs');
 const { reconcileRefundedAccess } = await import('../src/financial/refund-reconciliation.mjs');
 const { runSilentFailureAudit } = await import('../src/resilience/silent-failure.mjs');
 
@@ -365,6 +366,23 @@ test('runSilentFailureAudit reads pending PayPal dead letters from Postgres', as
   const stuck = first.findings.find((item) => item.code === 'PAYPAL_WEBHOOK_DEAD_LETTER_STUCK');
   assert.ok(stuck, 'a stuck dead letter row gets its own finding');
   assert.equal(stuck.evidence.stuck, 1);
+  const stale = first.findings.find((item) => item.code === 'PAYPAL_WEBHOOK_DEAD_LETTER_RETRY_STALE');
+  assert.ok(stale, 'no recorded retry run is a stale-retry finding');
+  assert.equal(stale.evidence.last_retry_at, null);
+
+  await db.query(
+    `INSERT INTO silent_failure_baseline (name, value, updated_at)
+     VALUES ('paypal_webhook_dead_letter_retry', $1::jsonb, now())
+     ON CONFLICT (name) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`,
+    [JSON.stringify({ at: new Date().toISOString() })]
+  );
+  const fresh = await runSilentFailureAudit({ root: fs.mkdtempSync(path.join(os.tmpdir(), 'dead-letter-audit-fresh-')), now: new Date(), write: false, env: process.env });
+  assert.equal(
+    fresh.findings.some((item) => item.code === 'PAYPAL_WEBHOOK_DEAD_LETTER_RETRY_STALE'),
+    false,
+    'a fresh retry run clears the stale-retry finding'
+  );
+  assert.ok(fresh.findings.some((item) => item.code === 'PAYPAL_WEBHOOK_DEAD_LETTER_PENDING'));
 
   await db.query(
     `UPDATE paypal_webhook_dead_letters SET status = 'RESOLVED', resolved_outcome = 'REVOKED', resolved_at = now()
@@ -374,9 +392,48 @@ test('runSilentFailureAudit reads pending PayPal dead letters from Postgres', as
 
   const second = await runSilentFailureAudit({ root: fs.mkdtempSync(path.join(os.tmpdir(), 'dead-letter-audit-2-')), now: new Date(), write: false, env: process.env });
   assert.equal(
-    second.findings.some((item) => item.code === 'PAYPAL_WEBHOOK_DEAD_LETTER_PENDING' || item.code === 'PAYPAL_WEBHOOK_DEAD_LETTER_STUCK'),
+    second.findings.some((item) => item.code === 'PAYPAL_WEBHOOK_DEAD_LETTER_PENDING' || item.code === 'PAYPAL_WEBHOOK_DEAD_LETTER_STUCK' || item.code === 'PAYPAL_WEBHOOK_DEAD_LETTER_RETRY_STALE'),
     false,
-    'resolving the rows clears both findings'
+    'resolving the rows clears all dead-letter findings'
+  );
+});
+
+test('the STUCK finding clears after the requeue and resolve owner actions', async (t) => {
+  const roots = [];
+  t.after(() => roots.forEach((dir) => fs.rmSync(dir, { recursive: true, force: true })));
+  const audit = () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dead-letter-owner-'));
+    roots.push(root);
+    return runSilentFailureAudit({ root, now: new Date(), write: false, env: process.env });
+  };
+  const insertStuck = (key) => db.query(
+    `INSERT INTO paypal_webhook_dead_letters
+       (dead_letter_key, event_id, event_type, payload, failure_reason, alert_reason, attempts, status, stuck_reason, stuck_at)
+     VALUES ($1, $2, $3, $4::jsonb, $5, $6, 10, 'STUCK', 'MAX_ATTEMPTS', now())`,
+    [key, `EV-${key}`, 'PAYMENT.CAPTURE.REFUNDED', '{}', 'REVOCATION_FAILED', 'ALERT_FAILED']
+  );
+
+  await insertStuck('refund:OWNER-1');
+  await insertStuck('refund:OWNER-2');
+  const store = postgresWebhookDeadLetterStore(db);
+
+  const before = await audit();
+  assert.equal(before.findings.find((item) => item.code === 'PAYPAL_WEBHOOK_DEAD_LETTER_STUCK')?.evidence.stuck, 2);
+
+  assert.equal(await store.requeue('refund:OWNER-1'), true);
+  const afterRequeue = await audit();
+  assert.equal(
+    afterRequeue.findings.find((item) => item.code === 'PAYPAL_WEBHOOK_DEAD_LETTER_STUCK')?.evidence.stuck,
+    1,
+    'requeue removes the row from the STUCK finding'
+  );
+
+  assert.equal(await store.resolve('refund:OWNER-2', 'MANUAL_REPAIR'), true);
+  const afterResolve = await audit();
+  assert.equal(
+    afterResolve.findings.some((item) => item.code === 'PAYPAL_WEBHOOK_DEAD_LETTER_STUCK'),
+    false,
+    'resolve clears the last STUCK finding'
   );
 });
 

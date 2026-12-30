@@ -1,6 +1,6 @@
 import { getPostgresClient } from '../data/postgres-store.mjs';
 import { processPayPalRevocationEvent } from './access-revocation.mjs';
-import { postgresWebhookDeadLetterStore } from './paypal-webhook-dead-letter.mjs';
+import { postgresWebhookDeadLetterStore, recordDeadLetterRetryRun } from './paypal-webhook-dead-letter.mjs';
 
 /**
  * Outcomes that mean a dead-lettered revocation no longer needs a retry: the
@@ -107,6 +107,12 @@ export async function retryPaypalWebhookDeadLetters({
 
   const after = await store.counts();
   const stuck = await store.listStuck();
+  try {
+    await recordDeadLetterRetryRun(pg, now);
+  } catch (error) {
+    // The retry work still ran; the next audit will report the stale run time.
+    process.stderr.write(`paypal-webhook-retry: could not record last run: ${error?.message ?? error}\n`);
+  }
   return {
     at: new Date(now).toISOString(),
     pending: before.pending,

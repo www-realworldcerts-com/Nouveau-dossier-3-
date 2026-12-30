@@ -85,6 +85,7 @@ export const DEFAULT_MAX_SILENCE_MIN = 90;
 export const DEFAULT_STALL_DAYS = 7;
 export const DEFAULT_EXPORT_CONFIRM_DAYS = 3;
 export const DEFAULT_SILENCE_BUDGET_HOURS = 24;
+export const DEFAULT_DEAD_LETTER_RETRY_STALE_MIN = 30;
 export const DEFAULT_REVERSAL_WINDOW_DAYS = 30;
 // Two figures for the same money can differ by float noise when the amounts are
 // summed in another order; half a cent is not a disagreement about what the
@@ -802,11 +803,11 @@ export const FINDING_CATALOG = {
         title: 'PayPal webhook dead letter queue has stuck revocations',
         impact: 'A verified refund, reversal or dispute webhook could not revoke or restore buyer access, its support alert also failed, and the row reached the retry limit. The retry job will not retry it again, so the buyer keeps or loses access until someone acts by hand.',
         containment: 'Treat the affected orders as unresolved and do not expect the retry job to clear them: revoke or restore them by hand before trusting the access state.',
-        obligation: 'Revoke or restore access for every stuck row by hand, then mark the row RESOLVED.',
-        remedy: 'Run `npm run webhooks:retry-dead-letters -- --json` to list the stuck rows, repair the affected orders with the steps in the failed support alert section, then mark each row RESOLVED (or replay the webhook after the cause is fixed so record() returns it to PENDING).',
+        obligation: 'Revoke or restore access for every stuck row by hand, then clear the row with the owner command.',
+        remedy: 'Run `npm run webhooks:retry-dead-letters -- --json` to list the stuck rows, repair the affected orders with the steps in the failed support alert section, then run `npm run webhooks:retry-dead-letters -- --resolve <dead_letter_key>` to mark each row RESOLVED. If the cause is fixed and the retry job should try again, run `npm run webhooks:retry-dead-letters -- --requeue <dead_letter_key>` instead.',
         mitigation: 'The retry job stops retrying a row at the attempts cap or age limit, marks it STUCK with a reason, and this audit reports stuck rows under their own finding.',
-        verification: 'paypal_webhook_dead_letters has no row with status STUCK and the next audit reports no PAYPAL_WEBHOOK_DEAD_LETTER_STUCK finding.',
-        owner_action: 'Revoke or restore the listed orders by hand and mark their stuck rows RESOLVED.',
+        verification: 'The owner command `npm run webhooks:retry-dead-letters -- --resolve <dead_letter_key>` or `--requeue <dead_letter_key>` clears each listed row, paypal_webhook_dead_letters has no row with status STUCK, and the next audit reports no PAYPAL_WEBHOOK_DEAD_LETTER_STUCK finding.',
+        owner_action: 'Revoke or restore the listed orders by hand, then run `npm run webhooks:retry-dead-letters -- --resolve <dead_letter_key>` (or `--requeue`).',
         sla_hours: 4
     },
     PAYPAL_WEBHOOK_DEAD_LETTER_UNAVAILABLE: {
@@ -820,6 +821,19 @@ export const FINDING_CATALOG = {
         mitigation: 'The audit raises this finding when its own Postgres read fails instead of reporting a clean dead letter state.',
         verification: 'The next audit reads paypal_webhook_dead_letters and reports a count with no unavailable error.',
         owner_action: 'Fix Postgres access for the audit host, then confirm the dead letter queue is empty or retried.',
+        sla_hours: 4
+    },
+    PAYPAL_WEBHOOK_DEAD_LETTER_RETRY_STALE: {
+        domain: 'revenue',
+        severity: 'high',
+        title: 'PayPal webhook dead letter retry job has not run recently',
+        impact: 'Pending or stuck failed revocations exist in paypal_webhook_dead_letters, but the retry job has no recent recorded run. The queue looks handled by the schedule while revocations wait forever, so the buyer may keep or lose access.',
+        containment: 'Do not assume pending rows are being retried. Treat the retry job as down until a fresh run is recorded, and revoke or restore listed orders by hand if the wait is long.',
+        obligation: 'Restore the scheduled retry job and confirm it completes a run, then let it work the pending and stuck rows.',
+        remedy: 'Check that the supervisor tick and the Swarm Tick workflow still run `node scripts/retry-paypal-webhook-dead-letters.mjs` every 15 minutes, then run `npm run webhooks:retry-dead-letters` once by hand and confirm the next audit shows a fresh last retry time.',
+        mitigation: 'Every retry run records its time in silent_failure_baseline, and the audit raises this finding when pending or stuck rows exist and the last run is missing or older than the limit.',
+        verification: '`npm run webhooks:retry-dead-letters` records a fresh run and the next audit reports no PAYPAL_WEBHOOK_DEAD_LETTER_RETRY_STALE finding.',
+        owner_action: 'Check the retry schedule and supervisor, run `npm run webhooks:retry-dead-letters`, and confirm the recorded run time is fresh.',
         sla_hours: 4
     },
     SHOPIFY_PRICE_DRIFT: {
@@ -1328,7 +1342,7 @@ export function payoutClaimStoreDisagreement(measured, published) {
 
 function deadLetterState(value) {
     if (typeof value === 'number' && Number.isFinite(value)) {
-        return { available: true, pending: Math.max(0, Math.floor(value)), stuck: 0, error: null };
+        return { available: true, pending: Math.max(0, Math.floor(value)), stuck: 0, last_retry_at: null, error: null };
     }
     return value ?? null;
 }
@@ -2640,16 +2654,18 @@ export function detectSilentFailures({
     const normalizeDeadLetters = (value) => {
         if (!value || typeof value !== 'object') return null;
         if (value.available === false) {
-            return { available: false, pending: null, stuck: null, error: value.error != null ? String(value.error) : null };
+            return { available: false, pending: null, stuck: null, last_retry_at: null, error: value.error != null ? String(value.error) : null };
         }
         if (value.available !== true) return null;
         const pending = Number(value.pending);
         const stuck = Number(value.stuck ?? 0);
         if (value.pending == null || !Number.isFinite(pending) || !Number.isFinite(stuck)) return null;
+        const retryMs = value.last_retry_at ? Date.parse(value.last_retry_at) : NaN;
         return {
             available: true,
             pending: Math.max(0, Math.floor(pending)),
             stuck: Math.max(0, Math.floor(stuck)),
+            last_retry_at: Number.isFinite(retryMs) ? new Date(retryMs).toISOString() : null,
             error: null
         };
     };
@@ -2662,6 +2678,22 @@ export function detectSilentFailures({
         }
         if (deadLetterData.pending > 0) {
             add('PAYPAL_WEBHOOK_DEAD_LETTER_PENDING', `${deadLetterData.pending} PayPal webhook revocation(s) are still pending in paypal_webhook_dead_letters.`, { ...deadLetterData });
+        }
+        if (deadLetterData.pending + deadLetterData.stuck > 0) {
+            const configured = Number(env?.PAYPAL_WEBHOOK_DEAD_LETTER_RETRY_STALE_MINUTES);
+            const staleAfterMin = Number.isFinite(configured) && configured > 0 ? configured : DEFAULT_DEAD_LETTER_RETRY_STALE_MIN;
+            const lastMs = deadLetterData.last_retry_at ? Date.parse(deadLetterData.last_retry_at) : NaN;
+            const ageMin = Number.isFinite(lastMs) ? Math.max(0, Math.floor((at.getTime() - lastMs) / 60000)) : null;
+            if (ageMin == null || ageMin >= staleAfterMin) {
+                const detail = ageMin == null
+                    ? 'No retry run has been recorded.'
+                    : `The last retry run was ${ageMin} minute(s) ago.`;
+                add('PAYPAL_WEBHOOK_DEAD_LETTER_RETRY_STALE', `PayPal webhook dead letters exist but the retry job is not running on schedule. ${detail}`, {
+                    ...deadLetterData,
+                    age_minutes: ageMin,
+                    stale_after_minutes: staleAfterMin
+                });
+            }
         }
     }
 
@@ -2937,7 +2969,7 @@ export async function runSilentFailureAudit({
             deadLetterError = String(error?.message ?? error).slice(0, 200);
         }
     }
-    const deadLetterAuditInput = deadLetterValue ?? (deadLetterError ? { available: false, pending: null, stuck: null, error: deadLetterError } : null);
+    const deadLetterAuditInput = deadLetterValue ?? (deadLetterError ? { available: false, pending: null, stuck: null, last_retry_at: null, error: deadLetterError } : null);
     const detected = detectSilentFailures({ root, now: at, env, heartbeat, maxSilenceMin, stallDays, webhookProbes, paypalReconciliation, storefrontProbe, shopifyPriceDrift, checkoutGate, webhookMetricsBaseline: previousWebhookMetrics, reversals, reversalWindowDays, unmatchedReversals, settlementBlocks, payoutClaims, settlementHealth, payoutClaimStorage, exportConfirmDays, deadLetters: deadLetterAuditInput });
     const metricsEvidence = detected.evidence?.webhook_metrics;
     const nextWebhookMetrics = metricsEvidence

@@ -120,11 +120,18 @@ test('the dead-letter counts are null only when they are unknown', async (t) => 
 
     assert.deepEqual(
         (await gate({ paypal_webhook_dead_letters: 0 })).deadLetters,
-        { available: true, pending: 0, stuck: 0, error: null }
+        { available: true, pending: 0, stuck: 0, last_retry_at: null, error: null }
     );
     assert.deepEqual(
-        (await gate({ paypal_webhook_dead_letters: { available: true, pending: 4, stuck: 1 } })).deadLetters,
-        { available: true, pending: 4, stuck: 1, error: null }
+        (await gate({
+            paypal_webhook_dead_letters: {
+                available: true,
+                pending: 4,
+                stuck: 1,
+                last_retry_at: '2026-12-30T10:00:00.000Z'
+            }
+        })).deadLetters,
+        { available: true, pending: 4, stuck: 1, last_retry_at: '2026-12-30T10:00:00.000Z', error: null }
     );
     assert.equal((await gate({ paypal_webhook_dead_letters: { available: false, error: 'no table' } })).deadLetters, null);
     assert.equal((await gate({})).deadLetters, null);

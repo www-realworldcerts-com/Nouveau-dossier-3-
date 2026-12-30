@@ -51,7 +51,7 @@ function readWebhookMetrics(body) {
 function readDeadLetters(body) {
     const candidate = body?.paypal_webhook_dead_letters;
     if (typeof candidate === 'number' && Number.isFinite(candidate)) {
-        return { available: true, pending: Math.max(0, Math.floor(candidate)), stuck: 0, error: null };
+        return { available: true, pending: Math.max(0, Math.floor(candidate)), stuck: 0, last_retry_at: null, error: null };
     }
     if (candidate && typeof candidate === 'object' && candidate.available !== false) {
         const pending = Number(candidate.pending);
@@ -61,6 +61,7 @@ function readDeadLetters(body) {
                 available: true,
                 pending: Math.max(0, Math.floor(pending)),
                 stuck: Math.max(0, Math.floor(stuck)),
+                last_retry_at: typeof candidate.last_retry_at === 'string' ? candidate.last_retry_at : null,
                 error: null
             };
         }

@@ -119,15 +119,35 @@ export function postgresWebhookDeadLetterStore(pg) {
     },
 
     async resolve(deadLetterKey, outcome) {
-      await pg.query(
+      const result = await pg.query(
         `UPDATE paypal_webhook_dead_letters
             SET status = 'RESOLVED',
                 resolved_outcome = $2,
                 resolved_at = now(),
                 updated_at = now()
-          WHERE dead_letter_key = $1 AND status IN ('PENDING', 'STUCK')`,
+          WHERE dead_letter_key = $1 AND status IN ('PENDING', 'STUCK')
+          RETURNING dead_letter_key`,
         [String(deadLetterKey), String(outcome ?? 'UNKNOWN')]
       );
+      return (result?.rows?.length ?? 0) > 0;
+    },
+
+    async requeue(deadLetterKey) {
+      // Give the row a fresh attempts and age window so the retry job will
+      // try it again after an operator fixed the cause.
+      const result = await pg.query(
+        `UPDATE paypal_webhook_dead_letters
+            SET status = 'PENDING',
+                attempts = 0,
+                stuck_reason = NULL,
+                stuck_at = NULL,
+                created_at = now(),
+                updated_at = now()
+          WHERE dead_letter_key = $1 AND status = 'STUCK'
+          RETURNING dead_letter_key`,
+        [String(deadLetterKey)]
+      );
+      return (result?.rows?.length ?? 0) > 0;
     },
 
     async noteFailure(deadLetterKey, { reason, error = null } = {}) {
@@ -144,15 +164,44 @@ export function postgresWebhookDeadLetterStore(pg) {
   };
 }
 
+const RETRY_RUN_NAME = 'paypal_webhook_dead_letter_retry';
+
+/** Record that the dead-letter retry job completed a run at `at`. */
+export async function recordDeadLetterRetryRun(pg, at = new Date()) {
+  const iso = new Date(at).toISOString();
+  await pg.query(
+    `INSERT INTO silent_failure_baseline (name, value, updated_at)
+     VALUES ($1, $2::jsonb, now())
+     ON CONFLICT (name) DO UPDATE
+        SET value = EXCLUDED.value,
+            updated_at = now()`,
+    [RETRY_RUN_NAME, JSON.stringify({ at: iso })]
+  );
+  return iso;
+}
+
+async function readDeadLetterRetryRun(pg) {
+  const result = await pg.query(
+    'SELECT value FROM silent_failure_baseline WHERE name = $1',
+    [RETRY_RUN_NAME]
+  );
+  const at = result?.rows?.[0]?.value?.at;
+  const ms = at ? Date.parse(at) : NaN;
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+}
+
 export async function pendingPaypalWebhookDeadLetterCount(env = process.env) {
     try {
         const { getPostgresClient } = await import('../data/postgres-store.mjs');
         const pg = await getPostgresClient(env);
-        if (!pg) return { available: false, pending: null, stuck: null, error: null };
+        if (!pg) return { available: false, pending: null, stuck: null, last_retry_at: null, error: null };
         const store = postgresWebhookDeadLetterStore(pg);
-        const { pending, stuck } = await store.counts();
-        return { available: true, pending, stuck, error: null };
+        const [{ pending, stuck }, lastRetryAt] = await Promise.all([
+            store.counts(),
+            readDeadLetterRetryRun(pg)
+        ]);
+        return { available: true, pending, stuck, last_retry_at: lastRetryAt, error: null };
     } catch (error) {
-        return { available: false, pending: null, stuck: null, error: String(error?.message ?? error).slice(0, 200) };
+        return { available: false, pending: null, stuck: null, last_retry_at: null, error: String(error?.message ?? error).slice(0, 200) };
     }
 }

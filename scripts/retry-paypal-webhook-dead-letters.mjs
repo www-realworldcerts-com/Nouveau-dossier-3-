@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 import '../src/load-env.mjs';
 
+import { getPostgresClient } from '../src/data/postgres-store.mjs';
+import { postgresWebhookDeadLetterStore } from '../src/financial/paypal-webhook-dead-letter.mjs';
 import { retryPaypalWebhookDeadLetters } from '../src/financial/paypal-webhook-retry.mjs';
 
 /**
@@ -32,9 +34,16 @@ Usage:
   node scripts/retry-paypal-webhook-dead-letters.mjs [options]
 
 Options:
-  --limit <n>  Most pending events to retry in one run (default 10)
-  --json       Machine-readable report
-  --help       This help
+  --limit <n>         Most pending events to retry in one run (default 10)
+  --requeue <key>     Return a STUCK row to PENDING with a fresh retry window
+  --resolve <key>     Mark a PENDING or STUCK row RESOLVED after a manual fix
+  --outcome <text>    Outcome recorded by --resolve (default MANUAL_REPAIR)
+  --json              Machine-readable report
+  --help              This help
+
+Examples:
+  npm run webhooks:retry-dead-letters -- --requeue refund:REF-1
+  npm run webhooks:retry-dead-letters -- --resolve refund:REF-1 --outcome REVOKED
 
 Env:
   PAYPAL_WEBHOOK_DEAD_LETTER_MAX_ATTEMPTS   Attempts before a row is STUCK (default 10)
@@ -44,9 +53,42 @@ Exit codes: 0 no pending or stuck events remain, 1 some events are still
 pending or stuck, or Postgres is unavailable. Re-running is safe: the normal
 claim and dedupe rules apply to each retried event.`;
 
+async function ownerAction(flags) {
+  const wantRequeue = flags.requeue !== undefined;
+  const wantResolve = flags.resolve !== undefined;
+  if (!wantRequeue && !wantResolve) return null;
+  if (wantRequeue && wantResolve) throw new Error('Use either --requeue or --resolve, not both.');
+  const key = String(wantRequeue ? flags.requeue : flags.resolve).trim();
+  if (!key || key === 'true') throw new Error('--requeue and --resolve need a dead_letter_key.');
+  const pg = await getPostgresClient();
+  if (!pg) throw new Error('Dead letter owner actions need Postgres: set DATABASE_URL.');
+  const store = postgresWebhookDeadLetterStore(pg);
+
+  if (wantRequeue) {
+    if (!(await store.requeue(key))) throw new Error(`No STUCK dead letter found for ${key}.`);
+    return { action: 'REQUEUED', dead_letter_key: key, status: 'PENDING' };
+  }
+  const rawOutcome = flags.outcome === undefined || flags.outcome === true ? '' : String(flags.outcome).trim();
+  const outcome = rawOutcome || 'MANUAL_REPAIR';
+  if (!(await store.resolve(key, outcome))) throw new Error(`No PENDING or STUCK dead letter found for ${key}.`);
+  return { action: 'RESOLVED', dead_letter_key: key, status: 'RESOLVED', outcome };
+}
+
 async function main() {
   const flags = parseArgs(process.argv.slice(2));
   if (flags.help) return console.log(HELP);
+
+  const action = await ownerAction(flags);
+  if (action) {
+    if (flags.json) {
+      console.log(JSON.stringify(action, null, 2));
+    } else if (action.action === 'REQUEUED') {
+      console.log(`REQUEUED ${action.dead_letter_key} (status PENDING; the next retry run will try it).`);
+    } else {
+      console.log(`RESOLVED ${action.dead_letter_key} (outcome ${action.outcome}).`);
+    }
+    return;
+  }
 
   const limitRaw = flags.limit === undefined || flags.limit === true ? undefined : Number(flags.limit);
   const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.floor(limitRaw) : undefined;

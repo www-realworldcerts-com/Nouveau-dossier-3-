@@ -162,6 +162,10 @@ for (const mode of useRealPostgres ? ['real-postgres'] : ['pglite']) {
     assert.equal(report.resolved.length, 1);
     assert.equal(report.resolved[0].reason, 'REVOKED');
     assert.equal(report.still_pending.length, 0);
+    const run = (await db.query(
+      "SELECT value FROM silent_failure_baseline WHERE name = 'paypal_webhook_dead_letter_retry'"
+    )).rows[0];
+    assert.equal(run.value.at, report.at, 'the retry run time is recorded');
     const resolved = (await db.query(
       "SELECT status, resolved_outcome FROM paypal_webhook_dead_letters WHERE dead_letter_key = 'refund:REF-DLQ-1'"
     )).rows[0];
@@ -336,5 +340,68 @@ for (const mode of useRealPostgres ? ['real-postgres'] : ['pglite']) {
     assert.equal((await db.query(
       "SELECT status FROM fulfillment_queue WHERE order_id = 'ORDER-DLQ-5'"
     )).rows[0].status, 'DELIVERED');
+  });
+
+  test(`[${mode}] a stuck dead letter can be requeued for retry or resolved by hand`, async () => {
+    const store = postgresWebhookDeadLetterStore(db);
+    let failQueue = true;
+    const client = queuedPool({ failQueueWrites: () => failQueue });
+    await insertQueueRow('ORDER-DLQ-6', 'CAP-DLQ-6');
+    await insertQueueRow('ORDER-DLQ-7', 'CAP-DLQ-7');
+
+    for (const [orderId, captureId, eventId, refundId] of [
+      ['ORDER-DLQ-6', 'CAP-DLQ-6', 'WH-DLQ-6', 'REF-DLQ-6'],
+      ['ORDER-DLQ-7', 'CAP-DLQ-7', 'WH-DLQ-7', 'REF-DLQ-7']
+    ]) {
+      const first = await processPayPalRevocationEvent(
+        refundEvent({ eventId, refundId, captureId }),
+        { env, client, fetchImpl: emailFetch(500), now: new Date('2026-12-27T10:00:00.000Z') }
+      );
+      assert.equal(first.dead_letter_key, `refund:${refundId}`);
+    }
+    await retryPaypalWebhookDeadLetters({
+      env: { ...env, PAYPAL_WEBHOOK_DEAD_LETTER_MAX_ATTEMPTS: '1' },
+      client,
+      fetchImpl: emailFetch(500),
+      limit: 50,
+      now: new Date('2026-12-27T10:05:00.000Z')
+    });
+    const stuck6 = (await db.query(
+      "SELECT status FROM paypal_webhook_dead_letters WHERE dead_letter_key = 'refund:REF-DLQ-6'"
+    )).rows[0];
+    assert.equal(stuck6.status, 'STUCK');
+
+    assert.equal(await store.requeue('refund:REF-DLQ-6'), true);
+    const requeued = (await db.query(
+      "SELECT status, attempts, stuck_reason, stuck_at FROM paypal_webhook_dead_letters WHERE dead_letter_key = 'refund:REF-DLQ-6'"
+    )).rows[0];
+    assert.equal(requeued.status, 'PENDING');
+    assert.equal(requeued.attempts, 0);
+    assert.equal(requeued.stuck_reason, null);
+    assert.equal(requeued.stuck_at, null);
+
+    failQueue = false;
+    const report = await retryPaypalWebhookDeadLetters({
+      env: { ...env, PAYPAL_WEBHOOK_DEAD_LETTER_MAX_ATTEMPTS: '1' },
+      client,
+      fetchImpl: emailFetch(200),
+      limit: 50,
+      now: new Date()
+    });
+    const resolved6 = report.resolved.find((item) => item.dead_letter_key === 'refund:REF-DLQ-6');
+    assert.ok(resolved6, 'a requeued row is retried and resolved');
+    assert.equal(resolved6.reason, 'REVOKED');
+    assert.equal((await db.query(
+      "SELECT status FROM fulfillment_queue WHERE order_id = 'ORDER-DLQ-6'"
+    )).rows[0].status, 'REFUNDED');
+    assert.equal(await store.requeue('refund:REF-DLQ-6'), false, 'only a STUCK row can be requeued');
+
+    assert.equal(await store.resolve('refund:REF-DLQ-7', 'MANUAL_REPAIR'), true);
+    const resolved7 = (await db.query(
+      "SELECT status, resolved_outcome FROM paypal_webhook_dead_letters WHERE dead_letter_key = 'refund:REF-DLQ-7'"
+    )).rows[0];
+    assert.equal(resolved7.status, 'RESOLVED');
+    assert.equal(resolved7.resolved_outcome, 'MANUAL_REPAIR');
+    assert.equal(await store.resolve('refund:REF-DLQ-7', 'MANUAL_REPAIR'), false, 'a resolved row cannot be resolved twice');
   });
 }

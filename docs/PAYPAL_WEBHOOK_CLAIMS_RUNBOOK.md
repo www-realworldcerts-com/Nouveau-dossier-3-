@@ -179,6 +179,22 @@ finding and exits 1.
 Set `PAYPAL_WEBHOOK_DEAD_LETTER_MAX_ATTEMPTS` or
 `PAYPAL_WEBHOOK_DEAD_LETTER_MAX_AGE_HOURS` to change the limits.
 
+Each retry run records its time in `silent_failure_baseline` (name
+`paypal_webhook_dead_letter_retry`). When pending or stuck rows exist and
+the last run is missing or older than 30 minutes, the audit raises
+`PAYPAL_WEBHOOK_DEAD_LETTER_RETRY_STALE`. Set
+`PAYPAL_WEBHOOK_DEAD_LETTER_RETRY_STALE_MINUTES` to change the limit.
+
+After a manual repair, clear a stuck row with the owner command:
+
+```bash
+# Mark the row RESOLVED with the outcome you recorded
+npm run webhooks:retry-dead-letters -- --resolve <dead_letter_key> --outcome REVOKED
+
+# Or return it to PENDING with a fresh attempts and age window
+npm run webhooks:retry-dead-letters -- --requeue <dead_letter_key>
+```
+
 Inspect pending and stuck rows:
 
 ```sql

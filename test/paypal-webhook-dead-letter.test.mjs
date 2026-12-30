@@ -832,7 +832,7 @@ test('an age threshold of 0 turns the age alert off', async () => {
   await db.query('DELETE FROM paypal_webhook_dead_letters WHERE dead_letter_key = $1', [key]);
 });
 
-test('a failed backlog alert send is saved and the next run retries and clears it even below the limits', async () => {
+test('a failed backlog alert send is recorded and retried while the condition still holds', async () => {
   await db.query("DELETE FROM paypal_webhook_dead_letters WHERE dead_letter_key = 'refund:REF-CLI-1'");
   const keys = [
     'refund:REF-RETRY-ALERT-1',
@@ -841,7 +841,6 @@ test('a failed backlog alert send is saved and the next run retries and clears i
     'refund:REF-RETRY-ALERT-4',
     'refund:REF-RETRY-ALERT-5'
   ];
-  const keyList = 'refund:REF-RETRY-ALERT-1,refund:REF-RETRY-ALERT-2,refund:REF-RETRY-ALERT-3,refund:REF-RETRY-ALERT-4,refund:REF-RETRY-ALERT-5';
   await db.query('DELETE FROM paypal_webhook_dead_letters WHERE dead_letter_key = ANY($1::text[])', [keys]);
   await db.query("DELETE FROM silent_failure_baseline WHERE name = 'paypal_webhook_dead_letter_backlog_alert'");
   for (const key of keys) {
@@ -872,17 +871,16 @@ test('a failed backlog alert send is saved and the next run retries and clears i
   assert.ok(Array.isArray(saved.value.conditions) && saved.value.conditions.includes('pending_count'));
   assert.ok(saved.value.idempotencyKey, 'the idempotency key is saved');
 
-  // Remove most rows so the backlog is now below the limits, then succeed.
-  await db.query('DELETE FROM paypal_webhook_dead_letters WHERE dead_letter_key = ANY($1::text[])', [keys.slice(1)]);
+  // The condition still holds, so the next run retries and succeeds.
   const second = capturingFetch(200);
   const secondReport = await retryPaypalWebhookDeadLetters({
-    env: { ...env, PAYPAL_WEBHOOK_DEAD_LETTER_ALERT_PENDING_LIMIT: '100', PAYPAL_WEBHOOK_DEAD_LETTER_ALERT_AGE_HOURS: '24' },
+    env: { ...env, PAYPAL_WEBHOOK_DEAD_LETTER_ALERT_PENDING_LIMIT: '2', PAYPAL_WEBHOOK_DEAD_LETTER_ALERT_AGE_HOURS: '0' },
     client: db,
     fetchImpl: second.fetchImpl,
     limit: 50,
     now: new Date('2026-12-27T10:05:00.000Z')
   });
-  assert.equal(secondReport.alert.attempted, true, 'the saved failed alert is retried below the limits');
+  assert.equal(secondReport.alert.attempted, true, 'the backlog alert is retried while the condition holds');
   assert.equal(secondReport.alert.ok, true);
   assert.ok(secondReport.alert.conditions.includes('pending_count'));
   const backlogEmails = second.calls.filter((call) => /dead letters need attention/i.test(call.body?.subject ?? ''));
@@ -892,7 +890,6 @@ test('a failed backlog alert send is saved and the next run retries and clears i
   )).rows[0];
   assert.equal(cleared, undefined, 'the saved failure is cleared after success');
   await db.query('DELETE FROM paypal_webhook_dead_letters WHERE dead_letter_key = ANY($1::text[])', [keys]);
-  void keyList;
 });
 
 const cliDbSkip = useRealPostgres ? false : 'the retry command runs in its own process and needs a real Postgres server';

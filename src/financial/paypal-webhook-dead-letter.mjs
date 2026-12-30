@@ -331,7 +331,6 @@ export async function recordDeadLetterRetryRun(pg, at = new Date()) {
 }
 
 export const BACKLOG_ALERT_NAME = 'paypal_webhook_dead_letter_backlog_alert';
-export const STUCK_ALERT_NAME = 'paypal_webhook_dead_letter_stuck_alert';
 
 /** Read a saved pending alert failure, if the last email did not go out. */
 export async function readPendingAlertFailure(pg, name) {

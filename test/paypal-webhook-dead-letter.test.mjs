@@ -505,3 +505,36 @@ for (const mode of useRealPostgres ? ['real-postgres'] : ['pglite']) {
     assert.equal(missingKey.stderr.trim(), 'retry-paypal-webhook-dead-letters: --requeue and --resolve need a dead_letter_key.');
   });
 }
+
+test('the retry job fails clearly when the dead-letter migrations are missing', async () => {
+  const { PGlite } = await import('@electric-sql/pglite');
+  const cases = [
+    {
+      migrations: [],
+      expected: /migrations 012_paypal_webhook_dead_letters and 015_paypal_webhook_dead_letters_stuck: table paypal_webhook_dead_letters is missing/
+    },
+    {
+      migrations: ['012_paypal_webhook_dead_letters.up.sql'],
+      expected: /migration 015_paypal_webhook_dead_letters_stuck: paypal_webhook_dead_letters is missing stuck_reason, stuck_at/
+    }
+  ];
+  for (const { migrations, expected } of cases) {
+    const db = new PGlite();
+    for (const name of migrations) {
+      await db.exec(fs.readFileSync(new URL(name, MIGRATIONS_DIR), 'utf8'));
+    }
+    try {
+      const client = { query: (text, params = []) => db.query(text, params) };
+      await assert.rejects(
+        () => retryPaypalWebhookDeadLetters({ env, client, limit: 10 }),
+        (error) => {
+          assert.match(error.message, expected);
+          assert.match(error.message, /Run npm run db:migrate first\./);
+          return true;
+        }
+      );
+    } finally {
+      await db.close();
+    }
+  }
+});

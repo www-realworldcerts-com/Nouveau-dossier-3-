@@ -124,6 +124,46 @@ jobs:
         # The Bun-only jarvis tests stay out of this suite and are not run here.
         run: npm test
 
+  migration-order:
+    name: Migrations apply in order on an empty database
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: postgres
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+
+    env:
+      DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Set up Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Apply all migrations on an empty database
+        # Creates a throwaway database, runs db:migrate on it, checks every
+        # migration version and the migration 015 columns, then drops it.
+        run: npm run db:check-migrations
+
   postgres-storage:
     name: Postgres storage, migration, and integration
     runs-on: ubuntu-latest

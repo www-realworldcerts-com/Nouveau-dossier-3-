@@ -11,6 +11,29 @@ const SETTLED_REASONS = new Set(['REVOKED', 'PARTIAL_REFUND']);
 
 export const DEAD_LETTER_MAX_ATTEMPTS = 10;
 export const DEAD_LETTER_MAX_AGE_HOURS = 24;
+const MIGRATE_HINT = 'Run npm run db:migrate first.';
+
+async function assertDeadLetterSchema(pg) {
+  const result = await pg.query(
+    `SELECT column_name FROM information_schema.columns
+      WHERE table_schema = current_schema()
+        AND table_name = 'paypal_webhook_dead_letters'`
+  );
+  const found = new Set((result?.rows ?? []).map((row) => row.column_name));
+  if (found.size === 0) {
+    throw new Error(
+      'Dead letter retry needs migrations 012_paypal_webhook_dead_letters and ' +
+      `015_paypal_webhook_dead_letters_stuck: table paypal_webhook_dead_letters is missing. ${MIGRATE_HINT}`
+    );
+  }
+  const missing = ['stuck_reason', 'stuck_at'].filter((column) => !found.has(column));
+  if (missing.length > 0) {
+    throw new Error(
+      'Dead letter retry needs migration 015_paypal_webhook_dead_letters_stuck: ' +
+      `paypal_webhook_dead_letters is missing ${missing.join(', ')}. ${MIGRATE_HINT}`
+    );
+  }
+}
 
 function positiveInt(value, fallback) {
   const n = Number(value);
@@ -44,6 +67,7 @@ export async function retryPaypalWebhookDeadLetters({
 } = {}) {
   const pg = client || await getPostgresClient(env);
   if (!pg) throw new Error('Dead letter retry needs Postgres: set DATABASE_URL.');
+  await assertDeadLetterSchema(pg);
   const store = postgresWebhookDeadLetterStore(pg);
   const maxAttempts = positiveInt(env.PAYPAL_WEBHOOK_DEAD_LETTER_MAX_ATTEMPTS, DEAD_LETTER_MAX_ATTEMPTS);
   const maxAgeHours = positiveNumber(env.PAYPAL_WEBHOOK_DEAD_LETTER_MAX_AGE_HOURS, DEAD_LETTER_MAX_AGE_HOURS);

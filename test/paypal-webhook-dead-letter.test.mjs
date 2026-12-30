@@ -53,7 +53,7 @@ delete process.env.FULFILLMENT_QUEUE_FILE;
 
 const { processPayPalRevocationEvent } = await import('../src/financial/access-revocation.mjs');
 const { postgresWebhookDeadLetterStore } = await import('../src/financial/paypal-webhook-dead-letter.mjs');
-const { retryPaypalWebhookDeadLetters, deadLetterAlertPolicy } = await import('../src/financial/paypal-webhook-retry.mjs');
+const { retryPaypalWebhookDeadLetters, deadLetterAlertPolicy, advisoryLockKey } = await import('../src/financial/paypal-webhook-retry.mjs');
 
 const env = { ...process.env };
 const repoRoot = fileURLToPath(new URL('..', import.meta.url));
@@ -947,6 +947,15 @@ test('two concurrent retry runs do not both process the same dead-letter row', {
   const row = (await db.query("SELECT status FROM paypal_webhook_dead_letters WHERE dead_letter_key = $1", [key])).rows[0];
   assert.equal(row.status, 'RESOLVED');
   await db.query('DELETE FROM paypal_webhook_dead_letters WHERE dead_letter_key = $1', [key]);
+});
+
+test('the advisory lock key is derived from the app and database URL', () => {
+  const a = advisoryLockKey({ DATABASE_URL: 'postgresql://postgres@127.0.0.1:5432/webhook_test' });
+  const b = advisoryLockKey({ DATABASE_URL: 'postgresql://postgres@127.0.0.1:5432/other_db' });
+  const c = advisoryLockKey({ DATABASE_URL: 'postgresql://postgres@127.0.0.1:5432/webhook_test' });
+  assert.notEqual(a, b, 'different databases use different keys');
+  assert.equal(a, c, 'the same database yields the same key');
+  assert.match(a, /^-?\d+$/, 'the key is a signed integer');
 });
 
 const cliDbSkip = useRealPostgres ? false : 'the retry command runs in its own process and needs a real Postgres server';

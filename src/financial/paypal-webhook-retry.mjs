@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 
-import { getPostgresClient } from '../data/postgres-store.mjs';
+import { getPostgresClient, postgresUrlFromEnv } from '../data/postgres-store.mjs';
 import { processPayPalRevocationEvent } from './access-revocation.mjs';
 import { DEFAULT_SUPPORT_EMAIL, sendResendEmail } from './fulfillment-service.mjs';
 import { postgresWebhookDeadLetterStore, recordDeadLetterRetryRun, writePendingAlertFailure, BACKLOG_ALERT_NAME } from './paypal-webhook-dead-letter.mjs';
@@ -123,7 +123,16 @@ function isSettled(result) {
  * are the same as a PayPal replay. A row that reaches its attempts cap or age
  * limit is marked STUCK and is not retried again.
  */
-const ADVISORY_LOCK_KEY = '123456789';
+export function advisoryLockKey(env = process.env) {
+  // Derive a stable signed 64-bit key from the app name and the database URL,
+  // so unrelated jobs on the same Postgres server use different keys.
+  const input = `realworldcerts:paypal-webhook-dead-letter-retry:${postgresUrlFromEnv(env) || ''}`;
+  const buf = crypto.createHash('sha256').update(input).digest();
+  let value = 0n;
+  for (let i = 0; i < 8; i += 1) value = (value << 8n) | BigInt(buf[i]);
+  if (value >= 2n ** 63n) value -= 2n ** 64n;
+  return value.toString();
+}
 
 export async function retryPaypalWebhookDeadLetters({
   env = process.env,
@@ -138,6 +147,7 @@ export async function retryPaypalWebhookDeadLetters({
   const maxAttempts = positiveInt(env.PAYPAL_WEBHOOK_DEAD_LETTER_MAX_ATTEMPTS, DEAD_LETTER_MAX_ATTEMPTS);
   const maxAgeHours = positiveNumber(env.PAYPAL_WEBHOOK_DEAD_LETTER_MAX_AGE_HOURS, DEAD_LETTER_MAX_AGE_HOURS);
   const retentionDays = positiveNumber(env.PAYPAL_WEBHOOK_DEAD_LETTER_RETENTION_DAYS, DEAD_LETTER_RETENTION_DAYS);
+  const advisoryKey = advisoryLockKey(env);
   // Hold a session advisory lock on one connection for the whole run. It
   // releases on its own if the process dies. Skip the lock when a test client
   // is injected, since the pool may be a single connection.
@@ -145,7 +155,7 @@ export async function retryPaypalWebhookDeadLetters({
   const pg = lockConnection || pool;
   let locked = false;
   if (lockConnection) {
-    const result = await lockConnection.query('SELECT pg_try_advisory_lock($1::bigint) AS locked', [ADVISORY_LOCK_KEY]);
+    const result = await lockConnection.query('SELECT pg_try_advisory_lock($1::bigint) AS locked', [advisoryKey]);
     locked = result?.rows?.[0]?.locked === true;
     if (!locked) {
       lockConnection.release?.();
@@ -436,7 +446,7 @@ export async function retryPaypalWebhookDeadLetters({
   };
   } finally {
     if (locked && lockConnection) {
-      try { await lockConnection.query('SELECT pg_advisory_unlock($1::bigint)', [ADVISORY_LOCK_KEY]); } catch {}
+      try { await lockConnection.query('SELECT pg_advisory_unlock($1::bigint)', [advisoryKey]); } catch {}
     }
     if (lockConnection) {
       try { lockConnection.release(); } catch {}

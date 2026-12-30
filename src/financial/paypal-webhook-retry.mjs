@@ -75,8 +75,7 @@ function nonNegativeNumber(value, fallback) {
 }
 
 function nonNegativeInt(value, fallback) {
-  const n = Number(value);
-  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : fallback;
+  return Math.floor(nonNegativeNumber(value, fallback));
 }
 
 export function deadLetterAlertPolicy(env = process.env) {
@@ -215,20 +214,16 @@ export async function retryPaypalWebhookDeadLetters({
   // Notify support when the backlog is large or old. The retry run is the
   // natural place for this: it already knows the counts and the oldest row.
   const { pendingLimit, ageHours } = deadLetterAlertPolicy(env);
-  const oldestPending = pendingRows.length ? pendingRows[0] : null;
-  const oldestAgeMs = oldestPending?.created_at
-    ? nowMs - new Date(oldestPending.created_at).getTime()
-    : 0;
-  const oldestAgeHours = Number.isFinite(oldestAgeMs) ? oldestAgeMs / 3600000 : null;
+  const oldestPending = pendingRows[0] ?? null;
+  const oldestAgeHours = oldestPending?.created_at
+    ? (nowMs - new Date(oldestPending.created_at).getTime()) / 3600000
+    : null;
   const alertConditions = [];
   if (pendingLimit > 0 && after.pending >= pendingLimit) alertConditions.push('pending_count');
-  if (ageHours > 0 && oldestPending && oldestAgeMs >= ageHours * 3600000) {
+  if (ageHours > 0 && oldestAgeHours != null && oldestAgeHours >= ageHours) {
     alertConditions.push('age');
   }
   const supportEmail = String(env.FULFILLMENT_SUPPORT_EMAIL || DEFAULT_SUPPORT_EMAIL).trim();
-  const fromEmail = String(env.FULFILLMENT_FROM_EMAIL || 'billing@realworldcerts.com').trim();
-  const apiKey = String(env.RESEND_API_KEY || '').trim();
-  const alertSubject = 'ACTION REQUIRED: PayPal webhook dead letters need attention';
   let alert = {
     attempted: false,
     ok: null,
@@ -240,8 +235,11 @@ export async function retryPaypalWebhookDeadLetters({
     conditions: alertConditions
   };
   if (alertConditions.length > 0) {
+    const fromEmail = String(env.FULFILLMENT_FROM_EMAIL || 'billing@realworldcerts.com').trim();
+    const apiKey = String(env.RESEND_API_KEY || '').trim();
+    const alertSubject = 'ACTION REQUIRED: PayPal webhook dead letters need attention';
     const text = [
-      `PayPal webhook dead letters need attention.`,
+      'PayPal webhook dead letters need attention.',
       `Pending: ${after.pending}`,
       `Stuck: ${after.stuck}`,
       oldestAgeHours != null ? `Oldest pending age: ${oldestAgeHours.toFixed(2)} hours` : null,
@@ -250,13 +248,9 @@ export async function retryPaypalWebhookDeadLetters({
     ].filter(Boolean).join('\n\n');
     const idempotencyKey = crypto
       .createHash('sha256')
-      .update(JSON.stringify([supportEmail, 'dead-letter-backlog', after.pending, oldestPending?.dead_letter_key ?? null, alertConditions]))
+      .update([supportEmail, 'dead-letter-backlog', after.pending, oldestPending?.dead_letter_key ?? '', alertConditions.join(',')].join('|'))
       .digest('hex');
-    alert = {
-      ...alert,
-      attempted: true,
-      reason: null
-    };
+    alert = { ...alert, attempted: true, reason: null };
     try {
       const result = await sendResendEmail(
         { to: supportEmail, subject: alertSubject, text, idempotencyKey },

@@ -23,6 +23,25 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
+    env:
+      SWARM_LIVE: ${{ secrets.SWARM_LIVE }}
+      BASE44_APP_ID: ${{ secrets.BASE44_APP_ID }}
+      BASE44_SERVICE_TOKEN: ${{ secrets.BASE44_SERVICE_TOKEN }}
+      PAYPAL_CLIENT_ID: ${{ secrets.PAYPAL_CLIENT_ID }}
+      PAYPAL_CLIENT_SECRET: ${{ secrets.PAYPAL_CLIENT_SECRET }}
+      PAYPAL_MODE: ${{ secrets.PAYPAL_MODE }}
+      AUTONOMOUS_ALLOWED_PAYPAL_RECIPIENTS: ${{ secrets.AUTONOMOUS_ALLOWED_PAYPAL_RECIPIENTS }}
+      CHECKOUT_HEALTH_URL: ${{ vars.CHECKOUT_HEALTH_URL }}
+      DATABASE_URL: ${{ secrets.DATABASE_URL }}
+      PAYMENT_WEBHOOK_URL: ${{ vars.PAYMENT_WEBHOOK_URL }}
+      STOREFRONT_URL: ${{ vars.STOREFRONT_URL }}
+      SHOPIFY_STORE_DOMAIN: ${{ secrets.SHOPIFY_STORE_DOMAIN }}
+      SHOPIFY_ADMIN_TOKEN: ${{ secrets.SHOPIFY_ADMIN_TOKEN }}
+      SHOPIFY_shpat_TOKEN: ${{ secrets.SHOPIFY_shpat_TOKEN }}
+      RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
+      FULFILLMENT_FROM_EMAIL: ${{ secrets.FULFILLMENT_FROM_EMAIL }}
+      FULFILLMENT_SUPPORT_EMAIL: ${{ secrets.FULFILLMENT_SUPPORT_EMAIL }}
+
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -43,14 +62,6 @@ jobs:
       - name: Preflight (doctor)
         id: doctor
         continue-on-error: true
-        env: &swarm_env
-          SWARM_LIVE: ${{ secrets.SWARM_LIVE }}
-          BASE44_APP_ID: ${{ secrets.BASE44_APP_ID }}
-          BASE44_SERVICE_TOKEN: ${{ secrets.BASE44_SERVICE_TOKEN }}
-          PAYPAL_CLIENT_ID: ${{ secrets.PAYPAL_CLIENT_ID }}
-          PAYPAL_CLIENT_SECRET: ${{ secrets.PAYPAL_CLIENT_SECRET }}
-          PAYPAL_MODE: ${{ secrets.PAYPAL_MODE }}
-          AUTONOMOUS_ALLOWED_PAYPAL_RECIPIENTS: ${{ secrets.AUTONOMOUS_ALLOWED_PAYPAL_RECIPIENTS }}
         run: node scripts/swarm-doctor.mjs
 
       - name: Checkout gate
@@ -61,14 +72,11 @@ jobs:
         # is not the deployment's, so this asks the deployed /health instead.
         # An unset variable only warns; the step fails on a gate that reports
         # itself blocked.
-        env:
-          CHECKOUT_HEALTH_URL: ${{ vars.CHECKOUT_HEALTH_URL }}
         run: node scripts/doctor-money.mjs --deployed-checkout-gate
 
       - name: Tick
         id: tick
         continue-on-error: true
-        env: *swarm_env
         run: node scripts/swarm-tick.mjs
 
       - name: Verify the loop is alive
@@ -77,7 +85,6 @@ jobs:
         # Fails only when nothing has ticked for 90 minutes, i.e. the scheduler
         # itself is broken. A tick that ran but is blocked by missing config
         # leaves a fresh heartbeat and stays visible through the doctor step.
-        env: *swarm_env
         run: node scripts/swarm-tick.mjs --check-only --max-silence-min 90
 
       - name: Silent-failure sentinel (faillite silencieuse)
@@ -91,17 +98,6 @@ jobs:
         # Price drift runs automatically once both Shopify Admin credentials
         # are configured, because the read-only audit would otherwise only
         # report an unavailable source on every scheduled tick.
-        env:
-          <<: *swarm_env
-          # DATABASE_URL keeps the webhook metrics baseline in Postgres, where
-          # a fresh CI checkout and local runs share it.
-          DATABASE_URL: ${{ secrets.DATABASE_URL }}
-          PAYMENT_WEBHOOK_URL: ${{ vars.PAYMENT_WEBHOOK_URL }}
-          CHECKOUT_HEALTH_URL: ${{ vars.CHECKOUT_HEALTH_URL }}
-          STOREFRONT_URL: ${{ vars.STOREFRONT_URL }}
-          SHOPIFY_STORE_DOMAIN: ${{ secrets.SHOPIFY_STORE_DOMAIN }}
-          SHOPIFY_ADMIN_TOKEN: ${{ secrets.SHOPIFY_ADMIN_TOKEN }}
-          SHOPIFY_shpat_TOKEN: ${{ secrets.SHOPIFY_shpat_TOKEN }}
         run: |
           args=(
             audit --write --stall-days 7 --fail-on high
@@ -120,14 +116,6 @@ jobs:
         # row. This scheduled pass compares PayPal's own refunds and disputes
         # with fulfillment_queue and emails support about any order whose
         # /access/<token> link still works.
-        env:
-          DATABASE_URL: ${{ secrets.DATABASE_URL }}
-          PAYPAL_CLIENT_ID: ${{ secrets.PAYPAL_CLIENT_ID }}
-          PAYPAL_CLIENT_SECRET: ${{ secrets.PAYPAL_CLIENT_SECRET }}
-          PAYPAL_MODE: ${{ secrets.PAYPAL_MODE }}
-          RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
-          FULFILLMENT_FROM_EMAIL: ${{ secrets.FULFILLMENT_FROM_EMAIL }}
-          FULFILLMENT_SUPPORT_EMAIL: ${{ secrets.FULFILLMENT_SUPPORT_EMAIL }}
         run: node scripts/reconcile-refunds.mjs
 
       - name: Retry dead-lettered PayPal webhooks
@@ -138,11 +126,6 @@ jobs:
         # replay, so a pending revocation retries every 15 minutes instead of
         # waiting for a manual command. A row that still fails keeps the step
         # red, and the final check fails the run so support sees it.
-        env:
-          DATABASE_URL: ${{ secrets.DATABASE_URL }}
-          RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
-          FULFILLMENT_FROM_EMAIL: ${{ secrets.FULFILLMENT_FROM_EMAIL }}
-          FULFILLMENT_SUPPORT_EMAIL: ${{ secrets.FULFILLMENT_SUPPORT_EMAIL }}
         run: node scripts/retry-paypal-webhook-dead-letters.mjs
 
       - name: Fail the run on any failed step

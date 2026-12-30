@@ -958,6 +958,35 @@ test('the advisory lock key is derived from the app and database URL', () => {
   assert.match(a, /^-?\d+$/, 'the key is a signed integer');
 });
 
+const advisoryLockSkip = useRealPostgres ? false : 'the advisory lock test needs a real Postgres server';
+test('a second retry run is blocked while the advisory lock is held, then runs after release', { skip: advisoryLockSkip }, async () => {
+  const { default: pg } = await import('pg');
+  const client = new pg.Client({ connectionString: process.env.DATABASE_URL });
+  await client.connect();
+  const key = advisoryLockKey({ DATABASE_URL: process.env.DATABASE_URL });
+  try {
+    const held = await client.query('SELECT pg_try_advisory_lock($1::bigint) AS locked', [key]);
+    assert.equal(held.rows[0].locked, true, 'the test holds the advisory lock');
+    const blocked = await retryPaypalWebhookDeadLetters({
+      env,
+      fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({}) }),
+      limit: 10,
+      now: new Date('2026-12-27T12:00:00.000Z')
+    });
+    assert.equal(blocked.locked, true, 'a second run is blocked while the lock is held');
+    await client.query('SELECT pg_advisory_unlock($1::bigint)', [key]);
+    const after = await retryPaypalWebhookDeadLetters({
+      env,
+      fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({}) }),
+      limit: 10,
+      now: new Date('2026-12-27T12:05:00.000Z')
+    });
+    assert.notEqual(after.locked, true, 'the run proceeds once the lock is released');
+  } finally {
+    await client.end().catch(() => {});
+  }
+});
+
 const cliDbSkip = useRealPostgres ? false : 'the retry command runs in its own process and needs a real Postgres server';
 test('the retry command owner actions fail clearly when migration 015 is missing', { skip: cliDbSkip }, async () => {
   const pg = (await import('pg')).default;

@@ -298,7 +298,6 @@ export async function retryPaypalWebhookDeadLetters({
     alertConditions.push('age');
   }
   const supportEmail = String(env.FULFILLMENT_SUPPORT_EMAIL || DEFAULT_SUPPORT_EMAIL).trim();
-  const usingCurrent = alertConditions.length > 0;
   let alert = {
     attempted: false,
     ok: null,
@@ -307,9 +306,9 @@ export async function retryPaypalWebhookDeadLetters({
     to: supportEmail,
     pending: after.pending,
     oldest_age_hours: oldestAgeHours,
-    conditions: usingCurrent ? alertConditions : []
+    conditions: alertConditions
   };
-  if (usingCurrent) {
+  if (alertConditions.length > 0) {
     const fromEmail = String(env.FULFILLMENT_FROM_EMAIL || 'billing@realworldcerts.com').trim();
     const apiKey = String(env.RESEND_API_KEY || '').trim();
     const alertSubject = 'ACTION REQUIRED: PayPal webhook dead letters need attention';
@@ -364,10 +363,7 @@ export async function retryPaypalWebhookDeadLetters({
         await writePendingAlertFailure(pg, BACKLOG_ALERT_NAME, {
           ok: false,
           at: new Date(now).toISOString(),
-          idempotencyKey,
-          pending: after.pending,
-          oldest_age_hours: oldestAgeHours,
-          conditions: alertConditions
+          idempotencyKey
         });
       } catch { /* the finding above already reports the missed alert */ }
     }

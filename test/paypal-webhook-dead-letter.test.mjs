@@ -867,8 +867,6 @@ test('a failed backlog alert send is recorded and retried while the condition st
   )).rows[0];
   assert.ok(saved, 'the failed alert is saved');
   assert.equal(saved.value.ok, false);
-  assert.equal(saved.value.pending, 5);
-  assert.ok(Array.isArray(saved.value.conditions) && saved.value.conditions.includes('pending_count'));
   assert.ok(saved.value.idempotencyKey, 'the idempotency key is saved');
 
   // The condition still holds, so the next run retries and succeeds.

@@ -234,6 +234,20 @@ and other unused fields are removed when a row is saved, and old rows are
 redacted on the next cleanup. RESOLVED rows keep an empty payload because they
 are never retried.
 
+## Dead letter backlog alert
+
+Each retry run also checks the pending backlog. Support is emailed when the
+pending count reaches `PAYPAL_WEBHOOK_DEAD_LETTER_ALERT_PENDING_LIMIT` (default
+5) or when the oldest pending row is at least
+`PAYPAL_WEBHOOK_DEAD_LETTER_ALERT_AGE_HOURS` hours old (default 1). The email
+goes to `FULFILLMENT_SUPPORT_EMAIL` through Resend. The run report includes an
+`alert` object with `attempted`, `ok`, `to`, `pending`,
+`oldest_age_hours` and `conditions`.
+
+Set `PAYPAL_WEBHOOK_DEAD_LETTER_ALERT_PENDING_LIMIT` to 0 to turn off the
+count check. Set `PAYPAL_WEBHOOK_DEAD_LETTER_ALERT_AGE_HOURS` to 0 to turn off
+the age check.
+
 ## Scheduled reconciliation fallback
 
 Run the reconciliation job to find refunded or disputed orders that still have

@@ -53,7 +53,7 @@ delete process.env.FULFILLMENT_QUEUE_FILE;
 
 const { processPayPalRevocationEvent } = await import('../src/financial/access-revocation.mjs');
 const { postgresWebhookDeadLetterStore } = await import('../src/financial/paypal-webhook-dead-letter.mjs');
-const { retryPaypalWebhookDeadLetters } = await import('../src/financial/paypal-webhook-retry.mjs');
+const { retryPaypalWebhookDeadLetters, deadLetterAlertPolicy } = await import('../src/financial/paypal-webhook-retry.mjs');
 
 const env = { ...process.env };
 const repoRoot = fileURLToPath(new URL('..', import.meta.url));
@@ -690,6 +690,146 @@ for (const mode of useRealPostgres ? ['real-postgres'] : ['pglite']) {
     assert.equal(again.redacted, 0, 'cleanup is idempotent');
   });
 }
+
+function capturingFetch(status = 200) {
+  const calls = [];
+  const fetchImpl = async (url, init = {}) => {
+    calls.push({ url, init, body: init?.body ? JSON.parse(init.body) : null });
+    return new Response(JSON.stringify(status >= 400 ? { message: 'alert down' } : { id: 'email-1' }), {
+      status,
+      headers: { 'content-type': 'application/json' }
+    });
+  };
+  return { fetchImpl, calls };
+}
+
+test('dead letter backlog alert emails support when the pending count crosses the limit', async () => {
+  const keys = [
+    'refund:REF-ALERT-COUNT-1',
+    'refund:REF-ALERT-COUNT-2',
+    'refund:REF-ALERT-COUNT-3',
+    'refund:REF-ALERT-COUNT-4',
+    'refund:REF-ALERT-COUNT-5'
+  ];
+  await db.query('DELETE FROM paypal_webhook_dead_letters WHERE dead_letter_key = ANY($1::text[])', [keys]);
+  for (const key of keys) {
+    await db.query(
+      `INSERT INTO paypal_webhook_dead_letters
+         (dead_letter_key, event_id, event_type, payload, failure_reason, attempts, status)
+       VALUES ($1, $2, 'UNKNOWN', '{}'::jsonb, 'QUEUE_WRITE_FAILED', 1, 'PENDING')`,
+      [key, key.replace('refund:', 'WH-')]
+    );
+  }
+  const { fetchImpl, calls } = capturingFetch(200);
+  const report = await retryPaypalWebhookDeadLetters({
+    env: { ...env, PAYPAL_WEBHOOK_DEAD_LETTER_ALERT_PENDING_LIMIT: '2', PAYPAL_WEBHOOK_DEAD_LETTER_ALERT_AGE_HOURS: '0' },
+    client: db,
+    fetchImpl,
+    limit: 50,
+    now: new Date('2026-12-27T10:00:00.000Z')
+  });
+  assert.equal(report.alert.attempted, true);
+  assert.equal(report.alert.ok, true);
+  assert.ok(report.alert.conditions.includes('pending_count'));
+  const emailCall = calls.find((call) => String(call.url).includes('api.resend.com'));
+  assert.ok(emailCall, 'support was emailed');
+  assert.match(emailCall.body.subject, /dead letters need attention/i);
+  assert.equal(emailCall.body.to[0], 'support@realworldcerts.com');
+  await db.query('DELETE FROM paypal_webhook_dead_letters WHERE dead_letter_key = ANY($1::text[])', [keys]);
+});
+
+test('dead letter backlog alert emails support when a pending row is old', async () => {
+  const key = 'refund:REF-ALERT-AGE-1';
+  await db.query('DELETE FROM paypal_webhook_dead_letters WHERE dead_letter_key = $1', [key]);
+  await db.query(
+    `INSERT INTO paypal_webhook_dead_letters
+       (dead_letter_key, event_id, event_type, payload, failure_reason, attempts, status, created_at)
+     VALUES ($1, 'WH-ALERT-AGE-1', 'UNKNOWN', '{}'::jsonb, 'QUEUE_WRITE_FAILED', 1, 'PENDING', now() - interval '2 days')`,
+    [key]
+  );
+  const { fetchImpl, calls } = capturingFetch(200);
+  const report = await retryPaypalWebhookDeadLetters({
+    env: { ...env, PAYPAL_WEBHOOK_DEAD_LETTER_ALERT_PENDING_LIMIT: '100', PAYPAL_WEBHOOK_DEAD_LETTER_ALERT_AGE_HOURS: '1' },
+    client: db,
+    fetchImpl,
+    limit: 50,
+    now: new Date()
+  });
+  assert.equal(report.alert.attempted, true);
+  assert.equal(report.alert.ok, true);
+  assert.ok(report.alert.conditions.includes('age'));
+  assert.ok(calls.some((call) => String(call.url).includes('api.resend.com')));
+  await db.query('DELETE FROM paypal_webhook_dead_letters WHERE dead_letter_key = $1', [key]);
+});
+
+test('dead letter backlog alert is skipped below the limits', async () => {
+  const key = 'refund:REF-ALERT-NONE-1';
+  await db.query('DELETE FROM paypal_webhook_dead_letters WHERE dead_letter_key = $1', [key]);
+  await db.query(
+    `INSERT INTO paypal_webhook_dead_letters
+       (dead_letter_key, event_id, event_type, payload, failure_reason, attempts, status)
+     VALUES ($1, 'WH-ALERT-NONE-1', 'UNKNOWN', '{}'::jsonb, 'QUEUE_WRITE_FAILED', 1, 'PENDING')`,
+    [key]
+  );
+  const { fetchImpl, calls } = capturingFetch(200);
+  const report = await retryPaypalWebhookDeadLetters({
+    env: { ...env, PAYPAL_WEBHOOK_DEAD_LETTER_ALERT_PENDING_LIMIT: '5', PAYPAL_WEBHOOK_DEAD_LETTER_ALERT_AGE_HOURS: '24' },
+    client: db,
+    fetchImpl,
+    limit: 50,
+    now: new Date()
+  });
+  assert.equal(report.alert.attempted, false);
+  assert.equal(report.alert.reason, 'NOT_NEEDED');
+  assert.equal(calls.length, 0);
+  await db.query('DELETE FROM paypal_webhook_dead_letters WHERE dead_letter_key = $1', [key]);
+});
+
+test('a pending-count threshold of 0 turns the count alert off', async () => {
+  const key = 'refund:REF-ALERT-COUNT-OFF-1';
+  await db.query('DELETE FROM paypal_webhook_dead_letters WHERE dead_letter_key = $1', [key]);
+  await db.query(
+    `INSERT INTO paypal_webhook_dead_letters
+       (dead_letter_key, event_id, event_type, payload, failure_reason, attempts, status)
+     VALUES ($1, 'WH-ALERT-COUNT-OFF-1', 'UNKNOWN', '{}'::jsonb, 'QUEUE_WRITE_FAILED', 1, 'PENDING')`,
+    [key]
+  );
+  const { fetchImpl, calls } = capturingFetch(200);
+  const report = await retryPaypalWebhookDeadLetters({
+    env: { ...env, PAYPAL_WEBHOOK_DEAD_LETTER_ALERT_PENDING_LIMIT: '0', PAYPAL_WEBHOOK_DEAD_LETTER_ALERT_AGE_HOURS: '24' },
+    client: db,
+    fetchImpl,
+    limit: 50,
+    now: new Date()
+  });
+  assert.equal(report.alert.attempted, false);
+  assert.equal(report.alert.reason, 'NOT_NEEDED');
+  assert.equal(calls.length, 0);
+  await db.query('DELETE FROM paypal_webhook_dead_letters WHERE dead_letter_key = $1', [key]);
+});
+
+test('an age threshold of 0 turns the age alert off', async () => {
+  const key = 'refund:REF-ALERT-AGE-OFF-1';
+  await db.query('DELETE FROM paypal_webhook_dead_letters WHERE dead_letter_key = $1', [key]);
+  await db.query(
+    `INSERT INTO paypal_webhook_dead_letters
+       (dead_letter_key, event_id, event_type, payload, failure_reason, attempts, status, created_at)
+     VALUES ($1, 'WH-ALERT-AGE-OFF-1', 'UNKNOWN', '{}'::jsonb, 'QUEUE_WRITE_FAILED', 1, 'PENDING', now() - interval '2 days')`,
+    [key]
+  );
+  const { fetchImpl, calls } = capturingFetch(200);
+  const report = await retryPaypalWebhookDeadLetters({
+    env: { ...env, PAYPAL_WEBHOOK_DEAD_LETTER_ALERT_PENDING_LIMIT: '100', PAYPAL_WEBHOOK_DEAD_LETTER_ALERT_AGE_HOURS: '0' },
+    client: db,
+    fetchImpl,
+    limit: 50,
+    now: new Date()
+  });
+  assert.equal(report.alert.attempted, false);
+  assert.equal(report.alert.reason, 'NOT_NEEDED');
+  assert.equal(calls.length, 0);
+  await db.query('DELETE FROM paypal_webhook_dead_letters WHERE dead_letter_key = $1', [key]);
+});
 
 const cliDbSkip = useRealPostgres ? false : 'the retry command runs in its own process and needs a real Postgres server';
 test('the retry command owner actions fail clearly when migration 015 is missing', { skip: cliDbSkip }, async () => {

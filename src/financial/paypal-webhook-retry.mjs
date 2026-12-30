@@ -309,8 +309,9 @@ export async function retryPaypalWebhookDeadLetters({
   }
   const usingCurrent = alertConditions.length > 0;
   const retryingStored = !usingCurrent && Boolean(storedAlert && storedAlert.ok === false);
-  const storedConditions = retryingStored && Array.isArray(storedAlert.conditions) ? storedAlert.conditions : [];
-  const sendConditions = usingCurrent ? alertConditions : storedConditions;
+  const sendConditions = usingCurrent
+    ? alertConditions
+    : (retryingStored && Array.isArray(storedAlert.conditions) ? storedAlert.conditions : []);
   const shouldSend = sendConditions.length > 0;
   const alertPending = usingCurrent ? after.pending : (retryingStored ? Number(storedAlert.pending ?? after.pending) : after.pending);
   const alertOldestAge = usingCurrent ? oldestAgeHours : (retryingStored ? (storedAlert.oldest_age_hours ?? oldestAgeHours) : oldestAgeHours);
@@ -360,9 +361,7 @@ export async function retryPaypalWebhookDeadLetters({
       alert.id = result.id ?? null;
       alert.reason = result.ok ? null : (result.reason ?? result.error ?? 'EMAIL_FAILED');
       if (result.ok) {
-        if (storedAlert) {
-          try { await writePendingAlertFailure(pg, BACKLOG_ALERT_NAME, null); } catch { /* best effort */ }
-        }
+        try { await writePendingAlertFailure(pg, BACKLOG_ALERT_NAME, null); } catch { /* best effort */ }
       } else {
         process.stderr.write(
           `FINDING PAYPAL_WEBHOOK_DEAD_LETTER_ALERT_NOT_SENT [critical] ` +
@@ -390,8 +389,8 @@ export async function retryPaypalWebhookDeadLetters({
         });
       } catch { /* the finding above already reports the missed alert */ }
     }
-  } else if (storedAlert) {
-    // No alert needed now and one was pending: clear it so it does not linger.
+  } else {
+    // No alert needed now: clear any saved failure so it does not linger.
     try { await writePendingAlertFailure(pg, BACKLOG_ALERT_NAME, null); } catch { /* best effort */ }
   }
 

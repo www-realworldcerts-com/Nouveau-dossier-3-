@@ -330,6 +330,39 @@ export async function recordDeadLetterRetryRun(pg, at = new Date()) {
   return iso;
 }
 
+export const BACKLOG_ALERT_NAME = 'paypal_webhook_dead_letter_backlog_alert';
+export const STUCK_ALERT_NAME = 'paypal_webhook_dead_letter_stuck_alert';
+
+/** Read a saved pending alert failure, if the last email did not go out. */
+export async function readPendingAlertFailure(pg, name) {
+  const result = await pg.query(
+    'SELECT value FROM silent_failure_baseline WHERE name = $1',
+    [name]
+  );
+  const value = result?.rows?.[0]?.value;
+  return value && typeof value === 'object' ? value : null;
+}
+
+/** Save or clear a pending alert failure. */
+export async function writePendingAlertFailure(pg, name, value) {
+  if (value == null) {
+    await pg.query('DELETE FROM silent_failure_baseline WHERE name = $1', [name]);
+    return;
+  }
+  await pg.query(
+    `INSERT INTO silent_failure_baseline (name, value, updated_at)
+     VALUES ($1, $2::jsonb, now())
+     ON CONFLICT (name) DO UPDATE
+        SET value = EXCLUDED.value,
+            updated_at = now()`,
+    [name, JSON.stringify(value)]
+  );
+}
+
+// Backwards-compatible names used by the retry flow.
+export const readBacklogAlertFailure = (pg) => readPendingAlertFailure(pg, BACKLOG_ALERT_NAME);
+export const writeBacklogAlertFailure = (pg, value) => writePendingAlertFailure(pg, BACKLOG_ALERT_NAME, value);
+
 async function readDeadLetterRetryRun(pg) {
   const result = await pg.query(
     'SELECT value FROM silent_failure_baseline WHERE name = $1',

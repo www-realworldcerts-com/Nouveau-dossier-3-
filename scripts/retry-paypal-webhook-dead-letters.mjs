@@ -147,6 +147,12 @@ async function main() {
   const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.floor(limitRaw) : undefined;
   const report = await retryPaypalWebhookDeadLetters({ ...(limit ? { limit } : {}) });
 
+  if (report.locked) {
+    if (flags.json) console.log(JSON.stringify(report, null, 2));
+    else console.log('Locked: another dead-letter retry run is in progress; skipped.');
+    return;
+  }
+
   if (flags.json) {
     console.log(JSON.stringify(report, null, 2));
   } else {
@@ -163,6 +169,12 @@ async function main() {
       console.log(
         `  alert: ${report.alert.ok ? 'sent' : 'failed'} to ${report.alert.to} ` +
         `(${report.alert.conditions.join(', ')})`
+      );
+    }
+    if (report.stuck_alert?.attempted) {
+      console.log(
+        `  stuck alert: ${report.stuck_alert.ok ? 'sent' : 'failed'} to ${report.stuck_alert.to} ` +
+        `(${report.stuck_alert.conditions.join(', ')})`
       );
     }
     for (const item of report.resolved) {

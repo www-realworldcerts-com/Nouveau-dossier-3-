@@ -3,7 +3,7 @@ import '../src/load-env.mjs';
 
 import { getPostgresClient } from '../src/data/postgres-store.mjs';
 import { postgresWebhookDeadLetterStore } from '../src/financial/paypal-webhook-dead-letter.mjs';
-import { retryPaypalWebhookDeadLetters } from '../src/financial/paypal-webhook-retry.mjs';
+import { assertDeadLetterSchema, retryPaypalWebhookDeadLetters } from '../src/financial/paypal-webhook-retry.mjs';
 
 /**
  * Retry PayPal webhook revocations that failed and whose support alert also
@@ -63,6 +63,7 @@ async function ownerAction(flags) {
   const pg = await getPostgresClient();
   if (!pg) throw new Error('Dead letter owner actions need Postgres: set DATABASE_URL.');
   try {
+    await assertDeadLetterSchema(pg);
     const store = postgresWebhookDeadLetterStore(pg);
 
     if (wantRequeue) {

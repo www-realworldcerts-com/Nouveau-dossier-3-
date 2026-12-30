@@ -506,6 +506,51 @@ for (const mode of useRealPostgres ? ['real-postgres'] : ['pglite']) {
   });
 }
 
+const cliDbSkip = useRealPostgres ? false : 'the retry command runs in its own process and needs a real Postgres server';
+test('the retry command owner actions fail clearly when migration 015 is missing', { skip: cliDbSkip }, async () => {
+  const pg = (await import('pg')).default;
+  const baseUrl = new URL(process.env.DATABASE_URL);
+  const adminUrl = new URL(baseUrl);
+  adminUrl.pathname = '/postgres';
+  const name = `cli_missing_015_${process.pid}`;
+  const targetUrl = new URL(baseUrl);
+  targetUrl.pathname = `/${name}`;
+
+  const admin = new pg.Client({ connectionString: adminUrl.toString() });
+  await admin.connect();
+  await admin.query(`DROP DATABASE IF EXISTS "${name}"`);
+  await admin.query(`CREATE DATABASE "${name}"`);
+  const target = new pg.Client({ connectionString: targetUrl.toString() });
+  try {
+    await target.connect();
+    await target.query(
+      fs.readFileSync(new URL('012_paypal_webhook_dead_letters.up.sql', MIGRATIONS_DIR), 'utf8')
+    );
+  } finally {
+    await target.end().catch(() => {});
+  }
+
+  const expectedError =
+    'retry-paypal-webhook-dead-letters: Dead letter retry needs migration ' +
+    '015_paypal_webhook_dead_letters_stuck: paypal_webhook_dead_letters is missing ' +
+    'stuck_reason, stuck_at. Run npm run db:migrate first.';
+  try {
+    for (const args of [['--requeue', 'refund:REF-015'], ['--resolve', 'refund:REF-015']]) {
+      const result = spawnSync(process.execPath, [retryCli, ...args], {
+        cwd: repoRoot,
+        env: { ...process.env, DATABASE_URL: targetUrl.toString() },
+        encoding: 'utf8'
+      });
+      assert.equal(result.status, 1, result.stderr);
+      assert.equal(result.stdout, '');
+      assert.equal(result.stderr.trim(), expectedError);
+    }
+  } finally {
+    await admin.query(`DROP DATABASE IF EXISTS "${name}"`);
+    await admin.end();
+  }
+});
+
 test('the retry job fails clearly when the dead-letter migrations are missing', async () => {
   const { PGlite } = await import('@electric-sql/pglite');
   const cases = [

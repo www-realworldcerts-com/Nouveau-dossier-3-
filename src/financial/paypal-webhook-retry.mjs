@@ -13,7 +13,7 @@ export const DEAD_LETTER_MAX_ATTEMPTS = 10;
 export const DEAD_LETTER_MAX_AGE_HOURS = 24;
 const MIGRATE_HINT = 'Run npm run db:migrate first.';
 
-async function assertDeadLetterSchema(pg) {
+export async function assertDeadLetterSchema(pg) {
   const result = await pg.query(
     `SELECT column_name FROM information_schema.columns
       WHERE table_schema = current_schema()

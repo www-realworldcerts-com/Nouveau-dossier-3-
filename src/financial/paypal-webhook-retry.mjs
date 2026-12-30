@@ -134,6 +134,25 @@ export function advisoryLockKey(env = process.env) {
   return value.toString();
 }
 
+async function acquireAdvisoryLock(pool, key) {
+  if (typeof pool?.connect !== 'function') {
+    return { pg: pool, release: async () => {} };
+  }
+  const conn = await pool.connect();
+  const result = await conn.query('SELECT pg_try_advisory_lock($1::bigint) AS locked', [key]);
+  if (result?.rows?.[0]?.locked !== true) {
+    conn.release();
+    return { locked: true };
+  }
+  return {
+    pg: conn,
+    release: async () => {
+      try { await conn.query('SELECT pg_advisory_unlock($1::bigint)', [key]); } catch {}
+      try { conn.release(); } catch {}
+    }
+  };
+}
+
 export async function retryPaypalWebhookDeadLetters({
   env = process.env,
   client = null,
@@ -151,29 +170,25 @@ export async function retryPaypalWebhookDeadLetters({
   // Hold a session advisory lock on one connection for the whole run. It
   // releases on its own if the process dies. Skip the lock when a test client
   // is injected, since the pool may be a single connection.
-  const lockConnection = lock && !client && typeof pool.connect === 'function' ? await pool.connect() : null;
-  const pg = lockConnection || pool;
-  let locked = false;
-  if (lockConnection) {
-    const result = await lockConnection.query('SELECT pg_try_advisory_lock($1::bigint) AS locked', [advisoryKey]);
-    locked = result?.rows?.[0]?.locked === true;
-    if (!locked) {
-      lockConnection.release?.();
-      return {
-        at: new Date(now).toISOString(),
-        locked: true,
-        pending: 0,
-        resolved: [],
-        still_pending: [],
-        remaining_pending: 0,
-        stuck: [],
-        stuck_total: 0,
-        limits: { max_attempts: maxAttempts, max_age_hours: maxAgeHours, retention_days: retentionDays },
-        cleanup: null,
-        alert: { attempted: false, ok: null, reason: 'LOCKED', id: null, to: null, pending: 0, oldest_age_hours: null, conditions: [] }
-      };
-    }
+  const lockHandle = lock && !client
+    ? await acquireAdvisoryLock(pool, advisoryKey)
+    : { pg: pool, release: async () => {} };
+  if (lockHandle.locked) {
+    return {
+      at: new Date(now).toISOString(),
+      locked: true,
+      pending: 0,
+      resolved: [],
+      still_pending: [],
+      remaining_pending: 0,
+      stuck: [],
+      stuck_total: 0,
+      limits: { max_attempts: maxAttempts, max_age_hours: maxAgeHours, retention_days: retentionDays },
+      cleanup: null,
+      alert: { attempted: false, ok: null, reason: 'LOCKED', id: null, to: null, pending: 0, oldest_age_hours: null, conditions: [] }
+    };
   }
+  const pg = lockHandle.pg;
   try {
     await assertDeadLetterSchema(pg);
   const store = postgresWebhookDeadLetterStore(pg);
@@ -441,11 +456,6 @@ export async function retryPaypalWebhookDeadLetters({
     stuck_alert: stuckAlert
   };
   } finally {
-    if (locked && lockConnection) {
-      try { await lockConnection.query('SELECT pg_advisory_unlock($1::bigint)', [advisoryKey]); } catch {}
-    }
-    if (lockConnection) {
-      try { lockConnection.release(); } catch {}
-    }
+    await lockHandle.release();
   }
 }

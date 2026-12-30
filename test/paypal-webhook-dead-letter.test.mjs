@@ -892,6 +892,63 @@ test('a failed backlog alert send is recorded and retried while the condition st
   await db.query('DELETE FROM paypal_webhook_dead_letters WHERE dead_letter_key = ANY($1::text[])', [keys]);
 });
 
+const leaseSkip = useRealPostgres ? false : 'row lease needs a real Postgres server';
+test('a dead-letter row lease is held by one worker and released for the next', { skip: leaseSkip }, async () => {
+  const key = 'refund:REF-LEASE-1';
+  await db.query('DELETE FROM paypal_webhook_dead_letters WHERE dead_letter_key = $1', [key]);
+  await db.query(
+    `INSERT INTO paypal_webhook_dead_letters
+       (dead_letter_key, event_id, event_type, payload, failure_reason, attempts, status)
+     VALUES ($1, 'WH-LEASE', 'UNKNOWN', '{}'::jsonb, 'QUEUE_WRITE_FAILED', 1, 'PENDING')`,
+    [key]
+  );
+  const store = postgresWebhookDeadLetterStore(db);
+  assert.equal(await store.claim(key, 'worker-a', 60000), true, 'first worker claims the lease');
+  assert.equal(await store.claim(key, 'worker-b', 60000), false, 'second worker cannot claim a held lease');
+  const pending = await store.listPending({ limit: 10 });
+  assert.ok(!pending.some((row) => row.dead_letter_key === key), 'leased row is not listed as pending');
+  await store.releaseLease(key, 'worker-a');
+  assert.equal(await store.claim(key, 'worker-b', 60000), true, 'lease releases for the next worker');
+  // Expired leases can be reclaimed.
+  await db.query(
+    `UPDATE paypal_webhook_dead_letters SET lease_expires_at = now() - interval '1 minute' WHERE dead_letter_key = $1`,
+    [key]
+  );
+  assert.equal(await store.claim(key, 'worker-c', 60000), true, 'an expired lease is reclaimed');
+  await store.releaseLease(key, 'worker-c');
+  await db.query('DELETE FROM paypal_webhook_dead_letters WHERE dead_letter_key = $1', [key]);
+});
+
+const leaseConcurrencySkip = useRealPostgres ? false : 'row lease concurrency needs a real Postgres server';
+test('two concurrent retry runs do not both process the same dead-letter row', { skip: leaseConcurrencySkip }, async () => {
+  const key = 'refund:REF-LEASE-RACE';
+  await insertQueueRow('ORDER-LEASE-RACE', 'CAP-LEASE-RACE');
+  const event = refundEvent({ eventId: 'WH-LEASE-RACE', refundId: 'REF-LEASE-RACE', captureId: 'CAP-LEASE-RACE' });
+  await db.query('DELETE FROM paypal_webhook_dead_letters WHERE dead_letter_key = $1', [key]);
+  await db.query(
+    `INSERT INTO paypal_webhook_dead_letters
+       (dead_letter_key, event_id, event_type, payload, failure_reason, attempts, status)
+     VALUES ($1, 'WH-LEASE-RACE', 'PAYMENT.CAPTURE.REFUNDED', $2::jsonb, 'QUEUE_WRITE_FAILED', 1, 'PENDING')`,
+    [key, JSON.stringify(event)]
+  );
+  const capturing = (status) => {
+    const calls = [];
+    const fetchImpl = async () => ({ ok: status === 200, status, json: async () => ({ id: 'msg' }) });
+    return { fetchImpl, calls };
+  };
+  const a = capturing(200);
+  const b = capturing(200);
+  const [ra, rb] = await Promise.all([
+    retryPaypalWebhookDeadLetters({ env: { ...env, PAYPAL_WEBHOOK_DEAD_LETTER_ALERT_PENDING_LIMIT: '0', PAYPAL_WEBHOOK_DEAD_LETTER_ALERT_AGE_HOURS: '0' }, client: db, fetchImpl: a.fetchImpl, limit: 50, now: new Date('2026-12-27T11:00:00.000Z') }),
+    retryPaypalWebhookDeadLetters({ env: { ...env, PAYPAL_WEBHOOK_DEAD_LETTER_ALERT_PENDING_LIMIT: '0', PAYPAL_WEBHOOK_DEAD_LETTER_ALERT_AGE_HOURS: '0' }, client: db, fetchImpl: b.fetchImpl, limit: 50, now: new Date('2026-12-27T11:00:00.000Z') })
+  ]);
+  const resolvedCount = ra.resolved.length + rb.resolved.length;
+  assert.equal(resolvedCount, 1, 'only one worker resolves the row');
+  const row = (await db.query("SELECT status FROM paypal_webhook_dead_letters WHERE dead_letter_key = $1", [key])).rows[0];
+  assert.equal(row.status, 'RESOLVED');
+  await db.query('DELETE FROM paypal_webhook_dead_letters WHERE dead_letter_key = $1', [key]);
+});
+
 const cliDbSkip = useRealPostgres ? false : 'the retry command runs in its own process and needs a real Postgres server';
 test('the retry command owner actions fail clearly when migration 015 is missing', { skip: cliDbSkip }, async () => {
   const pg = (await import('pg')).default;

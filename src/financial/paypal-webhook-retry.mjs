@@ -19,6 +19,7 @@ export const DEAD_LETTER_REQUEUE_COOLDOWN_MINUTES = 360;
 export const DEAD_LETTER_RETENTION_DAYS = 90;
 export const DEAD_LETTER_ALERT_PENDING_LIMIT = 5;
 export const DEAD_LETTER_ALERT_AGE_HOURS = 1;
+export const DEAD_LETTER_LEASE_MINUTES = 5;
 const MIGRATE_HINT = 'Run npm run db:migrate first.';
 
 export async function assertDeadLetterSchema(pg) {
@@ -54,6 +55,13 @@ export async function assertDeadLetterSchema(pg) {
     throw new Error(
       'Dead letter retry needs migration 018_paypal_webhook_dead_letters_audit: ' +
       `paypal_webhook_dead_letters is missing ${missingAudit.join(', ')}. ${MIGRATE_HINT}`
+    );
+  }
+  const missingLease = ['lease_owner', 'lease_expires_at'].filter((column) => !found.has(column));
+  if (missingLease.length > 0) {
+    throw new Error(
+      'Dead letter retry needs migration 019_paypal_webhook_dead_letters_lease: ' +
+      `paypal_webhook_dead_letters is missing ${missingLease.join(', ')}. ${MIGRATE_HINT}`
     );
   }
 }
@@ -196,6 +204,7 @@ export async function retryPaypalWebhookDeadLetters({
     newlyStuck.push({ dead_letter_key: key, reason });
   }
   let retried = 0;
+  const workerId = `pid-${process.pid}-${Date.now()}`;
 
   for (const row of pendingRows) {
     const key = row.dead_letter_key;
@@ -213,46 +222,53 @@ export async function retryPaypalWebhookDeadLetters({
       // The retry batch is full; leave this row pending for the next run.
       continue;
     }
+    // Claim a per-row lease so a second worker does not retry the same row.
+    const claimed = await store.claim(key, workerId, DEAD_LETTER_LEASE_MINUTES * 60000).catch(() => false);
+    if (!claimed) continue;
     retried += 1;
 
-    let result = null;
-    let failure = null;
     try {
-      result = await processPayPalRevocationEvent(row.payload, {
-        env,
-        client: pg,
-        now,
-        fetchImpl
-      });
-    } catch (error) {
-      failure = { reason: 'RETRY_FAILED', error: String(error?.message ?? error).slice(0, 300) };
+      let result = null;
+      let failure = null;
       try {
-        await store.noteFailure(key, failure);
-      } catch {
-        // The row stays pending; the next run tries again or marks it stuck.
+        result = await processPayPalRevocationEvent(row.payload, {
+          env,
+          client: pg,
+          now,
+          fetchImpl
+        });
+      } catch (error) {
+        failure = { reason: 'RETRY_FAILED', error: String(error?.message ?? error).slice(0, 300) };
+        try {
+          await store.noteFailure(key, failure);
+        } catch {
+          // The row stays pending; the next run tries again or marks it stuck.
+        }
       }
-    }
 
-    if (result && isSettled(result)) {
-      await store.resolve(key, result.reason, {
-        owner: 'paypal-webhook-retry',
-        reason: `automatic retry: ${result.reason}`
-      });
-      resolved.push({
-        dead_letter_key: key,
-        reason: result.reason,
-        ...(result.deduped ? { deduped: true } : {})
-      });
-      continue;
-    }
+      if (result && isSettled(result)) {
+        await store.resolve(key, result.reason, {
+          owner: 'paypal-webhook-retry',
+          reason: `automatic retry: ${result.reason}`
+        });
+        resolved.push({
+          dead_letter_key: key,
+          reason: result.reason,
+          ...(result.deduped ? { deduped: true } : {})
+        });
+        continue;
+      }
 
-    // The handler recorded its own attempt when it failed without throwing.
-    if (!failure) failure = { reason: result?.reason ?? 'UNKNOWN', error: result?.error ?? null };
-    attempts = await store.attemptCount(key).catch(() => attempts + 1);
-    if (attempts >= maxAttempts) {
-      await markStuck(key, 'MAX_ATTEMPTS');
-    } else {
-      stillPending.push({ dead_letter_key: key, ...failure });
+      // The handler recorded its own attempt when it failed without throwing.
+      if (!failure) failure = { reason: result?.reason ?? 'UNKNOWN', error: result?.error ?? null };
+      attempts = await store.attemptCount(key).catch(() => attempts + 1);
+      if (attempts >= maxAttempts) {
+        await markStuck(key, 'MAX_ATTEMPTS');
+      } else {
+        stillPending.push({ dead_letter_key: key, ...failure });
+      }
+    } finally {
+      await store.releaseLease(key, workerId).catch(() => {});
     }
   }
 

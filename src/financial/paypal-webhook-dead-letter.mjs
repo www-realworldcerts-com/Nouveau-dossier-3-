@@ -113,6 +113,8 @@ export function postgresWebhookDeadLetterStore(pg) {
                 resolved_reason = NULL,
                 stuck_reason = NULL,
                 stuck_at = NULL,
+                lease_owner = NULL,
+                lease_expires_at = NULL,
                 updated_at = now()`,
         [
           key,
@@ -147,6 +149,7 @@ export function postgresWebhookDeadLetterStore(pg) {
         `SELECT dead_letter_key, event_id, event_type, payload, failure_reason, attempts, created_at
            FROM paypal_webhook_dead_letters
           WHERE status = 'PENDING'
+            AND (lease_expires_at IS NULL OR lease_expires_at < now())
           ORDER BY created_at ASC
           LIMIT $1`,
         [max]
@@ -175,12 +178,40 @@ export function postgresWebhookDeadLetterStore(pg) {
       return Number(result?.rows?.[0]?.attempts ?? 0);
     },
 
+    async claim(deadLetterKey, owner, leaseMs = 5 * 60000) {
+      const result = await pg.query(
+        `UPDATE paypal_webhook_dead_letters
+            SET lease_owner = $2,
+                lease_expires_at = now() + ($3::double precision * interval '1 millisecond'),
+                updated_at = now()
+          WHERE dead_letter_key = $1
+            AND status = 'PENDING'
+            AND (lease_expires_at IS NULL OR lease_expires_at < now())
+          RETURNING dead_letter_key`,
+        [String(deadLetterKey), String(owner), leaseMs]
+      );
+      return (result?.rows?.length ?? 0) > 0;
+    },
+
+    async releaseLease(deadLetterKey, owner) {
+      await pg.query(
+        `UPDATE paypal_webhook_dead_letters
+            SET lease_owner = NULL,
+                lease_expires_at = NULL,
+                updated_at = now()
+          WHERE dead_letter_key = $1 AND lease_owner = $2`,
+        [String(deadLetterKey), String(owner)]
+      );
+    },
+
     async markStuck(deadLetterKey, reason = 'MAX_ATTEMPTS') {
       await pg.query(
         `UPDATE paypal_webhook_dead_letters
             SET status = 'STUCK',
                 stuck_reason = $2,
                 stuck_at = now(),
+                lease_owner = NULL,
+                lease_expires_at = NULL,
                 updated_at = now()
           WHERE dead_letter_key = $1 AND status = 'PENDING'`,
         [String(deadLetterKey), String(reason)]
@@ -196,6 +227,8 @@ export function postgresWebhookDeadLetterStore(pg) {
                 resolved_by = $3,
                 resolved_reason = $4,
                 resolved_at = now(),
+                lease_owner = NULL,
+                lease_expires_at = NULL,
                 updated_at = now()
           WHERE dead_letter_key = $1 AND status IN ('PENDING', 'STUCK')
           RETURNING dead_letter_key`,
@@ -221,7 +254,9 @@ export function postgresWebhookDeadLetterStore(pg) {
                 requeue_count = requeue_count + 1,
                 requeued_at = now(),
                 requeued_by = $4,
-                requeue_reason = $5
+                requeue_reason = $5,
+                lease_owner = NULL,
+                lease_expires_at = NULL
           WHERE dead_letter_key = $1 AND status = 'STUCK'
             AND requeue_count < $2
             AND (requeued_at IS NULL OR requeued_at <= now() - ($3::double precision * interval '1 millisecond'))

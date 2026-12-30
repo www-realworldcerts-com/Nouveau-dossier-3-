@@ -74,15 +74,13 @@ function nonNegativeNumber(value, fallback) {
   return Number.isFinite(n) && n >= 0 ? n : fallback;
 }
 
-function nonNegativeInt(value, fallback) {
-  return Math.floor(nonNegativeNumber(value, fallback));
-}
-
 export function deadLetterAlertPolicy(env = process.env) {
   return {
-    pendingLimit: nonNegativeInt(
-      env.PAYPAL_WEBHOOK_DEAD_LETTER_ALERT_PENDING_LIMIT,
-      DEAD_LETTER_ALERT_PENDING_LIMIT
+    pendingLimit: Math.floor(
+      nonNegativeNumber(
+        env.PAYPAL_WEBHOOK_DEAD_LETTER_ALERT_PENDING_LIMIT,
+        DEAD_LETTER_ALERT_PENDING_LIMIT
+      )
     ),
     ageHours: nonNegativeNumber(
       env.PAYPAL_WEBHOOK_DEAD_LETTER_ALERT_AGE_HOURS,
@@ -215,12 +213,15 @@ export async function retryPaypalWebhookDeadLetters({
   // natural place for this: it already knows the counts and the oldest row.
   const { pendingLimit, ageHours } = deadLetterAlertPolicy(env);
   const oldestPending = pendingRows[0] ?? null;
-  const oldestAgeHours = oldestPending?.created_at
-    ? (nowMs - new Date(oldestPending.created_at).getTime()) / 3600000
+  const oldestCreatedMs = oldestPending?.created_at
+    ? new Date(oldestPending.created_at).getTime()
+    : NaN;
+  const oldestAgeHours = Number.isFinite(oldestCreatedMs)
+    ? (nowMs - oldestCreatedMs) / 3600000
     : null;
   const alertConditions = [];
   if (pendingLimit > 0 && after.pending >= pendingLimit) alertConditions.push('pending_count');
-  if (ageHours > 0 && oldestAgeHours != null && oldestAgeHours >= ageHours) {
+  if (ageHours > 0 && Number.isFinite(oldestAgeHours) && oldestAgeHours >= ageHours) {
     alertConditions.push('age');
   }
   const supportEmail = String(env.FULFILLMENT_SUPPORT_EMAIL || DEFAULT_SUPPORT_EMAIL).trim();
@@ -242,13 +243,21 @@ export async function retryPaypalWebhookDeadLetters({
       'PayPal webhook dead letters need attention.',
       `Pending: ${after.pending}`,
       `Stuck: ${after.stuck}`,
-      oldestAgeHours != null ? `Oldest pending age: ${oldestAgeHours.toFixed(2)} hours` : null,
+      Number.isFinite(oldestAgeHours) ? `Oldest pending age: ${oldestAgeHours.toFixed(2)} hours` : null,
       `Alert limits: pending ${pendingLimit}, age ${ageHours} hours`,
       'Run: npm run webhooks:retry-dead-letters'
     ].filter(Boolean).join('\n\n');
     const idempotencyKey = crypto
       .createHash('sha256')
-      .update([supportEmail, 'dead-letter-backlog', after.pending, oldestPending?.dead_letter_key ?? '', alertConditions.join(',')].join('|'))
+      .update(
+        JSON.stringify([
+          supportEmail,
+          'dead-letter-backlog',
+          after.pending,
+          oldestPending?.dead_letter_key ?? null,
+          alertConditions
+        ])
+      )
       .digest('hex');
     alert = { ...alert, attempted: true, reason: null };
     try {

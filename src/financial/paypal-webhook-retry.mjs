@@ -74,13 +74,15 @@ function nonNegativeNumber(value, fallback) {
   return Number.isFinite(n) && n >= 0 ? n : fallback;
 }
 
+function nonNegativeInt(value, fallback) {
+  return Math.floor(nonNegativeNumber(value, fallback));
+}
+
 export function deadLetterAlertPolicy(env = process.env) {
   return {
-    pendingLimit: Math.floor(
-      nonNegativeNumber(
-        env.PAYPAL_WEBHOOK_DEAD_LETTER_ALERT_PENDING_LIMIT,
-        DEAD_LETTER_ALERT_PENDING_LIMIT
-      )
+    pendingLimit: nonNegativeInt(
+      env.PAYPAL_WEBHOOK_DEAD_LETTER_ALERT_PENDING_LIMIT,
+      DEAD_LETTER_ALERT_PENDING_LIMIT
     ),
     ageHours: nonNegativeNumber(
       env.PAYPAL_WEBHOOK_DEAD_LETTER_ALERT_AGE_HOURS,

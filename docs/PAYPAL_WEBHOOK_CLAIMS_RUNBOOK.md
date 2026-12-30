@@ -208,8 +208,8 @@ ORDER BY created_at;
 If the retry log shows `FINDING PAYPAL_WEBHOOK_DEAD_LETTER_WRITE_FAILED`, the
 row could not be saved. A PayPal webhook replay can still act because the
 claim transaction rolled back. If a row is `STUCK` or stays `PENDING` after
-several runs, revoke the order by hand with the steps in the failed support
-alert section.
+several runs, repair the order by hand with the steps in the failed support
+alert section, then clear the row with `--resolve` or `--requeue` above.
 
 ## Scheduled reconciliation fallback
 

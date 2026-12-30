@@ -62,16 +62,23 @@ async function ownerAction(flags) {
   if (!key || key === 'true') throw new Error('--requeue and --resolve need a dead_letter_key.');
   const pg = await getPostgresClient();
   if (!pg) throw new Error('Dead letter owner actions need Postgres: set DATABASE_URL.');
-  const store = postgresWebhookDeadLetterStore(pg);
+  try {
+    const store = postgresWebhookDeadLetterStore(pg);
 
-  if (wantRequeue) {
-    if (!(await store.requeue(key))) throw new Error(`No STUCK dead letter found for ${key}.`);
-    return { action: 'REQUEUED', dead_letter_key: key, status: 'PENDING' };
+    if (wantRequeue) {
+      if (!(await store.requeue(key))) throw new Error(`No STUCK dead letter found for ${key}.`);
+      return { action: 'REQUEUED', dead_letter_key: key, status: 'PENDING' };
+    }
+    const outcome = flags.outcome === undefined || flags.outcome === true
+      ? 'MANUAL_REPAIR'
+      : (String(flags.outcome).trim() || 'MANUAL_REPAIR');
+    if (!(await store.resolve(key, outcome))) throw new Error(`No PENDING or STUCK dead letter found for ${key}.`);
+    return { action: 'RESOLVED', dead_letter_key: key, status: 'RESOLVED', outcome };
+  } finally {
+    // The command is done, so close the pool instead of waiting for idle
+    // connections to time out.
+    await pg.end?.();
   }
-  const rawOutcome = flags.outcome === undefined || flags.outcome === true ? '' : String(flags.outcome).trim();
-  const outcome = rawOutcome || 'MANUAL_REPAIR';
-  if (!(await store.resolve(key, outcome))) throw new Error(`No PENDING or STUCK dead letter found for ${key}.`);
-  return { action: 'RESOLVED', dead_letter_key: key, status: 'RESOLVED', outcome };
 }
 
 async function main() {
@@ -114,14 +121,15 @@ async function main() {
   if (report.remaining_pending > 0) {
     process.stderr.write(
       `FINDING PAYPAL_WEBHOOK_DEAD_LETTER_PENDING [critical] ${report.remaining_pending} ` +
-      'PayPal webhook revocation(s) still need a retry or manual revocation.\n'
+      'PayPal webhook revocation(s) still need a retry or manual repair.\n'
     );
     process.exitCode = 1;
   }
   if (report.stuck_total > 0) {
     process.stderr.write(
       `FINDING PAYPAL_WEBHOOK_DEAD_LETTER_STUCK [critical] ${report.stuck_total} ` +
-      'PayPal webhook revocation(s) reached the retry limit and need manual revocation.\n'
+      'PayPal webhook revocation(s) reached the retry limit and need manual repair: ' +
+      'run this command with --resolve <key> or --requeue <key>.\n'
     );
     process.exitCode = 1;
   }

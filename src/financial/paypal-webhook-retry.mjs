@@ -192,6 +192,10 @@ export async function retryPaypalWebhookDeadLetters({
   const resolved = [];
   const stillPending = [];
   const newlyStuck = [];
+  async function markStuck(key, reason) {
+    await store.markStuck(key, reason);
+    newlyStuck.push({ dead_letter_key: key, reason });
+  }
   let retried = 0;
 
   for (const row of pendingRows) {
@@ -199,13 +203,11 @@ export async function retryPaypalWebhookDeadLetters({
     let attempts = Number(row.attempts ?? 0);
     const createdMs = row.created_at ? new Date(row.created_at).getTime() : NaN;
     if (Number.isFinite(createdMs) && nowMs - createdMs >= maxAgeMs) {
-      await store.markStuck(key, 'MAX_AGE');
-      newlyStuck.push({ dead_letter_key: key, reason: 'MAX_AGE' });
+      await markStuck(key, 'MAX_AGE');
       continue;
     }
     if (attempts >= maxAttempts) {
-      await store.markStuck(key, 'MAX_ATTEMPTS');
-      newlyStuck.push({ dead_letter_key: key, reason: 'MAX_ATTEMPTS' });
+      await markStuck(key, 'MAX_ATTEMPTS');
       continue;
     }
     if (retried >= retryLimit) {
@@ -249,8 +251,7 @@ export async function retryPaypalWebhookDeadLetters({
     if (!failure) failure = { reason: result?.reason ?? 'UNKNOWN', error: result?.error ?? null };
     attempts = await store.attemptCount(key).catch(() => attempts + 1);
     if (attempts >= maxAttempts) {
-      await store.markStuck(key, 'MAX_ATTEMPTS');
-      newlyStuck.push({ dead_letter_key: key, reason: 'MAX_ATTEMPTS' });
+      await markStuck(key, 'MAX_ATTEMPTS');
     } else {
       stillPending.push({ dead_letter_key: key, ...failure });
     }

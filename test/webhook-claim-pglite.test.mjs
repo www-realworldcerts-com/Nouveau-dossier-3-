@@ -420,7 +420,7 @@ test('the STUCK finding clears after the requeue and resolve owner actions', asy
   const before = await audit();
   assert.equal(before.findings.find((item) => item.code === 'PAYPAL_WEBHOOK_DEAD_LETTER_STUCK')?.evidence.stuck, 2);
 
-  assert.equal(await store.requeue('refund:OWNER-1'), true);
+  assert.equal((await store.requeue('refund:OWNER-1', { owner: 'alice', reason: 'fixed queue' })).ok, true);
   const afterRequeue = await audit();
   assert.equal(
     afterRequeue.findings.find((item) => item.code === 'PAYPAL_WEBHOOK_DEAD_LETTER_STUCK')?.evidence.stuck,
@@ -428,7 +428,7 @@ test('the STUCK finding clears after the requeue and resolve owner actions', asy
     'requeue removes the row from the STUCK finding'
   );
 
-  assert.equal(await store.resolve('refund:OWNER-2', 'MANUAL_REPAIR'), true);
+  assert.equal(await store.resolve('refund:OWNER-2', 'MANUAL_REPAIR', { owner: 'alice', reason: 'manual repair' }), true);
   const afterResolve = await audit();
   assert.equal(
     afterResolve.findings.some((item) => item.code === 'PAYPAL_WEBHOOK_DEAD_LETTER_STUCK'),

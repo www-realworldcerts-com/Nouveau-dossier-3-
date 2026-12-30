@@ -161,7 +161,7 @@ jobs:
 
       - name: Apply all migrations on an empty database
         # Creates a throwaway database, runs db:migrate on it, checks every
-        # migration version and the migration 015 columns, then drops it.
+        # migration version and the stuck/requeue columns, then drops it.
         run: npm run db:check-migrations
 
   postgres-storage:

@@ -2,14 +2,81 @@
  * Durable dead letter store for failed PayPal webhook revocations.
  *
  * A revocation that fails and whose support alert also fails used to rely on a
- * PayPal webhook replay. This store keeps the full event so a retry job can
- * run the revocation again without a replay.
+ * PayPal webhook replay. This store keeps the event fields a retry needs so a
+ * retry job can run the revocation again without a replay. Other payload
+ * fields, such as buyer details, are removed before the row is saved.
  */
+import { isDeepStrictEqual } from 'node:util';
 
 function shortError(value) {
   if (value == null) return null;
   const text = String(value?.message ?? value).trim();
   return text ? text.slice(0, 300) : null;
+}
+
+function auditFields({ owner, reason } = {}) {
+  const by = String(owner ?? '').trim();
+  const why = String(reason ?? '').trim();
+  if (!by) throw new Error('Owner actions need an owner.');
+  if (!why) throw new Error('Owner actions need a reason.');
+  return { by, why };
+}
+
+function pickAmount(amount) {
+  if (!amount || typeof amount !== 'object') return undefined;
+  const out = {};
+  for (const key of ['value', 'currency_code', 'currency']) {
+    if (amount[key] !== undefined) out[key] = amount[key];
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+
+/**
+ * Keep only the webhook fields that a dead-letter retry needs. The retry runs
+ * through the normal revocation handler, which reads these fields and no
+ * others. Buyer details and free-text fields are removed.
+ */
+export function redactWebhookPayload(payload) {
+  const evt = payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {};
+  const out = {};
+  for (const key of ['id', 'event_type', 'create_time']) {
+    if (evt[key] !== undefined) out[key] = evt[key];
+  }
+  const resource = evt.resource;
+  if (!resource || typeof resource !== 'object' || Array.isArray(resource)) return out;
+  const kept = {};
+  for (const key of ['id', 'dispute_id', 'seller_transaction_id']) {
+    if (resource[key] !== undefined) kept[key] = resource[key];
+  }
+  for (const key of ['amount', 'dispute_amount']) {
+    const amount = pickAmount(resource[key]);
+    if (amount) kept[key] = amount;
+  }
+  const total = pickAmount(resource.seller_payable_breakdown?.total_refunded_amount);
+  if (total) kept.seller_payable_breakdown = { total_refunded_amount: total };
+  if (resource.dispute_outcome?.outcome_code !== undefined) {
+    kept.dispute_outcome = { outcome_code: resource.dispute_outcome.outcome_code };
+  }
+  if (Array.isArray(resource.disputed_transactions)) {
+    kept.disputed_transactions = resource.disputed_transactions.map((transaction) => {
+      const entry = {};
+      if (transaction?.seller_transaction_id !== undefined) {
+        entry.seller_transaction_id = transaction.seller_transaction_id;
+      }
+      const amount = pickAmount(transaction?.seller_amount);
+      if (amount) entry.seller_amount = amount;
+      return entry;
+    });
+  }
+  const orderId = resource.supplementary_data?.related_ids?.order_id;
+  if (orderId !== undefined) kept.supplementary_data = { related_ids: { order_id: orderId } };
+  if (Array.isArray(resource.links)) {
+    kept.links = resource.links
+      .filter((link) => link && typeof link === 'object' && link.rel !== undefined && link.href !== undefined)
+      .map((link) => ({ rel: link.rel, href: link.href }));
+  }
+  out.resource = kept;
+  return out;
 }
 
 export function postgresWebhookDeadLetterStore(pg) {
@@ -42,6 +109,8 @@ export function postgresWebhookDeadLetterStore(pg) {
                 status = 'PENDING',
                 resolved_outcome = NULL,
                 resolved_at = NULL,
+                resolved_by = NULL,
+                resolved_reason = NULL,
                 stuck_reason = NULL,
                 stuck_at = NULL,
                 updated_at = now()`,
@@ -49,7 +118,7 @@ export function postgresWebhookDeadLetterStore(pg) {
           key,
           eventId,
           String(eventType ?? 'UNKNOWN'),
-          JSON.stringify(payload ?? {}),
+          JSON.stringify(redactWebhookPayload(payload ?? {})),
           String(reason ?? 'UNKNOWN'),
           shortError(error),
           alert?.reason ? String(alert.reason) : null,
@@ -118,23 +187,29 @@ export function postgresWebhookDeadLetterStore(pg) {
       );
     },
 
-    async resolve(deadLetterKey, outcome) {
+    async resolve(deadLetterKey, outcome, audit = {}) {
+      const { by, why } = auditFields(audit);
       const result = await pg.query(
         `UPDATE paypal_webhook_dead_letters
             SET status = 'RESOLVED',
                 resolved_outcome = $2,
+                resolved_by = $3,
+                resolved_reason = $4,
                 resolved_at = now(),
                 updated_at = now()
           WHERE dead_letter_key = $1 AND status IN ('PENDING', 'STUCK')
           RETURNING dead_letter_key`,
-        [String(deadLetterKey), String(outcome ?? 'UNKNOWN')]
+        [String(deadLetterKey), String(outcome ?? 'UNKNOWN'), by, why]
       );
       return (result?.rows?.length ?? 0) > 0;
     },
 
-    async requeue(deadLetterKey) {
+    async requeue(deadLetterKey, { maxRequeues = 3, cooldownMs = 360 * 60000, ...audit } = {}) {
       // Give the row a fresh attempts and age window so the retry job will
-      // try it again after an operator fixed the cause.
+      // try it again after an operator fixed the cause. Stop repeated manual
+      // requeues with a count limit and a cooldown since the last requeue.
+      const { by, why } = auditFields(audit);
+      const key = String(deadLetterKey);
       const result = await pg.query(
         `UPDATE paypal_webhook_dead_letters
             SET status = 'PENDING',
@@ -142,12 +217,85 @@ export function postgresWebhookDeadLetterStore(pg) {
                 stuck_reason = NULL,
                 stuck_at = NULL,
                 created_at = now(),
-                updated_at = now()
+                updated_at = now(),
+                requeue_count = requeue_count + 1,
+                requeued_at = now(),
+                requeued_by = $4,
+                requeue_reason = $5
           WHERE dead_letter_key = $1 AND status = 'STUCK'
-          RETURNING dead_letter_key`,
-        [String(deadLetterKey)]
+            AND requeue_count < $2
+            AND (requeued_at IS NULL OR requeued_at <= now() - ($3::double precision * interval '1 millisecond'))
+          RETURNING requeue_count`,
+        [key, maxRequeues, cooldownMs, by, why]
       );
-      return (result?.rows?.length ?? 0) > 0;
+      if (result?.rows?.length > 0) {
+        return { ok: true, requeueCount: Number(result.rows[0].requeue_count) };
+      }
+      const row = (await pg.query(
+        `SELECT status, requeue_count,
+                CASE WHEN requeued_at IS NULL THEN 0 ELSE
+                  GREATEST(CEIL(EXTRACT(EPOCH FROM
+                    (requeued_at + ($2::double precision * interval '1 millisecond') - now()))), 0)::int
+                END AS cooldown_left_seconds
+           FROM paypal_webhook_dead_letters
+          WHERE dead_letter_key = $1`,
+        [key, cooldownMs]
+      ))?.rows?.[0];
+      if (!row || row.status !== 'STUCK') return { ok: false, reason: 'NOT_STUCK' };
+      const requeueCount = Number(row.requeue_count ?? 0);
+      if (requeueCount >= maxRequeues) {
+        return { ok: false, reason: 'MAX_REQUEUES', requeueCount, maxRequeues };
+      }
+      const cooldownSeconds = Number(row.cooldown_left_seconds ?? 0);
+      if (cooldownSeconds > 0) return { ok: false, reason: 'COOLDOWN', requeueCount, cooldownSeconds };
+      return { ok: false, reason: 'NOT_STUCK' };
+    },
+
+    /**
+     * Remove old RESOLVED rows and redact payloads to the fields a retry
+     * needs. RESOLVED rows no longer need a payload, so it becomes empty.
+     */
+    async cleanup({ retentionDays = 90, batchSize = 500 } = {}) {
+      const days = Number.isFinite(Number(retentionDays)) && Number(retentionDays) > 0
+        ? Number(retentionDays)
+        : 90;
+      const deleted = (await pg.query(
+        `DELETE FROM paypal_webhook_dead_letters
+          WHERE status = 'RESOLVED'
+            AND resolved_at IS NOT NULL
+            AND resolved_at < now() - ($1::double precision * interval '1 day')
+          RETURNING dead_letter_key`,
+        [days]
+      ))?.rows ?? [];
+      let redacted = 0;
+      let after = '';
+      for (;;) {
+        const rows = (await pg.query(
+          `SELECT dead_letter_key, status, payload
+             FROM paypal_webhook_dead_letters
+            WHERE dead_letter_key > $1
+            ORDER BY dead_letter_key
+            LIMIT $2`,
+          [after, batchSize]
+        ))?.rows ?? [];
+        if (!rows.length) break;
+        for (const row of rows) {
+          const next = row.status === 'RESOLVED' ? {} : redactWebhookPayload(row.payload);
+          if (!isDeepStrictEqual(next, row.payload)) {
+            await pg.query(
+              `UPDATE paypal_webhook_dead_letters
+                  SET payload = $2::jsonb,
+                      updated_at = now()
+                WHERE dead_letter_key = $1`,
+              [row.dead_letter_key, JSON.stringify(next)]
+            );
+            redacted += 1;
+          }
+          after = row.dead_letter_key;
+        }
+        if (rows.length < batchSize) break;
+      }
+      return { deleted: deleted.length, redacted, retention_days: days };
     },
 
     async noteFailure(deadLetterKey, { reason, error = null } = {}) {

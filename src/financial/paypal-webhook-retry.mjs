@@ -11,6 +11,9 @@ const SETTLED_REASONS = new Set(['REVOKED', 'PARTIAL_REFUND']);
 
 export const DEAD_LETTER_MAX_ATTEMPTS = 10;
 export const DEAD_LETTER_MAX_AGE_HOURS = 24;
+export const DEAD_LETTER_MAX_REQUEUES = 3;
+export const DEAD_LETTER_REQUEUE_COOLDOWN_MINUTES = 360;
+export const DEAD_LETTER_RETENTION_DAYS = 90;
 const MIGRATE_HINT = 'Run npm run db:migrate first.';
 
 export async function assertDeadLetterSchema(pg) {
@@ -26,11 +29,26 @@ export async function assertDeadLetterSchema(pg) {
       `015_paypal_webhook_dead_letters_stuck: table paypal_webhook_dead_letters is missing. ${MIGRATE_HINT}`
     );
   }
-  const missing = ['stuck_reason', 'stuck_at'].filter((column) => !found.has(column));
-  if (missing.length > 0) {
+  const missingStuck = ['stuck_reason', 'stuck_at'].filter((column) => !found.has(column));
+  if (missingStuck.length > 0) {
     throw new Error(
       'Dead letter retry needs migration 015_paypal_webhook_dead_letters_stuck: ' +
-      `paypal_webhook_dead_letters is missing ${missing.join(', ')}. ${MIGRATE_HINT}`
+      `paypal_webhook_dead_letters is missing ${missingStuck.join(', ')}. ${MIGRATE_HINT}`
+    );
+  }
+  const missingRequeue = ['requeue_count', 'requeued_at'].filter((column) => !found.has(column));
+  if (missingRequeue.length > 0) {
+    throw new Error(
+      'Dead letter retry needs migration 016_paypal_webhook_dead_letters_requeue_limit: ' +
+      `paypal_webhook_dead_letters is missing ${missingRequeue.join(', ')}. ${MIGRATE_HINT}`
+    );
+  }
+  const missingAudit = ['requeued_by', 'requeue_reason', 'resolved_by', 'resolved_reason']
+    .filter((column) => !found.has(column));
+  if (missingAudit.length > 0) {
+    throw new Error(
+      'Dead letter retry needs migration 018_paypal_webhook_dead_letters_audit: ' +
+      `paypal_webhook_dead_letters is missing ${missingAudit.join(', ')}. ${MIGRATE_HINT}`
     );
   }
 }
@@ -43,6 +61,22 @@ function positiveInt(value, fallback) {
 function positiveNumber(value, fallback) {
   const n = Number(value);
   return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
+function nonNegativeNumber(value, fallback) {
+  const n = Number(value);
+  return Number.isFinite(n) && n >= 0 ? n : fallback;
+}
+
+export function requeuePolicy(env = process.env) {
+  return {
+    maxRequeues: positiveInt(env.PAYPAL_WEBHOOK_DEAD_LETTER_MAX_REQUEUES, DEAD_LETTER_MAX_REQUEUES),
+    cooldownMs:
+      nonNegativeNumber(
+        env.PAYPAL_WEBHOOK_DEAD_LETTER_REQUEUE_COOLDOWN_MINUTES,
+        DEAD_LETTER_REQUEUE_COOLDOWN_MINUTES
+      ) * 60000
+  };
 }
 
 function isSettled(result) {
@@ -110,7 +144,10 @@ export async function retryPaypalWebhookDeadLetters({
     }
 
     if (result && isSettled(result)) {
-      await store.resolve(key, result.reason);
+      await store.resolve(key, result.reason, {
+        owner: 'paypal-webhook-retry',
+        reason: `automatic retry: ${result.reason}`
+      });
       resolved.push({
         dead_letter_key: key,
         reason: result.reason,
@@ -137,6 +174,19 @@ export async function retryPaypalWebhookDeadLetters({
     // The retry work still ran; the next audit will report the stale run time.
     process.stderr.write(`paypal-webhook-retry: could not record last run: ${error?.message ?? error}\n`);
   }
+  const retentionDays = positiveNumber(env.PAYPAL_WEBHOOK_DEAD_LETTER_RETENTION_DAYS, DEAD_LETTER_RETENTION_DAYS);
+  let cleanup = null;
+  try {
+    cleanup = await store.cleanup({ retentionDays });
+  } catch (error) {
+    cleanup = {
+      deleted: 0,
+      redacted: 0,
+      retention_days: retentionDays,
+      error: String(error?.message ?? error).slice(0, 200)
+    };
+    process.stderr.write(`paypal-webhook-retry: dead letter cleanup failed: ${error?.message ?? error}\n`);
+  }
   return {
     at: new Date(now).toISOString(),
     pending: before.pending,
@@ -147,7 +197,9 @@ export async function retryPaypalWebhookDeadLetters({
     stuck_total: after.stuck,
     limits: {
       max_attempts: maxAttempts,
-      max_age_hours: maxAgeHours
-    }
+      max_age_hours: maxAgeHours,
+      retention_days: retentionDays
+    },
+    cleanup
   };
 }

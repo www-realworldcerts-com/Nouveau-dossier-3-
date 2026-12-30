@@ -59,10 +59,10 @@ const env = { ...process.env };
 const repoRoot = fileURLToPath(new URL('..', import.meta.url));
 const retryCli = fileURLToPath(new URL('../scripts/retry-paypal-webhook-dead-letters.mjs', import.meta.url));
 
-function runRetryCli(args) {
+function runRetryCli(args, extraEnv = {}) {
   return spawnSync(process.execPath, [retryCli, ...args], {
     cwd: repoRoot,
-    env: { ...process.env, DATABASE_URL: process.env.DATABASE_URL },
+    env: { ...process.env, DATABASE_URL: process.env.DATABASE_URL, ...extraEnv },
     encoding: 'utf8'
   });
 }
@@ -178,10 +178,13 @@ for (const mode of useRealPostgres ? ['real-postgres'] : ['pglite']) {
       "SELECT value FROM silent_failure_baseline WHERE name = 'paypal_webhook_dead_letter_retry'"
     )).rows[0];
     assert.equal(run.value.at, report.at, 'the retry run time is recorded');
+    assert.equal(report.cleanup.retention_days, 90, 'the retry run also cleans the table');
     const resolved = (await db.query(
-      "SELECT status, resolved_outcome FROM paypal_webhook_dead_letters WHERE dead_letter_key = 'refund:REF-DLQ-1'"
+      "SELECT status, resolved_outcome, resolved_by, resolved_reason FROM paypal_webhook_dead_letters WHERE dead_letter_key = 'refund:REF-DLQ-1'"
     )).rows[0];
     assert.equal(resolved.status, 'RESOLVED');
+    assert.equal(resolved.resolved_by, 'paypal-webhook-retry');
+    assert.equal(resolved.resolved_reason, 'automatic retry: REVOKED');
     assert.equal(resolved.resolved_outcome, 'REVOKED');
     const order = (await db.query(
       "SELECT status FROM fulfillment_queue WHERE order_id = 'ORDER-DLQ-1'"
@@ -383,14 +386,19 @@ for (const mode of useRealPostgres ? ['real-postgres'] : ['pglite']) {
     )).rows[0];
     assert.equal(stuck6.status, 'STUCK');
 
-    assert.equal(await store.requeue('refund:REF-DLQ-6'), true);
+    const audit = { owner: 'alice', reason: 'queue fixed' };
+    const firstRequeue = await store.requeue('refund:REF-DLQ-6', audit);
+    assert.equal(firstRequeue.ok, true);
+    assert.equal(firstRequeue.requeueCount, 1);
     const requeued = (await db.query(
-      "SELECT status, attempts, stuck_reason, stuck_at FROM paypal_webhook_dead_letters WHERE dead_letter_key = 'refund:REF-DLQ-6'"
+      "SELECT status, attempts, stuck_reason, stuck_at, requeued_by, requeue_reason FROM paypal_webhook_dead_letters WHERE dead_letter_key = 'refund:REF-DLQ-6'"
     )).rows[0];
     assert.equal(requeued.status, 'PENDING');
     assert.equal(requeued.attempts, 0);
     assert.equal(requeued.stuck_reason, null);
     assert.equal(requeued.stuck_at, null);
+    assert.equal(requeued.requeued_by, 'alice');
+    assert.equal(requeued.requeue_reason, 'queue fixed');
 
     failQueue = false;
     const report = await retryPaypalWebhookDeadLetters({
@@ -406,15 +414,19 @@ for (const mode of useRealPostgres ? ['real-postgres'] : ['pglite']) {
     assert.equal((await db.query(
       "SELECT status FROM fulfillment_queue WHERE order_id = 'ORDER-DLQ-6'"
     )).rows[0].status, 'REFUNDED');
-    assert.equal(await store.requeue('refund:REF-DLQ-6'), false, 'only a STUCK row can be requeued');
+    assert.equal((await store.requeue('refund:REF-DLQ-6', audit)).reason, 'NOT_STUCK', 'only a STUCK row can be requeued');
 
-    assert.equal(await store.resolve('refund:REF-DLQ-7', 'MANUAL_REPAIR'), true);
+    assert.equal(await store.resolve('refund:REF-DLQ-7', 'MANUAL_REPAIR', { owner: 'bob', reason: 'repaired by hand' }), true);
     const resolved7 = (await db.query(
-      "SELECT status, resolved_outcome FROM paypal_webhook_dead_letters WHERE dead_letter_key = 'refund:REF-DLQ-7'"
+      "SELECT status, resolved_outcome, resolved_by, resolved_reason FROM paypal_webhook_dead_letters WHERE dead_letter_key = 'refund:REF-DLQ-7'"
     )).rows[0];
     assert.equal(resolved7.status, 'RESOLVED');
     assert.equal(resolved7.resolved_outcome, 'MANUAL_REPAIR');
-    assert.equal(await store.resolve('refund:REF-DLQ-7', 'MANUAL_REPAIR'), false, 'a resolved row cannot be resolved twice');
+    assert.equal(resolved7.resolved_by, 'bob');
+    assert.equal(resolved7.resolved_reason, 'repaired by hand');
+    assert.equal(await store.resolve('refund:REF-DLQ-7', 'MANUAL_REPAIR', audit), false, 'a resolved row cannot be resolved twice');
+    await assert.rejects(() => store.resolve('refund:REF-DLQ-7', 'MANUAL_REPAIR'), /need an owner/);
+    await assert.rejects(() => store.requeue('refund:REF-DLQ-7', { owner: 'alice' }), /need a reason/);
   });
 
   const cliSkip = useRealPostgres ? false : 'the retry command runs in its own process and needs a real Postgres server';
@@ -435,52 +447,66 @@ for (const mode of useRealPostgres ? ['real-postgres'] : ['pglite']) {
       );
     }
 
-    const requeueText = runRetryCli(['--requeue', 'refund:REF-CLI-1']);
+    const auditArgs = ['--owner', 'alice', '--reason', 'checked the queue'];
+    const requeueText = runRetryCli(['--requeue', 'refund:REF-CLI-1', ...auditArgs]);
     assert.equal(requeueText.status, 0, requeueText.stderr);
     assert.equal(requeueText.stderr, '');
     assert.equal(
       requeueText.stdout.trim(),
-      'REQUEUED refund:REF-CLI-1 (status PENDING; the next retry run will try it).'
+      'REQUEUED refund:REF-CLI-1 by alice (status PENDING; the next retry run will try it). Reason: checked the queue'
     );
     const requeued = (await db.query(
-      "SELECT status, attempts, stuck_reason, stuck_at FROM paypal_webhook_dead_letters WHERE dead_letter_key = 'refund:REF-CLI-1'"
+      "SELECT status, attempts, stuck_reason, stuck_at, requeued_by, requeue_reason FROM paypal_webhook_dead_letters WHERE dead_letter_key = 'refund:REF-CLI-1'"
     )).rows[0];
     assert.equal(requeued.status, 'PENDING');
     assert.equal(requeued.attempts, 0);
     assert.equal(requeued.stuck_reason, null);
     assert.equal(requeued.stuck_at, null);
+    assert.equal(requeued.requeued_by, 'alice');
+    assert.equal(requeued.requeue_reason, 'checked the queue');
 
-    const resolveText = runRetryCli(['--resolve', 'refund:REF-CLI-2']);
+    const resolveText = runRetryCli(['--resolve', 'refund:REF-CLI-2', ...auditArgs]);
     assert.equal(resolveText.status, 0, resolveText.stderr);
     assert.equal(resolveText.stderr, '');
-    assert.equal(resolveText.stdout.trim(), 'RESOLVED refund:REF-CLI-2 (outcome MANUAL_REPAIR).');
-    assert.equal((await db.query(
-      "SELECT status, resolved_outcome FROM paypal_webhook_dead_letters WHERE dead_letter_key = 'refund:REF-CLI-2'"
-    )).rows[0].status, 'RESOLVED');
+    assert.equal(
+      resolveText.stdout.trim(),
+      'RESOLVED refund:REF-CLI-2 by alice (outcome MANUAL_REPAIR). Reason: checked the queue'
+    );
+    const resolvedRow = (await db.query(
+      "SELECT status, resolved_outcome, resolved_by, resolved_reason FROM paypal_webhook_dead_letters WHERE dead_letter_key = 'refund:REF-CLI-2'"
+    )).rows[0];
+    assert.equal(resolvedRow.status, 'RESOLVED');
+    assert.equal(resolvedRow.resolved_by, 'alice');
+    assert.equal(resolvedRow.resolved_reason, 'checked the queue');
 
-    const requeueJson = runRetryCli(['--requeue', 'refund:REF-CLI-3', '--json']);
+    const requeueJson = runRetryCli(['--requeue', 'refund:REF-CLI-3', '--json', ...auditArgs]);
     assert.equal(requeueJson.status, 0, requeueJson.stderr);
     assert.equal(requeueJson.stderr, '');
     assert.deepEqual(JSON.parse(requeueJson.stdout), {
       action: 'REQUEUED',
       dead_letter_key: 'refund:REF-CLI-3',
-      status: 'PENDING'
+      status: 'PENDING',
+      requeue_count: 1,
+      owner: 'alice',
+      reason: 'checked the queue'
     });
 
-    const resolveJson = runRetryCli(['--resolve', 'refund:REF-CLI-4', '--outcome', 'REVOKED', '--json']);
+    const resolveJson = runRetryCli(['--resolve', 'refund:REF-CLI-4', '--outcome', 'REVOKED', '--json', ...auditArgs]);
     assert.equal(resolveJson.status, 0, resolveJson.stderr);
     assert.equal(resolveJson.stderr, '');
     assert.deepEqual(JSON.parse(resolveJson.stdout), {
       action: 'RESOLVED',
       dead_letter_key: 'refund:REF-CLI-4',
       status: 'RESOLVED',
-      outcome: 'REVOKED'
+      outcome: 'REVOKED',
+      owner: 'alice',
+      reason: 'checked the queue'
     });
     assert.equal((await db.query(
       "SELECT resolved_outcome FROM paypal_webhook_dead_letters WHERE dead_letter_key = 'refund:REF-CLI-4'"
     )).rows[0].resolved_outcome, 'REVOKED');
 
-    const notStuck = runRetryCli(['--requeue', 'refund:REF-CLI-1']);
+    const notStuck = runRetryCli(['--requeue', 'refund:REF-CLI-1', ...auditArgs]);
     assert.equal(notStuck.status, 1);
     assert.equal(notStuck.stdout, '');
     assert.equal(
@@ -488,7 +514,7 @@ for (const mode of useRealPostgres ? ['real-postgres'] : ['pglite']) {
       'retry-paypal-webhook-dead-letters: No STUCK dead letter found for refund:REF-CLI-1.'
     );
 
-    const alreadyResolved = runRetryCli(['--resolve', 'refund:REF-CLI-2']);
+    const alreadyResolved = runRetryCli(['--resolve', 'refund:REF-CLI-2', ...auditArgs]);
     assert.equal(alreadyResolved.status, 1);
     assert.equal(alreadyResolved.stdout, '');
     assert.equal(
@@ -503,6 +529,165 @@ for (const mode of useRealPostgres ? ['real-postgres'] : ['pglite']) {
     const missingKey = runRetryCli(['--requeue']);
     assert.equal(missingKey.status, 1);
     assert.equal(missingKey.stderr.trim(), 'retry-paypal-webhook-dead-letters: --requeue and --resolve need a dead_letter_key.');
+
+    const missingOwner = runRetryCli(['--requeue', 'refund:REF-CLI-3', '--reason', 'why']);
+    assert.equal(missingOwner.status, 1);
+    assert.equal(missingOwner.stderr.trim(), 'retry-paypal-webhook-dead-letters: --requeue and --resolve need --owner <name>.');
+
+    const missingReason = runRetryCli(['--requeue', 'refund:REF-CLI-3', '--owner', 'alice']);
+    assert.equal(missingReason.status, 1);
+    assert.equal(missingReason.stderr.trim(), 'retry-paypal-webhook-dead-letters: --requeue and --resolve need --reason <text>.');
+
+    await db.query(
+      "UPDATE paypal_webhook_dead_letters SET status = 'STUCK', stuck_reason = 'MAX_ATTEMPTS', stuck_at = now() WHERE dead_letter_key = 'refund:REF-CLI-3'"
+    );
+    const cooling = runRetryCli(['--requeue', 'refund:REF-CLI-3', ...auditArgs]);
+    assert.equal(cooling.status, 1);
+    assert.equal(cooling.stdout, '');
+    assert.match(cooling.stderr.trim(), /refund:REF-CLI-3 is in cooldown for \d+ more minute\(s\)/);
+
+    const capped = runRetryCli(['--requeue', 'refund:REF-CLI-3', ...auditArgs], {
+      PAYPAL_WEBHOOK_DEAD_LETTER_MAX_REQUEUES: '1'
+    });
+    assert.equal(capped.status, 1);
+    assert.equal(capped.stdout, '');
+    assert.match(capped.stderr.trim(), /refund:REF-CLI-3 reached the requeue limit \(1\)/);
+  });
+
+  test(`[${mode}] repeated requeues stop at the limit and respect the cooldown`, async () => {
+    const store = postgresWebhookDeadLetterStore(db);
+    const key = 'refund:REF-REQUEUE-LIMIT';
+    await db.query('DELETE FROM paypal_webhook_dead_letters WHERE dead_letter_key = $1', [key]);
+    await db.query(
+      `INSERT INTO paypal_webhook_dead_letters
+         (dead_letter_key, event_id, event_type, payload, failure_reason, attempts, status, stuck_reason, stuck_at)
+       VALUES ($1, 'WH-RL', 'PAYMENT.CAPTURE.REFUNDED', '{}'::jsonb, 'QUEUE_WRITE_FAILED', 10, 'STUCK', 'MAX_ATTEMPTS', now())`,
+      [key]
+    );
+    const policy = { maxRequeues: 2, cooldownMs: 60 * 60000 };
+    const markStuck = () => db.query(
+      "UPDATE paypal_webhook_dead_letters SET status = 'STUCK', stuck_reason = 'MAX_ATTEMPTS', stuck_at = now() WHERE dead_letter_key = $1",
+      [key]
+    );
+    const ageRequeue = () => db.query(
+      "UPDATE paypal_webhook_dead_letters SET requeued_at = now() - interval '2 hours' WHERE dead_letter_key = $1",
+      [key]
+    );
+
+    const audit = { owner: 'alice', reason: 'retry after queue fix' };
+    const first = await store.requeue(key, { ...policy, ...audit });
+    assert.equal(first.ok, true);
+    assert.equal(first.requeueCount, 1);
+
+    await markStuck();
+    const cooling = await store.requeue(key, { ...policy, ...audit });
+    assert.equal(cooling.ok, false);
+    assert.equal(cooling.reason, 'COOLDOWN');
+    assert.ok(cooling.cooldownSeconds > 0, 'cooldown reports time left');
+
+    await ageRequeue();
+    const second = await store.requeue(key, { ...policy, ...audit });
+    assert.equal(second.ok, true);
+    assert.equal(second.requeueCount, 2);
+
+    await markStuck();
+    await ageRequeue();
+    const capped = await store.requeue(key, { ...policy, ...audit });
+    assert.equal(capped.ok, false);
+    assert.equal(capped.reason, 'MAX_REQUEUES');
+    assert.equal(capped.requeueCount, 2);
+    const row = (await db.query(
+      'SELECT status, requeue_count FROM paypal_webhook_dead_letters WHERE dead_letter_key = $1',
+      [key]
+    )).rows[0];
+    assert.equal(row.status, 'STUCK');
+    assert.equal(row.requeue_count, 2);
+  });
+
+  test(`[${mode}] the dead letter row keeps retry fields and drops other payload fields`, async () => {
+    await insertQueueRow('ORDER-DLQ-REDACT', 'CAP-DLQ-REDACT');
+    const client = queuedPool({ failQueueWrites: () => true });
+    const event = refundEvent({ eventId: 'WH-DLQ-REDACT', refundId: 'REF-DLQ-REDACT', captureId: 'CAP-DLQ-REDACT' });
+    event.payer = { email_address: 'buyer@example.com' };
+    event.summary = 'private summary';
+    event.resource.description = 'Course purchase';
+    event.resource.custom_id = 'ORDER-DLQ-REDACT';
+    event.resource.supplementary_data = {
+      related_ids: { order_id: 'ORDER-DLQ-REDACT' },
+      extra: 'drop me'
+    };
+    const first = await processPayPalRevocationEvent(event, {
+      env,
+      client,
+      fetchImpl: emailFetch(500),
+      now: new Date('2026-12-27T10:00:00.000Z')
+    });
+    assert.equal(first.dead_letter_key, 'refund:REF-DLQ-REDACT');
+    const saved = (await db.query(
+      "SELECT payload FROM paypal_webhook_dead_letters WHERE dead_letter_key = 'refund:REF-DLQ-REDACT'"
+    )).rows[0];
+    assert.equal(saved.payload.id, 'WH-DLQ-REDACT');
+    assert.equal(saved.payload.resource.id, 'REF-DLQ-REDACT');
+    assert.equal(saved.payload.resource.amount.value, '19.00');
+    assert.ok(saved.payload.resource.links.some((link) => link.rel === 'up'));
+    assert.equal(saved.payload.resource.supplementary_data.related_ids.order_id, 'ORDER-DLQ-REDACT');
+    assert.equal(saved.payload.payer, undefined);
+    assert.equal(saved.payload.summary, undefined);
+    assert.equal(saved.payload.resource.description, undefined);
+    assert.equal(saved.payload.resource.custom_id, undefined);
+    assert.equal(saved.payload.resource.supplementary_data.extra, undefined);
+  });
+
+  test(`[${mode}] cleanup removes old RESOLVED rows and redacts stored payloads`, async () => {
+    const store = postgresWebhookDeadLetterStore(db);
+    const oldKey = 'refund:REF-RET-OLD';
+    const newKey = 'refund:REF-RET-NEW';
+    const stuckKey = 'refund:REF-RET-STUCK';
+    await db.query('DELETE FROM paypal_webhook_dead_letters WHERE dead_letter_key = ANY($1::text[])', [[oldKey, newKey, stuckKey]]);
+    const payload = {
+      id: 'WH-RET',
+      event_type: 'PAYMENT.CAPTURE.REFUNDED',
+      payer: { email_address: 'buyer@example.com' },
+      resource: {
+        id: 'REF-RET',
+        amount: { value: '19.00', currency_code: 'USD' },
+        description: 'private description',
+        links: [{ rel: 'up', href: 'https://api.paypal.com/v2/payments/captures/CAP-RET' }]
+      }
+    };
+    await db.query(
+      `INSERT INTO paypal_webhook_dead_letters
+         (dead_letter_key, event_id, event_type, payload, failure_reason, attempts, status, resolved_outcome, resolved_at)
+       VALUES ($1, 'WH-RET-OLD', 'PAYMENT.CAPTURE.REFUNDED', $4::jsonb, 'REVOKED', 1, 'RESOLVED', 'REVOKED', now() - interval '91 days'),
+              ($2, 'WH-RET-NEW', 'PAYMENT.CAPTURE.REFUNDED', $4::jsonb, 'REVOKED', 1, 'RESOLVED', 'REVOKED', now()),
+              ($3, 'WH-RET-STUCK', 'PAYMENT.CAPTURE.REFUNDED', $4::jsonb, 'QUEUE_WRITE_FAILED', 10, 'STUCK', NULL, NULL)`,
+      [oldKey, newKey, stuckKey, JSON.stringify(payload)]
+    );
+    await db.query(
+      "UPDATE paypal_webhook_dead_letters SET stuck_reason = 'MAX_ATTEMPTS', stuck_at = now() WHERE dead_letter_key = $1",
+      [stuckKey]
+    );
+
+    const result = await store.cleanup({ retentionDays: 90 });
+    assert.equal(result.retention_days, 90);
+    assert.ok(result.deleted >= 1);
+    assert.ok(result.redacted >= 2);
+    const rows = (await db.query(
+      'SELECT dead_letter_key, payload FROM paypal_webhook_dead_letters WHERE dead_letter_key = ANY($1::text[])',
+      [[oldKey, newKey, stuckKey]]
+    )).rows;
+    assert.deepEqual(rows.map((row) => row.dead_letter_key).sort(), [newKey, stuckKey].sort());
+    const newRow = rows.find((row) => row.dead_letter_key === newKey);
+    assert.deepEqual(newRow.payload, {}, 'a resolved row keeps no payload');
+    const stuckRow = rows.find((row) => row.dead_letter_key === stuckKey);
+    assert.equal(stuckRow.payload.payer, undefined);
+    assert.equal(stuckRow.payload.resource.description, undefined);
+    assert.equal(stuckRow.payload.resource.id, 'REF-RET');
+    assert.ok(stuckRow.payload.resource.links.some((link) => link.rel === 'up'));
+
+    const again = await store.cleanup({ retentionDays: 90 });
+    assert.equal(again.deleted, 0);
+    assert.equal(again.redacted, 0, 'cleanup is idempotent');
   });
 }
 
@@ -535,7 +720,8 @@ test('the retry command owner actions fail clearly when migration 015 is missing
     '015_paypal_webhook_dead_letters_stuck: paypal_webhook_dead_letters is missing ' +
     'stuck_reason, stuck_at. Run npm run db:migrate first.';
   try {
-    for (const args of [['--requeue', 'refund:REF-015'], ['--resolve', 'refund:REF-015']]) {
+    const auditArgs = ['--owner', 'alice', '--reason', 'checked the queue'];
+    for (const args of [['--requeue', 'refund:REF-015', ...auditArgs], ['--resolve', 'refund:REF-015', ...auditArgs]]) {
       const result = spawnSync(process.execPath, [retryCli, ...args], {
         cwd: repoRoot,
         env: { ...process.env, DATABASE_URL: targetUrl.toString() },
@@ -561,6 +747,21 @@ test('the retry job fails clearly when the dead-letter migrations are missing', 
     {
       migrations: ['012_paypal_webhook_dead_letters.up.sql'],
       expected: /migration 015_paypal_webhook_dead_letters_stuck: paypal_webhook_dead_letters is missing stuck_reason, stuck_at/
+    },
+    {
+      migrations: [
+        '012_paypal_webhook_dead_letters.up.sql',
+        '015_paypal_webhook_dead_letters_stuck.up.sql'
+      ],
+      expected: /migration 016_paypal_webhook_dead_letters_requeue_limit: paypal_webhook_dead_letters is missing requeue_count, requeued_at/
+    },
+    {
+      migrations: [
+        '012_paypal_webhook_dead_letters.up.sql',
+        '015_paypal_webhook_dead_letters_stuck.up.sql',
+        '016_paypal_webhook_dead_letters_requeue_limit.up.sql'
+      ],
+      expected: /migration 018_paypal_webhook_dead_letters_audit: paypal_webhook_dead_letters is missing requeued_by, requeue_reason, resolved_by, resolved_reason/
     }
   ];
   for (const { migrations, expected } of cases) {

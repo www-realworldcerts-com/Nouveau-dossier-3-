@@ -3,7 +3,7 @@ import '../src/load-env.mjs';
 
 import { getPostgresClient } from '../src/data/postgres-store.mjs';
 import { postgresWebhookDeadLetterStore } from '../src/financial/paypal-webhook-dead-letter.mjs';
-import { assertDeadLetterSchema, retryPaypalWebhookDeadLetters } from '../src/financial/paypal-webhook-retry.mjs';
+import { assertDeadLetterSchema, requeuePolicy, retryPaypalWebhookDeadLetters } from '../src/financial/paypal-webhook-retry.mjs';
 
 /**
  * Retry PayPal webhook revocations that failed and whose support alert also
@@ -38,16 +38,22 @@ Options:
   --requeue <key>     Return a STUCK row to PENDING with a fresh retry window
   --resolve <key>     Mark a PENDING or STUCK row RESOLVED after a manual fix
   --outcome <text>    Outcome recorded by --resolve (default MANUAL_REPAIR)
+  --owner <name>      Who runs the requeue or resolve (required)
+  --reason <text>     Why the requeue or resolve is needed (required)
   --json              Machine-readable report
   --help              This help
 
 Examples:
-  npm run webhooks:retry-dead-letters -- --requeue refund:REF-1
-  npm run webhooks:retry-dead-letters -- --resolve refund:REF-1 --outcome REVOKED
+  npm run webhooks:retry-dead-letters -- --requeue refund:REF-1 --owner alice --reason "fixed queue write"
+  npm run webhooks:retry-dead-letters -- --resolve refund:REF-1 --outcome REVOKED --owner alice --reason "order repaired"
 
 Env:
   PAYPAL_WEBHOOK_DEAD_LETTER_MAX_ATTEMPTS   Attempts before a row is STUCK (default 10)
   PAYPAL_WEBHOOK_DEAD_LETTER_MAX_AGE_HOURS  Hours before a row is STUCK (default 24)
+  PAYPAL_WEBHOOK_DEAD_LETTER_MAX_REQUEUES   Manual requeues allowed per row (default 3)
+  PAYPAL_WEBHOOK_DEAD_LETTER_REQUEUE_COOLDOWN_MINUTES
+                                            Minutes between manual requeues (default 360)
+  PAYPAL_WEBHOOK_DEAD_LETTER_RETENTION_DAYS Days to keep RESOLVED rows (default 90)
 
 Exit codes: 0 no pending or stuck events remain, 1 some events are still
 pending or stuck, or Postgres is unavailable. Re-running is safe: the normal
@@ -60,6 +66,10 @@ async function ownerAction(flags) {
   if (wantRequeue && wantResolve) throw new Error('Use either --requeue or --resolve, not both.');
   const key = String(wantRequeue ? flags.requeue : flags.resolve).trim();
   if (!key || key === 'true') throw new Error('--requeue and --resolve need a dead_letter_key.');
+  const owner = flags.owner === true ? '' : String(flags.owner ?? '').trim();
+  if (!owner) throw new Error('--requeue and --resolve need --owner <name>.');
+  const reason = flags.reason === true ? '' : String(flags.reason ?? '').trim();
+  if (!reason) throw new Error('--requeue and --resolve need --reason <text>.');
   const pg = await getPostgresClient();
   if (!pg) throw new Error('Dead letter owner actions need Postgres: set DATABASE_URL.');
   try {
@@ -67,14 +77,39 @@ async function ownerAction(flags) {
     const store = postgresWebhookDeadLetterStore(pg);
 
     if (wantRequeue) {
-      if (!(await store.requeue(key))) throw new Error(`No STUCK dead letter found for ${key}.`);
-      return { action: 'REQUEUED', dead_letter_key: key, status: 'PENDING' };
+      const requeued = await store.requeue(key, { ...requeuePolicy(), owner, reason });
+      if (!requeued.ok) {
+        if (requeued.reason === 'MAX_REQUEUES') {
+          throw new Error(
+            `${key} reached the requeue limit (${requeued.maxRequeues}). ` +
+            'Mark it RESOLVED with --resolve or raise PAYPAL_WEBHOOK_DEAD_LETTER_MAX_REQUEUES.'
+          );
+        }
+        if (requeued.reason === 'COOLDOWN') {
+          const minutes = Math.max(1, Math.ceil(requeued.cooldownSeconds / 60));
+          throw new Error(
+            `Requeue for ${key} is in cooldown for ${minutes} more minute(s). ` +
+            'Wait, or mark it RESOLVED with --resolve.'
+          );
+        }
+        throw new Error(`No STUCK dead letter found for ${key}.`);
+      }
+      return {
+        action: 'REQUEUED',
+        dead_letter_key: key,
+        status: 'PENDING',
+        requeue_count: requeued.requeueCount,
+        owner,
+        reason
+      };
     }
     const outcome = flags.outcome === undefined || flags.outcome === true
       ? 'MANUAL_REPAIR'
       : (String(flags.outcome).trim() || 'MANUAL_REPAIR');
-    if (!(await store.resolve(key, outcome))) throw new Error(`No PENDING or STUCK dead letter found for ${key}.`);
-    return { action: 'RESOLVED', dead_letter_key: key, status: 'RESOLVED', outcome };
+    if (!(await store.resolve(key, outcome, { owner, reason }))) {
+      throw new Error(`No PENDING or STUCK dead letter found for ${key}.`);
+    }
+    return { action: 'RESOLVED', dead_letter_key: key, status: 'RESOLVED', outcome, owner, reason };
   } finally {
     // The command is done, so close the pool instead of waiting for idle
     // connections to time out.
@@ -91,9 +126,15 @@ async function main() {
     if (flags.json) {
       console.log(JSON.stringify(action, null, 2));
     } else if (action.action === 'REQUEUED') {
-      console.log(`REQUEUED ${action.dead_letter_key} (status PENDING; the next retry run will try it).`);
+      console.log(
+        `REQUEUED ${action.dead_letter_key} by ${action.owner} (status PENDING; the next retry run will try it). ` +
+        `Reason: ${action.reason}`
+      );
     } else {
-      console.log(`RESOLVED ${action.dead_letter_key} (outcome ${action.outcome}).`);
+      console.log(
+        `RESOLVED ${action.dead_letter_key} by ${action.owner} (outcome ${action.outcome}). ` +
+        `Reason: ${action.reason}`
+      );
     }
     return;
   }
@@ -108,6 +149,12 @@ async function main() {
     console.log(`PayPal webhook dead letter retry — ${report.at}`);
     console.log(`  pending ${report.pending}; resolved ${report.resolved.length}; pending after ${report.remaining_pending}; stuck ${report.stuck_total}`);
     console.log(`  limits: max attempts ${report.limits.max_attempts}, max age hours ${report.limits.max_age_hours}`);
+    if (report.cleanup) {
+      console.log(
+        `  cleanup: deleted ${report.cleanup.deleted} old RESOLVED rows; ` +
+        `redacted ${report.cleanup.redacted} payloads (retention ${report.cleanup.retention_days} days)`
+      );
+    }
     for (const item of report.resolved) {
       console.log(`    RESOLVED ${item.dead_letter_key} (${item.reason})`);
     }

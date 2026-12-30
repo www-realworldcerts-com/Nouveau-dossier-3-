@@ -2,7 +2,7 @@
 // Prove that every migration applies, in order, on an empty database.
 // Creates a throwaway database on the server named by DATABASE_URL, runs
 // scripts/migrate-postgres.mjs against it, checks the recorded versions and
-// the stuck-dead-letter columns, then drops the throwaway database.
+// the stuck, requeue and audit columns, then drops the throwaway database.
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -60,14 +60,19 @@ async function main() {
     if (rows.join('\n') !== expected.join('\n')) {
       throw new Error(`applied migrations do not match the files: expected ${expected.join(', ')}, got ${rows.join(', ')}`);
     }
+    const requiredColumns = [
+      'requeue_count', 'requeue_reason', 'requeued_at', 'requeued_by',
+      'resolved_by', 'resolved_reason', 'stuck_at', 'stuck_reason'
+    ];
     const columns = (await target.query(
       `SELECT column_name FROM information_schema.columns
         WHERE table_schema = 'public'
           AND table_name = 'paypal_webhook_dead_letters'
-          AND column_name IN ('stuck_reason', 'stuck_at')`
+          AND column_name = ANY($1::text[])`,
+      [requiredColumns]
     )).rows.map((row) => row.column_name).sort();
-    if (JSON.stringify(columns) !== JSON.stringify(['stuck_at', 'stuck_reason'])) {
-      throw new Error(`migration 015 did not add stuck_reason and stuck_at (found: ${columns.join(', ') || 'none'})`);
+    if (columns.join(', ') !== requiredColumns.join(', ')) {
+      throw new Error(`migrations 015, 016 and 018 did not add the dead-letter columns (found: ${columns.join(', ') || 'none'})`);
     }
     console.log(`Applied ${rows.length} migrations in order on an empty database.`);
   } finally {

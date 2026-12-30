@@ -189,17 +189,31 @@ After a manual repair, clear a stuck row with the owner command:
 
 ```bash
 # Mark the row RESOLVED with the outcome you recorded
-npm run webhooks:retry-dead-letters -- --resolve <dead_letter_key> --outcome REVOKED
+npm run webhooks:retry-dead-letters -- --resolve <dead_letter_key> --outcome REVOKED --owner <name> --reason "<why>"
 
 # Or return it to PENDING with a fresh attempts and age window
-npm run webhooks:retry-dead-letters -- --requeue <dead_letter_key>
+npm run webhooks:retry-dead-letters -- --requeue <dead_letter_key> --owner <name> --reason "<why>"
 ```
+
+`--owner` and `--reason` are required for both actions. The CLI stores the
+owner and reason with the row and prints them in the result. A requeue writes
+`requeued_by` and `requeue_reason`. A resolve writes `resolved_by` and
+`resolved_reason`. These fields are the audit record for each manual change.
+
+Requeue is limited so a row that keeps failing cannot be requeued in an
+endless loop. A row allows 3 manual requeues and must wait 360 minutes after
+each requeue before it can be requeued again. Set
+`PAYPAL_WEBHOOK_DEAD_LETTER_MAX_REQUEUES` or
+`PAYPAL_WEBHOOK_DEAD_LETTER_REQUEUE_COOLDOWN_MINUTES` to change these limits.
+Set the cooldown to 0 to turn it off. A row at the limit must be repaired and
+marked `--resolve`.
 
 Inspect pending and stuck rows:
 
 ```sql
 SELECT dead_letter_key, event_type, failure_reason, alert_reason, attempts,
-       status, stuck_reason, stuck_at, created_at
+       status, stuck_reason, stuck_at, requeue_count, requeued_at,
+       requeued_by, requeue_reason, resolved_by, resolved_reason, created_at
 FROM paypal_webhook_dead_letters
 WHERE status IN ('PENDING', 'STUCK')
 ORDER BY created_at;
@@ -210,6 +224,15 @@ row could not be saved. A PayPal webhook replay can still act because the
 claim transaction rolled back. If a row is `STUCK` or stays `PENDING` after
 several runs, repair the order by hand with the steps in the failed support
 alert section, then clear the row with `--resolve` or `--requeue` above.
+
+## Retention and payload cleanup
+
+Each retry run also cleans the dead-letter table. RESOLVED rows older than 90
+days are deleted. Set `PAYPAL_WEBHOOK_DEAD_LETTER_RETENTION_DAYS` to change the
+retention. Stored payloads keep only the fields the retry needs. Buyer details
+and other unused fields are removed when a row is saved, and old rows are
+redacted on the next cleanup. RESOLVED rows keep an empty payload because they
+are never retried.
 
 ## Scheduled reconciliation fallback
 

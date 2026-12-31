@@ -132,10 +132,12 @@ export function postgresWebhookDeadLetterStore(pg) {
     async counts() {
       const result = await pg.query(
         `SELECT
-           (SELECT COUNT(*)::int FROM paypal_webhook_dead_letters WHERE status = 'PENDING') AS pending,
-           (SELECT COUNT(*)::int FROM paypal_webhook_dead_letters WHERE status = 'STUCK') AS stuck,
+           COUNT(*) FILTER (WHERE status = 'PENDING')::int AS pending,
+           COUNT(*) FILTER (WHERE status = 'STUCK')::int AS stuck,
            (SELECT dead_letter_key FROM paypal_webhook_dead_letters WHERE status = 'PENDING' ORDER BY created_at ASC LIMIT 1) AS oldest_dead_letter_key,
-           (SELECT created_at FROM paypal_webhook_dead_letters WHERE status = 'PENDING' ORDER BY created_at ASC LIMIT 1) AS oldest_created_at`
+           (SELECT created_at FROM paypal_webhook_dead_letters WHERE status = 'PENDING' ORDER BY created_at ASC LIMIT 1) AS oldest_created_at
+         FROM paypal_webhook_dead_letters
+        WHERE status IN ('PENDING', 'STUCK')`
       );
       const row = result?.rows?.[0] ?? {};
       const pending = Number(row.pending ?? 0);
@@ -145,11 +147,6 @@ export function postgresWebhookDeadLetterStore(pg) {
         ? null
         : { dead_letter_key: oldestKey, created_at: row.oldest_created_at ?? null };
       return { pending, stuck, oldestPending };
-    },
-
-    async oldestPending() {
-      const { oldestPending } = await this.counts();
-      return oldestPending;
     },
 
     async listPending({ limit = 10 } = {}) {

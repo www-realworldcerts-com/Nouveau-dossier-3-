@@ -1791,7 +1791,7 @@ if (args.check === true || args["config-check"] === true) {
   try {
     const pathname = getPathname(req);
 
-    if (pathname === "/metrics") {
+    if (pathname === "/metrics" || pathname === "/metrics/dead-letters" || pathname === "/metrics/paypal-webhook-dead-letters") {
       const deadLetters = await pendingPaypalWebhookDeadLetterCount();
       const pending = Number.isFinite(Number(deadLetters?.pending)) ? Number(deadLetters.pending) : 0;
       const stuck = Number.isFinite(Number(deadLetters?.stuck)) ? Number(deadLetters.stuck) : 0;

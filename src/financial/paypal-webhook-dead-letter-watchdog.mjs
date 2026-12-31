@@ -5,12 +5,15 @@ import { DEFAULT_SUPPORT_EMAIL } from './fulfillment-service.mjs';
 import {
   postgresWebhookDeadLetterStore,
   readDeadLetterRetryRun,
-  readPendingAlertFailure
+  readPendingAlertFailure,
+  STUCK_ESCALATION_ALERT_NAME
 } from './paypal-webhook-dead-letter.mjs';
 import {
   DEAD_LETTER_RETENTION_DAYS,
   DEAD_LETTER_RETRY_STALE_MINUTES,
   DEAD_LETTER_RETRY_WATCHDOG_COOLDOWN_MS,
+  DEAD_LETTER_ESCALATION_AGE_HOURS,
+  DEAD_LETTER_ESCALATION_COOLDOWN_MS,
   WATCHDOG_STATE_NAME,
   positiveNumber,
   nonNegativeNumber,
@@ -159,6 +162,74 @@ export async function checkDeadLetterRetryWatchdog({
     });
   }
 
+  // Escalate stuck rows that have been stuck beyond the SLA, even when the
+  // retry job is stale or not running.
+  const escalationAgeHours = nonNegativeNumber(
+    env.PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_AGE_HOURS,
+    DEAD_LETTER_ESCALATION_AGE_HOURS
+  );
+  const stuckRows = await store.listStuck().catch(() => []);
+  const nowMs = at.getTime();
+  const escalatedRows = escalationAgeHours > 0
+    ? stuckRows.filter((row) => {
+        const baseMs = row.stuck_at ? Date.parse(row.stuck_at) : (row.created_at ? Date.parse(row.created_at) : NaN);
+        return Number.isFinite(baseMs) && nowMs - baseMs >= escalationAgeHours * 3600000;
+      })
+    : [];
+  const escalationEmail = String(
+    env.PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_EMAIL ||
+      env.FULFILLMENT_SUPPORT_EMAIL ||
+      DEFAULT_SUPPORT_EMAIL
+  ).trim();
+  const savedEscalation = await readPendingAlertFailure(pool, STUCK_ESCALATION_ALERT_NAME).catch(() => null);
+  let escalationAlert = {
+    attempted: false,
+    ok: null,
+    reason: 'NOT_NEEDED',
+    id: null,
+    to: escalationEmail
+  };
+  if (escalatedRows.length > 0) {
+    const text = [
+      'PayPal webhook dead letters have been stuck beyond the SLA and need on-call attention.',
+      `Stuck beyond ${escalationAgeHours} hours: ${escalatedRows
+        .map((row) => `${row.dead_letter_key} (${row.stuck_reason ?? row.failure_reason ?? 'STUCK'})`)
+        .join(', ')}`,
+      `Total stuck: ${stuck}`,
+      'Run: npm run webhooks:retry-dead-letters -- --requeue <key> --owner <name> --reason "<why>"'
+    ].join('\\n\\n');
+    const idempotencyKey = crypto
+      .createHash('sha256')
+      .update(JSON.stringify(['watchdog-escalation', escalatedRows.map((row) => row.dead_letter_key)]))
+      .digest('hex');
+    escalationAlert = await runDeadLetterAlert({
+      pg: pool,
+      env,
+      fetchImpl,
+      now: at,
+      stateName: STUCK_ESCALATION_ALERT_NAME,
+      savedState: savedEscalation,
+      needed: true,
+      baseAlert: {
+        attempted: false,
+        ok: null,
+        reason: 'NOT_NEEDED',
+        id: null,
+        to: escalationEmail,
+        keys: escalatedRows.map((row) => row.dead_letter_key),
+        conditions: ['escalation']
+      },
+      subject: 'ESCALATION: PayPal webhook dead letters stuck beyond SLA',
+      text,
+      idempotencyKey,
+      cooldownMs: DEAD_LETTER_ESCALATION_COOLDOWN_MS,
+      persistOnSuccess: { last_alert_at: at.toISOString() },
+      persistFailure: false,
+      notSentFinding: 'PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_ALERT_NOT_SENT',
+      notSentMessage: 'On-call was not alerted about stuck dead letters beyond the SLA'
+    });
+  }
+
   const base = {
     at: at.toISOString(),
     pending,
@@ -170,6 +241,7 @@ export async function checkDeadLetterRetryWatchdog({
     cleanup_alert: cleanupAlert,
     audit_gaps: auditGaps,
     audit_gap_alert: auditGapAlert,
+    escalation_alert: escalationAlert,
     alert: null
   };
   if (!stale) return base;

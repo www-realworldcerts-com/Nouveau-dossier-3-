@@ -3,7 +3,7 @@ import crypto from 'node:crypto';
 import { getPostgresClient } from '../data/postgres-store.mjs';
 import { processPayPalRevocationEvent } from './access-revocation.mjs';
 import { DEFAULT_SUPPORT_EMAIL, sendResendEmail } from './fulfillment-service.mjs';
-import { postgresWebhookDeadLetterStore, recordDeadLetterRetryRun, readDeadLetterRetryRun, readPendingAlertFailure, writePendingAlertFailure, STUCK_ALERT_NAME, deadLetterAgeHours, recordDeadLetterReplay } from './paypal-webhook-dead-letter.mjs';
+import { postgresWebhookDeadLetterStore, recordDeadLetterRetryRun, readDeadLetterRetryRun, readPendingAlertFailure, writePendingAlertFailure, STUCK_ALERT_NAME, STUCK_ESCALATION_ALERT_NAME, deadLetterAgeHours, recordDeadLetterReplay } from './paypal-webhook-dead-letter.mjs';
 
 /**
  * Outcomes that mean a dead-lettered revocation no longer needs a retry: the
@@ -38,6 +38,8 @@ export const DEAD_LETTER_ALERT_COOLDOWN_MS = 24 * 3600000;
 export const BACKLOG_ALERT_NAME = 'paypal_webhook_dead_letter_backlog_alert';
 export const DEAD_LETTER_RETRY_STALE_MINUTES = 30;
 export const DEAD_LETTER_RETRY_WATCHDOG_COOLDOWN_MS = 24 * 3600000;
+export const DEAD_LETTER_ESCALATION_AGE_HOURS = 24;
+export const DEAD_LETTER_ESCALATION_COOLDOWN_MS = 24 * 3600000;
 export const ADVISORY_LOCK_APP_NAME = 'realworldcerts:paypal-webhook-dead-letter-retry';
 const MIGRATE_HINT = 'Run npm run db:migrate first.';
 
@@ -530,6 +532,65 @@ export async function retryPaypalWebhookDeadLetters({
     persistFailure: true
   });
 
+  // Escalate to on-call when a STUCK row has been stuck beyond the SLA.
+  // Email is easy to miss; this separate alert uses a longer cooldown and a
+  // distinct subject so it can be routed to a pager.
+  const escalationAgeHours = nonNegativeNumber(
+    env.PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_AGE_HOURS,
+    DEAD_LETTER_ESCALATION_AGE_HOURS
+  );
+  const escalationEmail = String(
+    env.PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_EMAIL ||
+      env.FULFILLMENT_SUPPORT_EMAIL ||
+      DEFAULT_SUPPORT_EMAIL
+  ).trim();
+  const escalatedRows = escalationAgeHours > 0
+    ? stuck.filter((row) => {
+        const stuckMs = row.stuck_at ? Date.parse(row.stuck_at) : NaN;
+        const createdMs = row.created_at ? Date.parse(row.created_at) : NaN;
+        const baseMs = Number.isFinite(stuckMs) ? stuckMs : createdMs;
+        if (!Number.isFinite(baseMs)) return false;
+        return nowMs - baseMs >= escalationAgeHours * 3600000;
+      })
+    : [];
+  const savedEscalationAlert = await readPendingAlertFailure(pg, STUCK_ESCALATION_ALERT_NAME).catch(() => null);
+  const escalationIdempotencyKey = crypto
+    .createHash('sha256')
+    .update(JSON.stringify(['escalation', escalatedRows.map((row) => row.dead_letter_key)]))
+    .digest('hex');
+  const escalationText = [
+    'PayPal webhook dead letters have been stuck beyond the SLA and need on-call attention.',
+    `Stuck beyond ${escalationAgeHours} hours: ${escalatedRows
+      .map((row) => `${row.dead_letter_key} (${row.stuck_reason ?? row.failure_reason ?? 'STUCK'})`)
+      .join(', ')}`,
+    `Total stuck: ${after.stuck}`,
+    'Run: npm run webhooks:retry-dead-letters -- --requeue <key> --owner <name> --reason "<why>"'
+  ].join('\n\n');
+  const escalationAlert = await runDeadLetterAlert({
+    pg,
+    env,
+    fetchImpl,
+    now,
+    stateName: STUCK_ESCALATION_ALERT_NAME,
+    savedState: savedEscalationAlert,
+    needed: escalatedRows.length > 0,
+    baseAlert: {
+      attempted: false,
+      ok: null,
+      reason: 'NOT_NEEDED',
+      id: null,
+      to: escalationEmail,
+      keys: escalatedRows.map((row) => row.dead_letter_key),
+      conditions: escalatedRows.length > 0 ? ['escalation'] : []
+    },
+    subject: 'ESCALATION: PayPal webhook dead letters stuck beyond SLA',
+    text: escalationText,
+    idempotencyKey: escalationIdempotencyKey,
+    notSentMessage: 'On-call was not alerted about stuck dead letters beyond the SLA',
+    cooldownMs: DEAD_LETTER_ESCALATION_COOLDOWN_MS,
+    persistOnSuccess: { last_alert_at: new Date(now).toISOString() }
+  });
+
   return {
     at: new Date(now).toISOString(),
     pending: before.pending,
@@ -544,7 +605,8 @@ export async function retryPaypalWebhookDeadLetters({
       max_age_hours: maxAgeHours
     },
     alert,
-    stuck_alert: stuckAlert
+    stuck_alert: stuckAlert,
+    escalation_alert: escalationAlert
   };
   } finally {
     await lockHandle.release();

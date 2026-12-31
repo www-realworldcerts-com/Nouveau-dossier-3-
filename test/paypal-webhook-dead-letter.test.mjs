@@ -25,7 +25,7 @@ if (useRealPostgres) {
   }
   await realClient.query(
     `TRUNCATE TABLE fulfillment_queue, paypal_webhook_dead_letters,
-       paypal_webhook_events, paypal_webhook_metrics`
+       paypal_webhook_dead_letter_replays, paypal_webhook_events, paypal_webhook_metrics`
   );
 } else {
   const { PGlite } = await import('@electric-sql/pglite');
@@ -49,6 +49,7 @@ process.env.FULFILLMENT_ACCESS_SECRET = 'dead-letter-secret';
 process.env.RESEND_API_KEY = 're_test_dead_letter';
 process.env.FULFILLMENT_SUPPORT_EMAIL = 'support@realworldcerts.com';
 process.env.FULFILLMENT_FROM_EMAIL = 'billing@realworldcerts.com';
+process.env.PAYPAL_WEBHOOK_DEAD_LETTER_AUDIT_GAP_ALERT = 'false';
 process.env.DATABASE_URL ||= 'postgres://pglite-dead-letter/test';
 delete process.env.FULFILLMENT_QUEUE_FILE;
 

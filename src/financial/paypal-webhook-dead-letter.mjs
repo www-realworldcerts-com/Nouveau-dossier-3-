@@ -340,18 +340,25 @@ export function postgresWebhookDeadLetterStore(pg) {
 
 const RETRY_RUN_NAME = 'paypal_webhook_dead_letter_retry';
 
-/** Record that the dead-letter retry job completed a run at `at`. */
-export async function recordDeadLetterRetryRun(pg, at = new Date()) {
-  const iso = new Date(at).toISOString();
+/** Record that the dead-letter retry job completed a run. */
+export async function recordDeadLetterRetryRun(pg, summary = {}) {
+  const at = new Date(summary?.at ?? new Date());
+  const iso = at.toISOString();
+  const value = {
+    at: iso,
+    resolved: Number(summary?.resolved ?? 0),
+    stuck: Number(summary?.stuck ?? 0),
+    pending: Number(summary?.pending ?? 0)
+  };
   await pg.query(
     `INSERT INTO silent_failure_baseline (name, value, updated_at)
      VALUES ($1, $2::jsonb, now())
      ON CONFLICT (name) DO UPDATE
         SET value = EXCLUDED.value,
             updated_at = now()`,
-    [RETRY_RUN_NAME, JSON.stringify({ at: iso })]
+    [RETRY_RUN_NAME, JSON.stringify(value)]
   );
-  return iso;
+  return value;
 }
 
 export const STUCK_ALERT_NAME = 'paypal_webhook_dead_letter_stuck_alert';
@@ -387,9 +394,16 @@ export async function readDeadLetterRetryRun(pg) {
     'SELECT value FROM silent_failure_baseline WHERE name = $1',
     [RETRY_RUN_NAME]
   );
-  const at = result?.rows?.[0]?.value?.at;
-  const ms = at ? Date.parse(at) : NaN;
-  return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+  const value = result?.rows?.[0]?.value;
+  if (!value || typeof value !== 'object') return null;
+  const ms = value.at ? Date.parse(value.at) : NaN;
+  if (!Number.isFinite(ms)) return null;
+  return {
+    at: new Date(ms).toISOString(),
+    resolved: Number(value.resolved ?? 0),
+    stuck: Number(value.stuck ?? 0),
+    pending: Number(value.pending ?? 0)
+  };
 }
 
 /** Normalize a raw oldest_age_hours value: null when absent or not a finite number. */
@@ -411,16 +425,26 @@ export async function pendingPaypalWebhookDeadLetterCount(env = process.env) {
     try {
         const { getPostgresClient } = await import('../data/postgres-store.mjs');
         const pg = await getPostgresClient(env);
-        if (!pg) return { available: false, pending: null, stuck: null, last_retry_at: null, oldest_age_hours: null, error: null };
+        if (!pg) return { available: false, pending: null, stuck: null, last_retry_at: null, oldest_age_hours: null, last_run_resolved: null, last_run_stuck: null, last_run_pending: null, error: null };
         const store = postgresWebhookDeadLetterStore(pg);
-        const [{ pending, stuck, oldestPending }, lastRetryAt] = await Promise.all([
+        const [{ pending, stuck, oldestPending }, lastRun] = await Promise.all([
             store.counts(),
             readDeadLetterRetryRun(pg)
         ]);
         const oldestAgeHours = deadLetterAgeHours(oldestPending?.created_at, Date.now());
-        return { available: true, pending, stuck, last_retry_at: lastRetryAt, oldest_age_hours: oldestAgeHours, error: null };
+        return {
+            available: true,
+            pending,
+            stuck,
+            last_retry_at: lastRun?.at ?? null,
+            oldest_age_hours: oldestAgeHours,
+            last_run_resolved: lastRun?.resolved ?? null,
+            last_run_stuck: lastRun?.stuck ?? null,
+            last_run_pending: lastRun?.pending ?? null,
+            error: null
+        };
     } catch (error) {
-        return { available: false, pending: null, stuck: null, last_retry_at: null, oldest_age_hours: null, error: String(error?.message ?? error).slice(0, 200) };
+        return { available: false, pending: null, stuck: null, last_retry_at: null, oldest_age_hours: null, last_run_resolved: null, last_run_stuck: null, last_run_pending: null, error: String(error?.message ?? error).slice(0, 200) };
     }
 }
 

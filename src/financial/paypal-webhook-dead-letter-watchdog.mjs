@@ -27,10 +27,11 @@ export async function checkDeadLetterRetryWatchdog({
   const pool = client || await getPostgresClient(env);
   if (!pool) throw new Error('Dead letter retry watchdog needs Postgres: set DATABASE_URL.');
   const store = postgresWebhookDeadLetterStore(pool);
-  const [{ pending, stuck }, lastRetryAt] = await Promise.all([
+  const [{ pending, stuck }, lastRun] = await Promise.all([
     store.counts(),
     readDeadLetterRetryRun(pool)
   ]);
+  const lastRetryAt = lastRun?.at ?? null;
   // Clean the table on every check, so old RESOLVED rows and payloads do not
   // wait for someone to run the manual retry command.
   const retentionDays = positiveNumber(
@@ -100,6 +101,67 @@ export async function checkDeadLetterRetryWatchdog({
   const lastMs = Date.parse(lastRetryAt ?? '');
   const stale = pending + stuck > 0 &&
     (!Number.isFinite(lastMs) || at.getTime() - lastMs > staleAfterMin * 60000);
+  // Check that every resolved dead letter has at least one audit row. A missing
+  // audit row means a replay happened outside the tracked paths.
+  let auditGaps = [];
+  try {
+    const result = await pool.query(
+      `SELECT d.dead_letter_key
+         FROM paypal_webhook_dead_letters d
+         LEFT JOIN paypal_webhook_dead_letter_replays r
+           ON r.dead_letter_key = d.dead_letter_key
+        WHERE d.status = 'RESOLVED'
+          AND r.id IS NULL`
+    );
+    auditGaps = (result?.rows ?? []).map((row) => row.dead_letter_key);
+  } catch (error) {
+    auditGaps = [];
+  }
+  let auditGapAlert = {
+    attempted: false,
+    ok: null,
+    reason: 'NOT_NEEDED',
+    id: null,
+    to: String(env.FULFILLMENT_SUPPORT_EMAIL || DEFAULT_SUPPORT_EMAIL).trim()
+  };
+  const auditGapAlertEnabled = String(env.PAYPAL_WEBHOOK_DEAD_LETTER_AUDIT_GAP_ALERT ?? 'true').toLowerCase() !== 'false';
+  if (auditGaps.length > 0 && auditGapAlertEnabled) {
+    const supportEmail = String(env.FULFILLMENT_SUPPORT_EMAIL || DEFAULT_SUPPORT_EMAIL).trim();
+    const text = [
+      'Resolved PayPal webhook dead letters are missing replay audit rows.',
+      `Missing audit for: ${auditGaps.join(', ')}`,
+      'Run: npm run webhooks:retry-dead-letters'
+    ].join('\\n\\n');
+    const idempotencyKey = crypto
+      .createHash('sha256')
+      .update(JSON.stringify(['audit-gap', auditGaps]))
+      .digest('hex');
+    auditGapAlert = await runDeadLetterAlert({
+      pg: pool,
+      env,
+      fetchImpl,
+      now: at,
+      stateName: null,
+      savedState: null,
+      needed: true,
+      baseAlert: {
+        attempted: false,
+        ok: null,
+        reason: 'NOT_NEEDED',
+        id: null,
+        to: supportEmail
+      },
+      subject: 'ACTION REQUIRED: PayPal webhook dead letter replay audit gap',
+      text,
+      idempotencyKey,
+      cooldownMs: 0,
+      persistOnSuccess: null,
+      persistFailure: false,
+      notSentFinding: 'PAYPAL_WEBHOOK_DEAD_LETTER_AUDIT_GAP_ALERT_NOT_SENT',
+      notSentMessage: 'Support was not emailed about the missing replay audit rows'
+    });
+  }
+
   const base = {
     at: at.toISOString(),
     pending,
@@ -109,6 +171,8 @@ export async function checkDeadLetterRetryWatchdog({
     cleanup,
     cleanup_failed: Boolean(cleanup?.error),
     cleanup_alert: cleanupAlert,
+    audit_gaps: auditGaps,
+    audit_gap_alert: auditGapAlert,
     alert: null
   };
   if (!stale) return base;

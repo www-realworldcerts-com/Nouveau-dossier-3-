@@ -1799,11 +1799,17 @@ if (args.check === true || args["config-check"] === true) {
         ? Number(deadLetters.oldest_age_hours)
         : 0;
       const available = deadLetters?.available === true ? 1 : 0;
+      const lastRunResolved = Number.isFinite(Number(deadLetters?.last_run_resolved)) ? Number(deadLetters.last_run_resolved) : 0;
+      const lastRunStuck = Number.isFinite(Number(deadLetters?.last_run_stuck)) ? Number(deadLetters.last_run_stuck) : 0;
+      const lastRunPending = Number.isFinite(Number(deadLetters?.last_run_pending)) ? Number(deadLetters.last_run_pending) : 0;
       const metrics = [
         ['paypal_webhook_dead_letters_pending', 'Number of pending PayPal webhook dead letters.', pending],
         ['paypal_webhook_dead_letters_stuck', 'Number of stuck PayPal webhook dead letters.', stuck],
         ['paypal_webhook_dead_letters_oldest_age_hours', 'Age in hours of the oldest pending PayPal webhook dead letter.', oldestAge],
-        ['paypal_webhook_dead_letters_available', 'Whether dead-letter counts are available (1) or not (0).', available]
+        ['paypal_webhook_dead_letters_available', 'Whether dead-letter counts are available (1) or not (0).', available],
+        ['paypal_webhook_dead_letters_last_run_resolved', 'Dead letters resolved by the last retry run.', lastRunResolved],
+        ['paypal_webhook_dead_letters_last_run_stuck', 'Dead letters stuck by the last retry run.', lastRunStuck],
+        ['paypal_webhook_dead_letters_last_run_pending', 'Dead letters left pending by the last retry run.', lastRunPending]
       ];
       const out = [];
       for (const [name, help, value] of metrics) {

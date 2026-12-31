@@ -133,7 +133,7 @@ export function requeuePolicy(env = process.env) {
   };
 }
 
-export function deadLetterRetryBackoffMs(attempts) {
+function deadLetterRetryBackoffMs(attempts) {
   const baseMs = 5 * 60000;
   const maxMs = 60 * 60000;
   const n = Math.max(1, Number(attempts ?? 1));

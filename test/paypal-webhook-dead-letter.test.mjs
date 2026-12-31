@@ -1947,3 +1947,98 @@ test('watchdog reports no audit gaps when every resolved row has a replay', asyn
   assert.equal(requests.length, 0);
   await db.query('DELETE FROM paypal_webhook_dead_letters WHERE dead_letter_key = $1', ['refund:AUDIT-OK-1']);
 });
+
+test('watchdog escalates a stuck row that is older than the SLA', async () => {
+  const now = new Date();
+  await db.query('DELETE FROM paypal_webhook_dead_letters');
+  await db.query("DELETE FROM silent_failure_baseline WHERE name IN ('paypal_webhook_dead_letter_retry','paypal_webhook_dead_letter_stuck_escalation_alert')");
+  await db.query(
+    `INSERT INTO paypal_webhook_dead_letters
+       (dead_letter_key, event_id, event_type, payload, failure_reason, attempts, status, stuck_reason, stuck_at, created_at)
+     VALUES ('refund:ESC-OLD', 'WH-ESC', 'PAYMENT.CAPTURE.REFUNDED', '{}'::jsonb, 'QUEUE_WRITE_FAILED', 2, 'STUCK', 'MAX_ATTEMPTS', now() - interval '25 hours', now() - interval '25 hours')`
+  );
+  await recordDeadLetterRetryRun(db, now);
+  const fetchImpl = emailFetch(200);
+  const report = await checkDeadLetterRetryWatchdog({ env, client: db, now, fetchImpl });
+  assert.equal(report.escalation_alert?.attempted, true);
+  assert.equal(report.escalation_alert?.ok, true);
+  await db.query('DELETE FROM paypal_webhook_dead_letters WHERE dead_letter_key = $1', ['refund:ESC-OLD']);
+});
+
+test('watchdog does not escalate a recently stuck row', async () => {
+  const now = new Date();
+  await db.query('DELETE FROM paypal_webhook_dead_letters');
+  await db.query("DELETE FROM silent_failure_baseline WHERE name IN ('paypal_webhook_dead_letter_retry','paypal_webhook_dead_letter_stuck_escalation_alert')");
+  await db.query(
+    `INSERT INTO paypal_webhook_dead_letters
+       (dead_letter_key, event_id, event_type, payload, failure_reason, attempts, status, stuck_reason, stuck_at, created_at)
+     VALUES ('refund:ESC-NEW', 'WH-ESC2', 'PAYMENT.CAPTURE.REFUNDED', '{}'::jsonb, 'QUEUE_WRITE_FAILED', 2, 'STUCK', 'MAX_ATTEMPTS', now(), now())`
+  );
+  await recordDeadLetterRetryRun(db, now);
+  const requests = [];
+  const fetchImpl = async (url, init = {}) => {
+    requests.push({ url, init });
+    return new Response(JSON.stringify({ id: 'x' }), { status: 200, headers: { 'content-type': 'application/json' } });
+  };
+  const report = await checkDeadLetterRetryWatchdog({ env, client: db, now, fetchImpl });
+  assert.equal(report.escalation_alert?.attempted, false);
+  assert.equal(requests.length, 0);
+  await db.query('DELETE FROM paypal_webhook_dead_letters WHERE dead_letter_key = $1', ['refund:ESC-NEW']);
+});
+
+test('watchdog throttles escalation within the cooldown', async () => {
+  const now = new Date();
+  await db.query('DELETE FROM paypal_webhook_dead_letters');
+  await db.query("DELETE FROM silent_failure_baseline WHERE name IN ('paypal_webhook_dead_letter_retry','paypal_webhook_dead_letter_stuck_escalation_alert')");
+  await db.query(
+    `INSERT INTO paypal_webhook_dead_letters
+       (dead_letter_key, event_id, event_type, payload, failure_reason, attempts, status, stuck_reason, stuck_at, created_at)
+     VALUES ('refund:ESC-THROTTLE', 'WH-ESC3', 'PAYMENT.CAPTURE.REFUNDED', '{}'::jsonb, 'QUEUE_WRITE_FAILED', 2, 'STUCK', 'MAX_ATTEMPTS', now() - interval '25 hours', now() - interval '25 hours')`
+  );
+  await db.query(
+    `INSERT INTO silent_failure_baseline (name, value, updated_at) VALUES ('paypal_webhook_dead_letter_stuck_escalation_alert', $1::jsonb, now())`,
+    [JSON.stringify({ last_alert_at: now.toISOString() })]
+  );
+  await recordDeadLetterRetryRun(db, now);
+  const requests = [];
+  const fetchImpl = async (url, init = {}) => {
+    requests.push({ url, init });
+    return new Response(JSON.stringify({ id: 'x' }), { status: 200, headers: { 'content-type': 'application/json' } });
+  };
+  const report = await checkDeadLetterRetryWatchdog({ env, client: db, now, fetchImpl });
+  assert.equal(report.escalation_alert?.reason, 'THROTTLED');
+  assert.equal(requests.length, 0);
+  await db.query('DELETE FROM paypal_webhook_dead_letters WHERE dead_letter_key = $1', ['refund:ESC-THROTTLE']);
+});
+
+test('watchdog escalation uses a webhook when configured', async () => {
+  const now = new Date();
+  await db.query('DELETE FROM paypal_webhook_dead_letters');
+  await db.query("DELETE FROM silent_failure_baseline WHERE name IN ('paypal_webhook_dead_letter_retry','paypal_webhook_dead_letter_stuck_escalation_alert')");
+  await db.query(
+    `INSERT INTO paypal_webhook_dead_letters
+       (dead_letter_key, event_id, event_type, payload, failure_reason, attempts, status, stuck_reason, stuck_at, created_at)
+     VALUES ('refund:ESC-WH', 'WH-ESCWH', 'PAYMENT.CAPTURE.REFUNDED', '{}'::jsonb, 'QUEUE_WRITE_FAILED', 2, 'STUCK', 'MAX_ATTEMPTS', now() - interval '25 hours', now() - interval '25 hours')`
+  );
+  await recordDeadLetterRetryRun(db, now);
+  const received = [];
+  const server = http.createServer((req, res) => {
+    let raw = '';
+    req.on('data', (c) => { raw += c; });
+    req.on('end', () => { received.push(JSON.parse(raw || '{}')); res.writeHead(204); res.end(); });
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const fetchImpl = async (url, init = {}) => globalThis.fetch(url, init);
+  const report = await checkDeadLetterRetryWatchdog({
+    env: { ...env, PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_WEBHOOK_URL: `http://127.0.0.1:${server.address().port}/hook` },
+    client: db,
+    now,
+    fetchImpl
+  });
+  server.close();
+  assert.equal(report.escalation_alert?.attempted, true);
+  assert.equal(report.escalation_alert?.ok, true);
+  assert.equal(received.length, 1);
+  assert.equal(received[0].escalated[0].dead_letter_key, 'refund:ESC-WH');
+  await db.query('DELETE FROM paypal_webhook_dead_letters WHERE dead_letter_key = $1', ['refund:ESC-WH']);
+});

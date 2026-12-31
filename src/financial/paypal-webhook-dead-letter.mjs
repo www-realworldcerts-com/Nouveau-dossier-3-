@@ -114,6 +114,9 @@ export function postgresWebhookDeadLetterStore(pg) {
                 resolved_reason = NULL,
                 stuck_reason = NULL,
                 stuck_at = NULL,
+                replayed_by = NULL,
+                replayed_at = NULL,
+                replay_result = NULL,
                 updated_at = now()`,
         [
           key,
@@ -220,9 +223,12 @@ export function postgresWebhookDeadLetterStore(pg) {
       const iso = new Date(at).toISOString();
       const outcome = result == null ? 'UNKNOWN' : String(result);
       await pg.query(
-        `INSERT INTO paypal_webhook_dead_letter_replays
-           (dead_letter_key, replayed_by, replayed_at, result)
-         VALUES ($1, $2, $3::timestamptz, $4)`,
+        `UPDATE paypal_webhook_dead_letters
+            SET replayed_by = $2,
+                replayed_at = $3::timestamptz,
+                replay_result = $4,
+                updated_at = now()
+          WHERE dead_letter_key = $1`,
         [key, actor, iso, outcome]
       );
       return true;

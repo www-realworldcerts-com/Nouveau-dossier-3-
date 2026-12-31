@@ -25,7 +25,7 @@ if (useRealPostgres) {
   }
   await realClient.query(
     `TRUNCATE TABLE fulfillment_queue, paypal_webhook_dead_letters,
-       paypal_webhook_dead_letter_replays, paypal_webhook_events, paypal_webhook_metrics`
+       paypal_webhook_events, paypal_webhook_metrics`
   );
 } else {
   const { PGlite } = await import('@electric-sql/pglite');

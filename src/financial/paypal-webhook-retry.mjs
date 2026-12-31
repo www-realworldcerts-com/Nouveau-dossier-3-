@@ -320,14 +320,13 @@ export async function retryPaypalWebhookDeadLetters({
   async function markStuck(key, reason) {
     await store.markStuck(key, reason);
     newlyStuck.push({ dead_letter_key: key, reason });
+    await audit(key, `STUCK:${reason}`);
+  }
+  async function audit(key, result) {
     try {
-      await recordDeadLetterReplay(pg, key, {
-        by: 'paypal-webhook-retry',
-        at: now,
-        result: `STUCK:${reason}`
-      });
+      await recordDeadLetterReplay(pg, key, { by: 'paypal-webhook-retry', at: now, result });
     } catch {
-      // The retry run still records its own finding; audit is best effort.
+      // Audit is best effort; the row already carries its outcome.
     }
   }
   let retried = 0;
@@ -367,15 +366,7 @@ export async function retryPaypalWebhookDeadLetters({
       } catch {
         // The row stays pending; the next run tries again or marks it stuck.
       }
-      try {
-        await recordDeadLetterReplay(pg, key, {
-          by: 'paypal-webhook-retry',
-          at: now,
-          result: 'RETRY_FAILED'
-        });
-      } catch {
-        // Best effort.
-      }
+      await audit(key, 'RETRY_FAILED');
     }
 
     if (result && isSettled(result)) {
@@ -388,15 +379,7 @@ export async function retryPaypalWebhookDeadLetters({
         reason: result.reason,
         ...(result.deduped ? { deduped: true } : {})
       });
-      try {
-        await recordDeadLetterReplay(pg, key, {
-          by: 'paypal-webhook-retry',
-          at: now,
-          result: result.reason
-        });
-      } catch {
-        // Best effort: the resolved row already carries its outcome.
-      }
+      await audit(key, result.reason);
       continue;
     }
 
@@ -407,15 +390,7 @@ export async function retryPaypalWebhookDeadLetters({
       await markStuck(key, 'MAX_ATTEMPTS');
     } else {
       stillPending.push({ dead_letter_key: key, ...failure });
-      try {
-        await recordDeadLetterReplay(pg, key, {
-          by: 'paypal-webhook-retry',
-          at: now,
-          result: failure?.reason ?? 'PENDING'
-        });
-      } catch {
-        // Best effort: the pending row already carries its failure reason.
-      }
+      await audit(key, failure?.reason ?? 'PENDING');
     }
   }
 

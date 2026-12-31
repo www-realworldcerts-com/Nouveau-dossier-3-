@@ -114,6 +114,9 @@ export function postgresWebhookDeadLetterStore(pg) {
                 resolved_reason = NULL,
                 stuck_reason = NULL,
                 stuck_at = NULL,
+                replayed_by = NULL,
+                replayed_at = NULL,
+                replay_result = NULL,
                 updated_at = now()`,
         [
           key,
@@ -230,10 +233,6 @@ export function postgresWebhookDeadLetterStore(pg) {
             SET replayed_by = $2,
                 replayed_at = $3::timestamptz,
                 replay_result = $4,
-                last_replayed_by = $2,
-                last_replayed_at = $3::timestamptz,
-                last_replay_result = $4,
-                replay_outcome = $4,
                 updated_at = now()
           WHERE dead_letter_key = $1`,
         [key, actor, iso, outcome]

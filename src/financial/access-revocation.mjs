@@ -701,10 +701,8 @@ async function resolveDeadLetter({ pgClient, dedupeKey, outcome, reason }) {
           at: new Date(),
           result: outcome
         });
-      } catch (auditError) {
-        process.stderr.write(
-          `PAYPAL_WEBHOOK_DEAD_LETTER_REPLAY_AUDIT_FAILED [warning] ${auditError?.message ?? auditError}\n`
-        );
+      } catch {
+        // Audit is best effort; the resolved row already carries its outcome.
       }
     }
   } catch (error) {

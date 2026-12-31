@@ -14,8 +14,4 @@ CREATE INDEX IF NOT EXISTS paypal_webhook_dead_letter_replays_key_idx
 ALTER TABLE paypal_webhook_dead_letters
   ADD COLUMN IF NOT EXISTS replayed_by text,
   ADD COLUMN IF NOT EXISTS replayed_at timestamptz,
-  ADD COLUMN IF NOT EXISTS replay_result text,
-  ADD COLUMN IF NOT EXISTS last_replayed_by text,
-  ADD COLUMN IF NOT EXISTS last_replayed_at timestamptz,
-  ADD COLUMN IF NOT EXISTS last_replay_result text,
-  ADD COLUMN IF NOT EXISTS replay_outcome text;
+  ADD COLUMN IF NOT EXISTS replay_result text;

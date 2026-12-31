@@ -18,6 +18,45 @@ import {
   sendSupportEmail
 } from './paypal-webhook-retry.mjs';
 
+/**
+ * Shared tail for the watchdog's support alerts: throttle when a cooldown
+ * applies, send the email, persist state on success, and report a finding on
+ * stderr when the email is not sent.
+ */
+async function runWatchdogSupportAlert({
+  pg,
+  env,
+  fetchImpl,
+  now,
+  stateName = null,
+  subject,
+  text,
+  idempotencyKey,
+  cooldownMs = 0,
+  lastSuccessAt = null,
+  persistOnSuccess = null,
+  notSentFinding = null,
+  notSentMessage = null
+}) {
+  if (cooldownMs > 0 && lastSuccessAt) {
+    const lastMs = Date.parse(lastSuccessAt);
+    if (Number.isFinite(lastMs) && new Date(now).getTime() - lastMs < cooldownMs) {
+      return { attempted: false, ok: null, reason: 'THROTTLED', id: null };
+    }
+  }
+  const alert = await sendSupportEmail({ env, fetchImpl, subject, text, idempotencyKey });
+  if (alert.ok === true && persistOnSuccess != null && stateName) {
+    try { await writePendingAlertFailure(pg, stateName, persistOnSuccess); } catch { /* best effort */ }
+  }
+  if (alert.ok !== true && notSentFinding) {
+    process.stderr.write(
+      `FINDING ${notSentFinding} [critical] ${notSentMessage ?? 'Support was not emailed'} ` +
+      `(${alert.reason ?? 'unknown'}).\\n`
+    );
+  }
+  return alert;
+}
+
 export async function checkDeadLetterRetryWatchdog({
   env = process.env,
   client = null,
@@ -72,20 +111,18 @@ export async function checkDeadLetterRetryWatchdog({
     cleanupAlert = {
       ...cleanupAlert,
       to: supportEmail,
-      ...(await sendSupportEmail({
+      ...(await runWatchdogSupportAlert({
+        pg: pool,
         env,
         fetchImpl,
+        now: at,
         subject: 'ACTION REQUIRED: PayPal webhook dead letter cleanup failed',
         text,
-        idempotencyKey
+        idempotencyKey,
+        notSentFinding: 'PAYPAL_WEBHOOK_DEAD_LETTER_CLEANUP_ALERT_NOT_SENT',
+        notSentMessage: 'Support was not emailed about the failed cleanup'
       }))
     };
-    if (cleanupAlert.ok !== true) {
-      process.stderr.write(
-        `FINDING PAYPAL_WEBHOOK_DEAD_LETTER_CLEANUP_ALERT_NOT_SENT [critical] ` +
-        `Support was not emailed about the failed cleanup (${cleanupAlert.reason ?? 'unknown'}).\\n`
-      );
-    }
   }
   const staleAfterMin = positiveNumber(
     env.PAYPAL_WEBHOOK_DEAD_LETTER_RETRY_STALE_MINUTES,
@@ -114,7 +151,8 @@ export async function checkDeadLetterRetryWatchdog({
   );
   const saved = await readPendingAlertFailure(pool, WATCHDOG_STATE_NAME).catch(() => null);
   const lastAlertMs = Date.parse(saved?.last_alert_at ?? '');
-  if (Number.isFinite(lastAlertMs) && at.getTime() - lastAlertMs < cooldownMs) {
+  const throttled = Number.isFinite(lastAlertMs) && at.getTime() - lastAlertMs < cooldownMs;
+  if (throttled) {
     return { ...base, alert: { attempted: false, ok: null, reason: 'THROTTLED', id: null } };
   }
 
@@ -138,22 +176,20 @@ export async function checkDeadLetterRetryWatchdog({
       saved?.last_alert_at ?? null
     ]))
     .digest('hex');
-  const alert = await sendSupportEmail({
+  const alert = await runWatchdogSupportAlert({
+    pg: pool,
     env,
     fetchImpl,
+    now: at,
+    stateName: WATCHDOG_STATE_NAME,
     subject: 'ACTION REQUIRED: PayPal webhook dead letter retry job is not running',
     text,
-    idempotencyKey
+    idempotencyKey,
+    cooldownMs: 0,
+    lastSuccessAt: null,
+    persistOnSuccess: { last_alert_at: at.toISOString() },
+    notSentFinding: 'PAYPAL_WEBHOOK_DEAD_LETTER_RETRY_ALERT_NOT_SENT',
+    notSentMessage: 'Support was not emailed that the dead letter retry job is not running'
   });
-  if (alert.ok === true) {
-    try {
-      await writePendingAlertFailure(pool, WATCHDOG_STATE_NAME, { last_alert_at: at.toISOString() });
-    } catch { /* the next run retries the alert */ }
-  } else {
-    process.stderr.write(
-      `FINDING PAYPAL_WEBHOOK_DEAD_LETTER_RETRY_ALERT_NOT_SENT [critical] ` +
-      `Support was not emailed that the dead letter retry job is not running (${alert.reason ?? 'unknown'}).\\n`
-    );
-  }
   return { ...base, alert };
 }

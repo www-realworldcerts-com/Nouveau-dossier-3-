@@ -113,7 +113,8 @@ export async function escalateStuckDeadLetters({ pg, env, fetchImpl, now, stuckR
         }
         return alert;
       }
-    : null;
+    : async ({ env, fetchImpl, subject, text, idempotencyKey }) =>
+        sendSupportEmail({ env, fetchImpl, subject, text, idempotencyKey, to: escalationEmail });
   return runDeadLetterAlert({
     pg,
     env,
@@ -246,8 +247,8 @@ function isSettled(result) {
   return SETTLED_REASONS.has(reason);
 }
 
-async function sendSupportEmail({ env, fetchImpl, subject, text, idempotencyKey }) {
-  const supportEmail = String(env.FULFILLMENT_SUPPORT_EMAIL || DEFAULT_SUPPORT_EMAIL).trim();
+async function sendSupportEmail({ env, fetchImpl, subject, text, idempotencyKey, to }) {
+  const supportEmail = String(to || env.FULFILLMENT_SUPPORT_EMAIL || DEFAULT_SUPPORT_EMAIL).trim();
   const fromEmail = String(env.FULFILLMENT_FROM_EMAIL || 'billing@realworldcerts.com').trim();
   const apiKey = String(env.RESEND_API_KEY || '').trim();
   const alert = { attempted: true, ok: false, reason: null, id: null, to: supportEmail };

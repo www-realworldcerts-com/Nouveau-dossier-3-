@@ -60,7 +60,7 @@ export async function escalateStuckDeadLetters({ pg, env, fetchImpl, now, stuckR
   const nowMs = at.getTime();
   const escalated = slaHours > 0
     ? stuckRows.filter((row) => {
-        const baseMs = row.stuck_at ? Date.parse(row.stuck_at) : (row.created_at ? Date.parse(row.created_at) : NaN);
+        const baseMs = Date.parse(row.stuck_at ?? row.created_at);
         return Number.isFinite(baseMs) && nowMs - baseMs >= slaHours * 3600000;
       })
     : [];

@@ -51,17 +51,19 @@ function readWebhookMetrics(body) {
 function readDeadLetters(body) {
     const candidate = body?.paypal_webhook_dead_letters;
     if (typeof candidate === 'number' && Number.isFinite(candidate)) {
-        return { available: true, pending: Math.max(0, Math.floor(candidate)), stuck: 0, last_retry_at: null, error: null };
+        return { available: true, pending: Math.max(0, Math.floor(candidate)), stuck: 0, last_retry_at: null, oldest_age_hours: null, error: null };
     }
     if (candidate && typeof candidate === 'object' && candidate.available !== false) {
         const pending = Number(candidate.pending);
         const stuck = Number(candidate.stuck ?? 0);
+        const oldestAge = candidate.oldest_age_hours == null ? null : Number(candidate.oldest_age_hours);
         if (candidate.pending != null && Number.isFinite(pending) && Number.isFinite(stuck)) {
             return {
                 available: true,
                 pending: Math.max(0, Math.floor(pending)),
                 stuck: Math.max(0, Math.floor(stuck)),
                 last_retry_at: typeof candidate.last_retry_at === 'string' ? candidate.last_retry_at : null,
+                oldest_age_hours: Number.isFinite(oldestAge) ? oldestAge : null,
                 error: null
             };
         }

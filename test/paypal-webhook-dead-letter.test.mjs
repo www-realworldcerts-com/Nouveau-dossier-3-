@@ -384,6 +384,96 @@ for (const mode of useRealPostgres ? ['real-postgres'] : ['pglite']) {
     )).rows[0].status, 'DELIVERED', 'the replay counts as done and no second revocation runs');
   });
 
+  test(`[${mode}] replaying a resolved dead-letter event does not revoke access a second time`, async () => {
+    await insertQueueRow('ORDER-DLQ-IDEM', 'CAP-DLQ-IDEM');
+    let failQueue = true;
+    const client = queuedPool({ failQueueWrites: () => failQueue });
+    const event = refundEvent({ eventId: 'WH-DLQ-IDEM', refundId: 'REF-DLQ-IDEM', captureId: 'CAP-DLQ-IDEM' });
+
+    const first = await processPayPalRevocationEvent(event, {
+      env,
+      client,
+      fetchImpl: emailFetch(500),
+      now: new Date('2026-12-27T10:00:00.000Z')
+    });
+    assert.equal(first.reason, 'QUEUE_WRITE_FAILED');
+    assert.equal(first.dead_letter_key, 'refund:REF-DLQ-IDEM');
+
+    failQueue = false;
+    const report = await retryPaypalWebhookDeadLetters({
+      env,
+      client: queuedPool({ failQueueWrites: () => false }),
+      fetchImpl: emailFetch(200),
+      limit: 50,
+      now: new Date('2026-12-27T10:05:00.000Z')
+    });
+    assert.equal(report.resolved[0].reason, 'REVOKED');
+
+    const before = (await db.query(
+      "SELECT status, payload FROM fulfillment_queue WHERE order_id = 'ORDER-DLQ-IDEM'"
+    )).rows[0];
+    assert.equal(before.status, 'REFUNDED');
+
+    const replay = await processPayPalRevocationEvent(event, {
+      env,
+      client: queuedPool({ failQueueWrites: () => false }),
+      fetchImpl: emailFetch(200),
+      now: new Date('2026-12-27T10:10:00.000Z')
+    });
+    assert.equal(replay.reason, 'ALREADY_PROCESSED');
+    assert.equal(replay.deduped, true);
+
+    const after = (await db.query(
+      "SELECT status, payload FROM fulfillment_queue WHERE order_id = 'ORDER-DLQ-IDEM'"
+    )).rows[0];
+    assert.equal(after.status, 'REFUNDED');
+    assert.equal(after.payload.revoked_at, before.payload.revoked_at, 'access is revoked only once');
+  });
+
+  test(`[${mode}] retrying the same dead letter twice revokes access exactly once`, async () => {
+    await insertQueueRow('ORDER-DLQ-DOUBLE', 'CAP-DLQ-DOUBLE');
+    let failQueue = true;
+    const client = queuedPool({ failQueueWrites: () => failQueue });
+    const event = refundEvent({ eventId: 'WH-DLQ-DOUBLE', refundId: 'REF-DLQ-DOUBLE', captureId: 'CAP-DLQ-DOUBLE' });
+
+    const first = await processPayPalRevocationEvent(event, {
+      env,
+      client,
+      fetchImpl: emailFetch(500),
+      now: new Date('2026-12-27T10:00:00.000Z')
+    });
+    assert.equal(first.reason, 'QUEUE_WRITE_FAILED');
+
+    failQueue = false;
+    const retryClient = queuedPool({ failQueueWrites: () => false });
+    const firstRetry = await retryPaypalWebhookDeadLetters({
+      env,
+      client: retryClient,
+      fetchImpl: emailFetch(200),
+      limit: 50,
+      now: new Date('2026-12-27T10:05:00.000Z')
+    });
+    assert.equal(firstRetry.resolved[0].reason, 'REVOKED');
+    const afterFirst = (await db.query(
+      "SELECT status, payload FROM fulfillment_queue WHERE order_id = 'ORDER-DLQ-DOUBLE'"
+    )).rows[0];
+    assert.equal(afterFirst.status, 'REFUNDED');
+
+    const secondRetry = await retryPaypalWebhookDeadLetters({
+      env,
+      client: retryClient,
+      fetchImpl: emailFetch(200),
+      limit: 50,
+      now: new Date('2026-12-27T10:10:00.000Z')
+    });
+    assert.equal(secondRetry.resolved.length, 0, 'the resolved dead letter is not retried again');
+    const afterSecond = (await db.query(
+      "SELECT status, payload FROM fulfillment_queue WHERE order_id = 'ORDER-DLQ-DOUBLE'"
+    )).rows[0];
+    assert.equal(afterSecond.status, 'REFUNDED');
+    assert.equal(afterSecond.payload.revoked_at, afterFirst.payload.revoked_at, 'access is revoked exactly once');
+  });
+
   test(`[${mode}] a dead letter that reaches the attempts cap is marked stuck and stops retrying`, async () => {
     await insertQueueRow('ORDER-DLQ-4', 'CAP-DLQ-4');
     const client = queuedPool({ failQueueWrites: () => true });

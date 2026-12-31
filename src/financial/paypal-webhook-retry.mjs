@@ -3,7 +3,7 @@ import crypto from 'node:crypto';
 import { getPostgresClient } from '../data/postgres-store.mjs';
 import { processPayPalRevocationEvent } from './access-revocation.mjs';
 import { DEFAULT_SUPPORT_EMAIL, sendResendEmail } from './fulfillment-service.mjs';
-import { postgresWebhookDeadLetterStore, recordDeadLetterRetryRun, readDeadLetterRetryRun, readPendingAlertFailure, writePendingAlertFailure, STUCK_ALERT_NAME } from './paypal-webhook-dead-letter.mjs';
+import { postgresWebhookDeadLetterStore, recordDeadLetterRetryRun, readDeadLetterRetryRun, readPendingAlertFailure, writePendingAlertFailure, STUCK_ALERT_NAME, deadLetterAgeHours } from './paypal-webhook-dead-letter.mjs';
 
 /**
  * Outcomes that mean a dead-lettered revocation no longer needs a retry: the
@@ -397,12 +397,7 @@ export async function retryPaypalWebhookDeadLetters({
   // Notify support when the backlog is large or old. The retry run is the
   // natural place for this: it already knows the counts and the oldest row.
   const { pendingLimit, ageHours, cooldownMs } = deadLetterAlertPolicy(env);
-  const oldestCreatedMs = oldestPendingAfter?.created_at
-    ? new Date(oldestPendingAfter.created_at).getTime()
-    : NaN;
-  const oldestAgeHours = Number.isFinite(oldestCreatedMs)
-    ? (nowMs - oldestCreatedMs) / 3600000
-    : null;
+  const oldestAgeHours = deadLetterAgeHours(oldestPendingAfter?.created_at, nowMs);
   const alertConditions = [];
   if (pendingLimit > 0 && after.pending >= pendingLimit) alertConditions.push('pending_count');
   if (ageHours > 0 && Number.isFinite(oldestAgeHours) && oldestAgeHours >= ageHours) {

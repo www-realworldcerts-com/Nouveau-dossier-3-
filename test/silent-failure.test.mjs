@@ -30,7 +30,9 @@ function tempRoot() {
 }
 
 // Keep the audit off the host's data folder, which other tests may write to.
-process.env.UNMATCHED_REVERSAL_LOG = path.join(tempRoot(), 'unmatched-reversals.ndjson');
+const SILENT_TEST_ROOT = tempRoot();
+process.env.UNMATCHED_REVERSAL_LOG = path.join(SILENT_TEST_ROOT, 'unmatched-reversals.ndjson');
+process.env.SETTLEMENT_BLOCK_LOG = path.join(SILENT_TEST_ROOT, 'settlement-blocks.ndjson');
 
 function request(overrides = {}) {
     return {
@@ -1095,7 +1097,7 @@ test('no pending PayPal webhook dead letters adds no finding', () => {
 
 test('a positive PayPal webhook dead letter count is a critical finding', () => {
     const last_retry_at = new Date(NOW.getTime() - 60000).toISOString();
-    const deadLetters = { available: true, pending: 3, stuck: 0, last_retry_at, error: null };
+    const deadLetters = { available: true, pending: 3, stuck: 0, last_retry_at, oldest_age_hours: null, error: null };
     const { findings, evidence } = detectSilentFailures({
         now: NOW,
         ...cleanOptions({ deadLetters })
@@ -1110,7 +1112,7 @@ test('a positive PayPal webhook dead letter count is a critical finding', () => 
 
 test('stuck PayPal webhook dead letters raise their own critical finding', () => {
     const last_retry_at = new Date(NOW.getTime() - 60000).toISOString();
-    const deadLetters = { available: true, pending: 1, stuck: 2, last_retry_at, error: null };
+    const deadLetters = { available: true, pending: 1, stuck: 2, last_retry_at, oldest_age_hours: null, error: null };
     const { findings, evidence } = detectSilentFailures({
         now: NOW,
         ...cleanOptions({ deadLetters })
@@ -1132,23 +1134,23 @@ test('pending dead letters with an old or missing retry run raise a stale-retry 
         env
     }).findings.find(item => item.code === 'PAYPAL_WEBHOOK_DEAD_LETTER_RETRY_STALE');
 
-    const missing = stale({ available: true, pending: 2, stuck: 0, last_retry_at: null, error: null });
+    const missing = stale({ available: true, pending: 2, stuck: 0, last_retry_at: null, oldest_age_hours: null, error: null });
     assert.ok(missing, 'a pending row with no recorded retry run is stale');
     assert.equal(missing.severity, 'high');
     assert.equal(missing.evidence.age_minutes, null);
     assert.equal(missing.evidence.stale_after_minutes, 30);
 
     const oldAt = new Date(NOW.getTime() - 31 * 60000).toISOString();
-    const old = stale({ available: true, pending: 0, stuck: 1, last_retry_at: oldAt, error: null });
+    const old = stale({ available: true, pending: 0, stuck: 1, last_retry_at: oldAt, oldest_age_hours: null, error: null });
     assert.ok(old, 'a stuck row with an old retry run is stale');
     assert.equal(old.evidence.age_minutes, 31);
 
     const freshAt = new Date(NOW.getTime() - 5 * 60000).toISOString();
-    const fresh = { available: true, pending: 2, stuck: 1, last_retry_at: freshAt, error: null };
+    const fresh = { available: true, pending: 2, stuck: 1, last_retry_at: freshAt, oldest_age_hours: null, error: null };
     assert.equal(stale(fresh), undefined, 'a recent retry run is not stale');
     assert.ok(stale(fresh, { PAYPAL_WEBHOOK_DEAD_LETTER_RETRY_STALE_MINUTES: '2' }), 'the limit can be configured');
     assert.equal(
-        stale({ available: true, pending: 0, stuck: 0, last_retry_at: oldAt, error: null }),
+        stale({ available: true, pending: 0, stuck: 0, last_retry_at: oldAt, oldest_age_hours: null, error: null }),
         undefined,
         'no rows means no stale-retry finding'
     );
@@ -1192,6 +1194,7 @@ test('an unavailable PayPal webhook dead letter count is a finding, not a clean 
     assert.equal(evidence.webhook_dead_letters.pending, null);
     assert.equal(evidence.webhook_dead_letters.stuck, null);
     assert.equal(evidence.webhook_dead_letters.last_retry_at, null);
+    assert.equal(evidence.webhook_dead_letters.oldest_age_hours, null);
 });
 
 test('a pending dead-letter count reported by the checkout gate is a finding', () => {
@@ -1227,7 +1230,7 @@ test('probe reads a pending dead-letter count from /health and the audit raises 
     const url = `http://127.0.0.1:${server.address().port}/health`;
 
     const gate = await probeCheckoutGate(url);
-    assert.deepEqual(gate.deadLetters, { available: true, pending: 3, stuck: 0, last_retry_at: null, error: null });
+    assert.deepEqual(gate.deadLetters, { available: true, pending: 3, stuck: 0, last_retry_at: null, oldest_age_hours: null, error: null });
 
     const { findings, evidence } = detectSilentFailures({
         now: NOW,

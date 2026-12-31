@@ -41,6 +41,7 @@
     "redress": "node scripts/silent-failure.mjs redress",
     "reconcile:paypal": "node scripts/reconcile-paypal.mjs",
     "reconcile:refunds": "node scripts/reconcile-refunds.mjs",
+    "reconcile:dead-letters": "node scripts/reconcile-paypal-dead-letters.mjs",
     "reconcile:refunds:watchdog": "node scripts/check-refund-reconciliation.mjs",
     "webhooks:retry-dead-letters": "node scripts/retry-paypal-webhook-dead-letters.mjs",
     "webhooks:retry-dead-letters:watchdog": "node scripts/check-paypal-webhook-dead-letter-retry.mjs",

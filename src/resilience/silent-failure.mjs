@@ -1342,7 +1342,7 @@ export function payoutClaimStoreDisagreement(measured, published) {
 
 function deadLetterState(value) {
     if (typeof value === 'number' && Number.isFinite(value)) {
-        return { available: true, pending: Math.max(0, Math.floor(value)), stuck: 0, last_retry_at: null, error: null };
+        return { available: true, pending: Math.max(0, Math.floor(value)), stuck: 0, last_retry_at: null, oldest_age_hours: null, error: null };
     }
     return value ?? null;
 }
@@ -2654,18 +2654,21 @@ export function detectSilentFailures({
     const normalizeDeadLetters = (value) => {
         if (!value || typeof value !== 'object') return null;
         if (value.available === false) {
-            return { available: false, pending: null, stuck: null, last_retry_at: null, error: value.error != null ? String(value.error) : null };
+            return { available: false, pending: null, stuck: null, last_retry_at: null, oldest_age_hours: null, error: value.error != null ? String(value.error) : null };
         }
         if (value.available !== true) return null;
         const pending = Number(value.pending);
         const stuck = Number(value.stuck ?? 0);
         if (value.pending == null || !Number.isFinite(pending) || !Number.isFinite(stuck)) return null;
         const retryMs = value.last_retry_at ? Date.parse(value.last_retry_at) : NaN;
+        const rawOldestAge = value.oldest_age_hours;
+        const oldestAge = rawOldestAge == null ? null : Number(rawOldestAge);
         return {
             available: true,
             pending: Math.max(0, Math.floor(pending)),
             stuck: Math.max(0, Math.floor(stuck)),
             last_retry_at: Number.isFinite(retryMs) ? new Date(retryMs).toISOString() : null,
+            oldest_age_hours: Number.isFinite(oldestAge) ? oldestAge : null,
             error: null
         };
     };
@@ -2969,7 +2972,7 @@ export async function runSilentFailureAudit({
             deadLetterError = String(error?.message ?? error).slice(0, 200);
         }
     }
-    const deadLetterAuditInput = deadLetterValue ?? (deadLetterError ? { available: false, pending: null, stuck: null, last_retry_at: null, error: deadLetterError } : null);
+    const deadLetterAuditInput = deadLetterValue ?? (deadLetterError ? { available: false, pending: null, stuck: null, last_retry_at: null, oldest_age_hours: null, error: deadLetterError } : null);
     const detected = detectSilentFailures({ root, now: at, env, heartbeat, maxSilenceMin, stallDays, webhookProbes, paypalReconciliation, storefrontProbe, shopifyPriceDrift, checkoutGate, webhookMetricsBaseline: previousWebhookMetrics, reversals, reversalWindowDays, unmatchedReversals, settlementBlocks, payoutClaims, settlementHealth, payoutClaimStorage, exportConfirmDays, deadLetters: deadLetterAuditInput });
     const metricsEvidence = detected.evidence?.webhook_metrics;
     const nextWebhookMetrics = metricsEvidence

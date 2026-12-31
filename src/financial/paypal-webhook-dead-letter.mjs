@@ -380,18 +380,28 @@ export async function readDeadLetterRetryRun(pg) {
   return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
 }
 
+/** Return the age of a dead letter in hours, or null when its creation time is unknown. */
+export function deadLetterAgeHours(createdAt, now = Date.now()) {
+    const createdMs = Date.parse(createdAt ?? '');
+    if (!Number.isFinite(createdMs)) return null;
+    const nowMs = typeof now === 'number' ? now : new Date(now).getTime();
+    return Math.max(0, (nowMs - createdMs) / 3600000);
+}
+
 export async function pendingPaypalWebhookDeadLetterCount(env = process.env) {
     try {
         const { getPostgresClient } = await import('../data/postgres-store.mjs');
         const pg = await getPostgresClient(env);
-        if (!pg) return { available: false, pending: null, stuck: null, last_retry_at: null, error: null };
+        if (!pg) return { available: false, pending: null, stuck: null, last_retry_at: null, oldest_age_hours: null, error: null };
         const store = postgresWebhookDeadLetterStore(pg);
-        const [{ pending, stuck }, lastRetryAt] = await Promise.all([
+        const [{ pending, stuck }, lastRetryAt, oldestPending] = await Promise.all([
             store.counts(),
-            readDeadLetterRetryRun(pg)
+            readDeadLetterRetryRun(pg),
+            store.oldestPending()
         ]);
-        return { available: true, pending, stuck, last_retry_at: lastRetryAt, error: null };
+        const oldestAgeHours = deadLetterAgeHours(oldestPending?.created_at, Date.now());
+        return { available: true, pending, stuck, last_retry_at: lastRetryAt, oldest_age_hours: oldestAgeHours, error: null };
     } catch (error) {
-        return { available: false, pending: null, stuck: null, last_retry_at: null, error: String(error?.message ?? error).slice(0, 200) };
+        return { available: false, pending: null, stuck: null, last_retry_at: null, oldest_age_hours: null, error: String(error?.message ?? error).slice(0, 200) };
     }
 }

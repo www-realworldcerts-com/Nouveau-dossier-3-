@@ -47,7 +47,7 @@ resetPostgresRuntimeForTests();
 delete process.env.FULFILLMENT_QUEUE_FILE;
 
 const { getRequestHandler } = await import('../src/paypal-webhook-server.mjs');
-const { postgresWebhookDeadLetterStore, recordDeadLetterReplay } = await import('../src/financial/paypal-webhook-dead-letter.mjs');
+const { postgresWebhookDeadLetterStore, recordDeadLetterReplay, recordDeadLetterRetryRun } = await import('../src/financial/paypal-webhook-dead-letter.mjs');
 const { pendingPaypalWebhookDeadLetterCount } = await import('../src/financial/paypal-webhook-dead-letter.mjs');
 
 function mockResponse() {
@@ -95,7 +95,6 @@ test('GET /metrics reflects pending count and oldest age after inserting a dead 
         error: new Error('boom'),
         alert: { reason: 'ALERT_FAILED', error: new Error('mail down') }
     });
-    // Age the row slightly by backdating created_at.
     await db.query(
         `UPDATE paypal_webhook_dead_letters SET created_at = now() - interval '3 hours 30 minutes' WHERE dead_letter_key = 'refund:METRICS-1'`
     );
@@ -109,7 +108,7 @@ test('GET /metrics reflects pending count and oldest age after inserting a dead 
     assert.match(res.body, /paypal_webhook_dead_letters_available 1/);
 });
 
-test('recordDeadLetterReplay writes an audit row and updates the dead letter replay columns', async () => {
+test('recordDeadLetterReplay updates the dead letter replay columns', async () => {
     await db.query('DELETE FROM paypal_webhook_dead_letters');
     const store = postgresWebhookDeadLetterStore(pool);
     await store.record({
@@ -155,4 +154,14 @@ test('replaying a dead letter twice keeps the last replay on the row', async () 
     )).rows[0];
     assert.equal(row.replayed_by, 'b');
     assert.equal(row.replay_result, 'SECOND');
+});
+
+test('GET /metrics exposes retry-run outcome gauges', async () => {
+    await db.query('DELETE FROM paypal_webhook_dead_letters');
+    await db.query("DELETE FROM silent_failure_baseline WHERE name = 'paypal_webhook_dead_letter_retry'");
+    await recordDeadLetterRetryRun(pool, { resolved: 3, stuck: 1, pending: 2 });
+    const res = await getMetrics();
+    assert.match(res.body, /paypal_webhook_dead_letters_last_run_resolved 3/);
+    assert.match(res.body, /paypal_webhook_dead_letters_last_run_stuck 1/);
+    assert.match(res.body, /paypal_webhook_dead_letters_last_run_pending 2/);
 });

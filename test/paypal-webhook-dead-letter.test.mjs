@@ -1886,3 +1886,62 @@ test('redactWebhookPayload strips buyer details, secrets and other personal data
   assert.equal(redacted.resource.supplementary_data.related_ids.order_id, 'ORDER-1');
   assert.equal(redacted.resource.supplementary_data.extra, undefined);
 });
+
+test('watchdog alerts support when a resolved dead letter has no replay audit', async () => {
+  const now = new Date();
+  await db.query('DELETE FROM paypal_webhook_dead_letters');
+  await db.query("DELETE FROM silent_failure_baseline WHERE name = 'paypal_webhook_dead_letter_retry'");
+  await db.query(
+    `INSERT INTO paypal_webhook_dead_letters
+       (dead_letter_key, event_id, event_type, payload, failure_reason, attempts, status, resolved_outcome, resolved_at)
+     VALUES ('refund:AUDIT-GAP-1', 'WH-GAP', 'PAYMENT.CAPTURE.REFUNDED', '{}'::jsonb, 'REVOKED', 1, 'RESOLVED', 'REVOKED', now())`
+  );
+  const requests = [];
+  const fetchImpl = async (url, init = {}) => {
+    requests.push({ url, init });
+    return new Response(JSON.stringify({ id: 'gap-email-1' }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' }
+    });
+  };
+  const report = await checkDeadLetterRetryWatchdog({
+    env: { ...env, PAYPAL_WEBHOOK_DEAD_LETTER_AUDIT_GAP_ALERT: 'true' },
+    client: db,
+    now,
+    fetchImpl
+  });
+  assert.deepEqual(report.audit_gaps, ['refund:AUDIT-GAP-1']);
+  assert.equal(report.audit_gap_alert?.attempted, true);
+  assert.equal(report.audit_gap_alert?.ok, true);
+  assert.equal(requests.length, 1);
+  await db.query('DELETE FROM paypal_webhook_dead_letters WHERE dead_letter_key = $1', ['refund:AUDIT-GAP-1']);
+});
+
+test('watchdog reports no audit gaps when every resolved row has a replay', async () => {
+  const now = new Date();
+  await db.query('DELETE FROM paypal_webhook_dead_letters');
+  await db.query("DELETE FROM silent_failure_baseline WHERE name = 'paypal_webhook_dead_letter_retry'");
+  await db.query(
+    `INSERT INTO paypal_webhook_dead_letters
+       (dead_letter_key, event_id, event_type, payload, failure_reason, attempts, status, resolved_outcome, resolved_at, replayed_by, replayed_at, replay_result)
+     VALUES ('refund:AUDIT-OK-1', 'WH-OK', 'PAYMENT.CAPTURE.REFUNDED', '{}'::jsonb, 'REVOKED', 1, 'RESOLVED', 'REVOKED', now(), 'tester', now(), 'REVOKED')`
+  );
+  const requests = [];
+  const fetchImpl = async (url, init = {}) => {
+    requests.push({ url, init });
+    return new Response(JSON.stringify({ id: 'gap-email-2' }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' }
+    });
+  };
+  const report = await checkDeadLetterRetryWatchdog({
+    env: { ...env, PAYPAL_WEBHOOK_DEAD_LETTER_AUDIT_GAP_ALERT: 'true' },
+    client: db,
+    now,
+    fetchImpl
+  });
+  assert.deepEqual(report.audit_gaps, []);
+  assert.equal(report.audit_gap_alert?.attempted, false);
+  assert.equal(requests.length, 0);
+  await db.query('DELETE FROM paypal_webhook_dead_letters WHERE dead_letter_key = $1', ['refund:AUDIT-OK-1']);
+});

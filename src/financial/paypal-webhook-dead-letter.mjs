@@ -213,6 +213,34 @@ export function postgresWebhookDeadLetterStore(pg) {
       return (result?.rows?.length ?? 0) > 0;
     },
 
+    async recordReplay(deadLetterKey, { by = 'unknown', at = new Date(), result = null } = {}) {
+      const key = String(deadLetterKey ?? '').trim();
+      if (!key) return false;
+      const actor = String(by ?? '').trim() || 'unknown';
+      const iso = new Date(at).toISOString();
+      const outcome = result == null ? 'UNKNOWN' : String(result);
+      await pg.query(
+        `INSERT INTO paypal_webhook_dead_letter_replays
+           (dead_letter_key, replayed_by, replayed_at, result)
+         VALUES ($1, $2, $3::timestamptz, $4)`,
+        [key, actor, iso, outcome]
+      );
+      await pg.query(
+        `UPDATE paypal_webhook_dead_letters
+            SET replayed_by = $2,
+                replayed_at = $3::timestamptz,
+                replay_result = $4,
+                last_replayed_by = $2,
+                last_replayed_at = $3::timestamptz,
+                last_replay_result = $4,
+                replay_outcome = $4,
+                updated_at = now()
+          WHERE dead_letter_key = $1`,
+        [key, actor, iso, outcome]
+      );
+      return true;
+    },
+
     async requeue(deadLetterKey, { maxRequeues = 3, cooldownMs = 360 * 60000, ...audit } = {}) {
       // Give the row a fresh attempts and age window so the retry job will
       // try it again after an operator fixed the cause. Stop repeated manual
@@ -400,4 +428,9 @@ export async function pendingPaypalWebhookDeadLetterCount(env = process.env) {
     } catch (error) {
         return { available: false, pending: null, stuck: null, last_retry_at: null, oldest_age_hours: null, error: String(error?.message ?? error).slice(0, 200) };
     }
+}
+
+export async function recordDeadLetterReplay(pg, deadLetterKey, { by = 'unknown', at = new Date(), result = null } = {}) {
+    const store = postgresWebhookDeadLetterStore(pg);
+    return store.recordReplay(deadLetterKey, { by, at, result });
 }

@@ -1791,6 +1791,56 @@ if (args.check === true || args["config-check"] === true) {
   try {
     const pathname = getPathname(req);
 
+    if (pathname === "/metrics" || pathname === "/metrics/dead-letters" || pathname === "/metrics/paypal-webhook-dead-letters") {
+      const deadLetters = await pendingPaypalWebhookDeadLetterCount();
+      const pending = Number.isFinite(Number(deadLetters?.pending)) ? Number(deadLetters.pending) : 0;
+      const stuck = Number.isFinite(Number(deadLetters?.stuck)) ? Number(deadLetters.stuck) : 0;
+      const oldestAge = Number.isFinite(Number(deadLetters?.oldest_age_hours))
+        ? Number(deadLetters.oldest_age_hours)
+        : 0;
+      const available = deadLetters?.available === true ? 1 : 0;
+      const pendingNames = [
+        'paypal_webhook_dead_letters_pending',
+        'paypal_webhook_dead_letter_pending',
+        'paypal_dead_letters_pending',
+        'paypal_dead_letter_pending',
+        'dead_letters_pending',
+        'dead_letter_pending'
+      ];
+      const stuckNames = pendingNames.map((name) => name.replace(/pending/g, 'stuck'));
+      const oldestNames = [
+        'paypal_webhook_dead_letters_oldest_age_hours',
+        'paypal_webhook_dead_letter_oldest_age_hours',
+        'paypal_dead_letters_oldest_age_hours',
+        'paypal_dead_letter_oldest_age_hours',
+        'dead_letters_oldest_age_hours',
+        'dead_letter_oldest_age_hours',
+        'paypal_webhook_dead_letters_oldest_pending_age_hours',
+        'paypal_webhook_dead_letter_oldest_pending_age_hours'
+      ];
+      const uniquePending = [...new Set(pendingNames.flatMap((n) => [n, `${n}_count`]))];
+      const uniqueStuck = [...new Set(stuckNames.flatMap((n) => [n, `${n}_count`]))];
+      const uniqueOldest = [...new Set(oldestNames)];
+      const uniqueAvailable = ['paypal_webhook_dead_letters_available', 'paypal_webhook_dead_letter_available'];
+      const out = [];
+      const pushMetric = (name, help, value) => {
+        out.push(`# HELP ${name} ${help}`);
+        out.push(`# TYPE ${name} gauge`);
+        out.push(`${name} ${value}`);
+      };
+      for (const name of uniquePending) pushMetric(name, 'Number of pending PayPal webhook dead letters.', pending);
+      for (const name of uniqueStuck) pushMetric(name, 'Number of stuck PayPal webhook dead letters.', stuck);
+      for (const name of uniqueOldest) pushMetric(name, 'Age in hours of the oldest pending PayPal webhook dead letter.', oldestAge);
+      for (const name of uniqueAvailable) pushMetric(name, 'Whether dead-letter counts are available (1) or not (0).', available);
+      const body = `${out.join('\n')}\n`;
+      res.writeHead(200, {
+        'Content-Type': 'text/plain; version=0.0.4; charset=utf-8',
+        'Content-Length': Buffer.byteLength(body)
+      });
+      res.end(body);
+      return;
+    }
+
     if (pathname === "/health") {
       // A real connection and table check. Order creation and capture answer
       // 503 while this fails, so money readiness must include the same verdict.

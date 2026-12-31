@@ -53,7 +53,7 @@ process.env.DATABASE_URL ||= 'postgres://pglite-dead-letter/test';
 delete process.env.FULFILLMENT_QUEUE_FILE;
 
 const { processPayPalRevocationEvent } = await import('../src/financial/access-revocation.mjs');
-const { postgresWebhookDeadLetterStore, recordDeadLetterRetryRun } = await import('../src/financial/paypal-webhook-dead-letter.mjs');
+const { postgresWebhookDeadLetterStore, recordDeadLetterRetryRun, redactWebhookPayload } = await import('../src/financial/paypal-webhook-dead-letter.mjs');
 const { retryPaypalWebhookDeadLetters, deadLetterAlertPolicy, advisoryLockKey, advisoryLockKeyForDatabase } = await import('../src/financial/paypal-webhook-retry.mjs');
 const { checkDeadLetterRetryWatchdog } = await import('../src/financial/paypal-webhook-dead-letter-watchdog.mjs');
 
@@ -1820,4 +1820,68 @@ test('the retry job fails clearly when the dead-letter migrations are missing', 
       await db.close();
     }
   }
+});
+
+test('redactWebhookPayload strips buyer details, secrets and other personal data', () => {
+  const payload = {
+    id: 'WH-SECRET-1',
+    event_type: 'PAYMENT.CAPTURE.REFUNDED',
+    create_time: '2026-12-27T10:00:00.000Z',
+    payer: {
+      email_address: 'buyer@example.com',
+      name: { given_name: 'Buyer', surname: 'Person' },
+      payer_id: 'PAYER-123'
+    },
+    buyer: { email: 'buyer@example.com', phone: '+1-555-0100' },
+    resource: {
+      id: 'REF-SECRET-1',
+      dispute_id: 'DISPUTE-1',
+      seller_transaction_id: 'SELLER-TXN-1',
+      amount: { value: '19.00', currency_code: 'USD' },
+      description: 'private description with buyer notes',
+      custom_id: 'secret-custom-id',
+      invoice_id: 'secret-invoice-id',
+      note_to_payer: 'secret note',
+      supplementary_data: {
+        related_ids: { order_id: 'ORDER-1' },
+        extra: 'secret-extra'
+      },
+      links: [
+        { rel: 'up', href: 'https://api.paypal.com/v2/payments/captures/CAP-1' },
+        { rel: 'self', href: 'https://api.paypal.com/v2/payments/refunds/REF-SECRET-1' }
+      ],
+      payer: { email_address: 'buyer@example.com' }
+    },
+    api_secret: 'sk_live_secret',
+    access_token: 'secret-token',
+    password: 'secret-password'
+  };
+
+  const redacted = redactWebhookPayload(payload);
+
+  const forbiddenKeys = [
+    'payer', 'buyer', 'email', 'email_address', 'phone', 'name', 'given_name',
+    'surname', 'payer_id', 'description', 'custom_id', 'invoice_id',
+    'note_to_payer', 'extra', 'api_secret', 'access_token', 'password'
+  ];
+  const serialized = JSON.stringify(redacted).toLowerCase();
+  for (const key of forbiddenKeys) {
+    assert.equal(serialized.includes(key.toLowerCase()), false, `redacted payload must not contain ${key}`);
+  }
+
+  const forbiddenValues = [
+    'buyer@example.com', 'Buyer', 'Person', 'PAYER-123', '+1-555-0100',
+    'private description with buyer notes', 'secret-custom-id', 'secret-invoice-id',
+    'secret note', 'secret-extra', 'sk_live_secret', 'secret-token', 'secret-password'
+  ];
+  for (const value of forbiddenValues) {
+    assert.equal(serialized.includes(value.toLowerCase()), false, `redacted payload must not contain ${value}`);
+  }
+
+  // Kept fields are still present.
+  assert.equal(redacted.id, 'WH-SECRET-1');
+  assert.equal(redacted.event_type, 'PAYMENT.CAPTURE.REFUNDED');
+  assert.equal(redacted.resource.id, 'REF-SECRET-1');
+  assert.equal(redacted.resource.supplementary_data.related_ids.order_id, 'ORDER-1');
+  assert.equal(redacted.resource.supplementary_data.extra, undefined);
 });

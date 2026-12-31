@@ -17,7 +17,7 @@ import {
 import { readFulfillmentQueue } from '../real/fulfillment/paypal-reconciliation.mjs';
 import { mapPayPalWebhookToRevenueReversals } from '../paypal-event-mapper.mjs';
 import { postgresWebhookEventStore } from './paypal-webhook-claim-store.mjs';
-import { postgresWebhookDeadLetterStore } from './paypal-webhook-dead-letter.mjs';
+import { postgresWebhookDeadLetterStore, recordDeadLetterReplay } from './paypal-webhook-dead-letter.mjs';
 import { postgresWebhookMetricsStore } from './paypal-webhook-metrics.mjs';
 
 /**
@@ -695,6 +695,17 @@ async function resolveDeadLetter({ pgClient, dedupeKey, outcome, reason }) {
       process.stderr.write(
         `PAYPAL_WEBHOOK_DEAD_LETTER_RESOLVED [info] key=${dedupeKey} outcome=${outcome}\n`
       );
+      try {
+        await recordDeadLetterReplay(pgClient, dedupeKey, {
+          by: 'paypal-webhook-replay',
+          at: new Date(),
+          result: outcome
+        });
+      } catch (auditError) {
+        process.stderr.write(
+          `PAYPAL_WEBHOOK_DEAD_LETTER_REPLAY_AUDIT_FAILED [warning] ${auditError?.message ?? auditError}\n`
+        );
+      }
     }
   } catch (error) {
     process.stderr.write(

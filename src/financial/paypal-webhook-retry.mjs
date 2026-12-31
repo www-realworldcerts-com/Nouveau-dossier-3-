@@ -3,7 +3,7 @@ import crypto from 'node:crypto';
 import { getPostgresClient } from '../data/postgres-store.mjs';
 import { processPayPalRevocationEvent } from './access-revocation.mjs';
 import { DEFAULT_SUPPORT_EMAIL, sendResendEmail } from './fulfillment-service.mjs';
-import { postgresWebhookDeadLetterStore, recordDeadLetterRetryRun, readDeadLetterRetryRun, readPendingAlertFailure, writePendingAlertFailure, STUCK_ALERT_NAME, deadLetterAgeHours } from './paypal-webhook-dead-letter.mjs';
+import { postgresWebhookDeadLetterStore, recordDeadLetterRetryRun, readDeadLetterRetryRun, readPendingAlertFailure, writePendingAlertFailure, STUCK_ALERT_NAME, deadLetterAgeHours, recordDeadLetterReplay } from './paypal-webhook-dead-letter.mjs';
 
 /**
  * Outcomes that mean a dead-lettered revocation no longer needs a retry: the
@@ -320,6 +320,15 @@ export async function retryPaypalWebhookDeadLetters({
   async function markStuck(key, reason) {
     await store.markStuck(key, reason);
     newlyStuck.push({ dead_letter_key: key, reason });
+    try {
+      await recordDeadLetterReplay(pg, key, {
+        by: 'paypal-webhook-retry',
+        at: now,
+        result: `STUCK:${reason}`
+      });
+    } catch {
+      // The retry run still records its own finding; audit is best effort.
+    }
   }
   let retried = 0;
 
@@ -358,6 +367,15 @@ export async function retryPaypalWebhookDeadLetters({
       } catch {
         // The row stays pending; the next run tries again or marks it stuck.
       }
+      try {
+        await recordDeadLetterReplay(pg, key, {
+          by: 'paypal-webhook-retry',
+          at: now,
+          result: 'RETRY_FAILED'
+        });
+      } catch {
+        // Best effort.
+      }
     }
 
     if (result && isSettled(result)) {
@@ -370,6 +388,15 @@ export async function retryPaypalWebhookDeadLetters({
         reason: result.reason,
         ...(result.deduped ? { deduped: true } : {})
       });
+      try {
+        await recordDeadLetterReplay(pg, key, {
+          by: 'paypal-webhook-retry',
+          at: now,
+          result: result.reason
+        });
+      } catch {
+        // Best effort: the resolved row already carries its outcome.
+      }
       continue;
     }
 
@@ -380,6 +407,15 @@ export async function retryPaypalWebhookDeadLetters({
       await markStuck(key, 'MAX_ATTEMPTS');
     } else {
       stillPending.push({ dead_letter_key: key, ...failure });
+      try {
+        await recordDeadLetterReplay(pg, key, {
+          by: 'paypal-webhook-retry',
+          at: now,
+          result: failure?.reason ?? 'PENDING'
+        });
+      } catch {
+        // Best effort: the pending row already carries its failure reason.
+      }
     }
   }
 

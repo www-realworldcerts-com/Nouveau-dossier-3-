@@ -131,26 +131,25 @@ export function postgresWebhookDeadLetterStore(pg) {
 
     async counts() {
       const result = await pg.query(
-        `SELECT COUNT(*) FILTER (WHERE status = 'PENDING')::int AS pending,
-                COUNT(*) FILTER (WHERE status = 'STUCK')::int AS stuck
-           FROM paypal_webhook_dead_letters
-          WHERE status IN ('PENDING', 'STUCK')`
+        `SELECT
+           (SELECT COUNT(*)::int FROM paypal_webhook_dead_letters WHERE status = 'PENDING') AS pending,
+           (SELECT COUNT(*)::int FROM paypal_webhook_dead_letters WHERE status = 'STUCK') AS stuck,
+           (SELECT dead_letter_key FROM paypal_webhook_dead_letters WHERE status = 'PENDING' ORDER BY created_at ASC LIMIT 1) AS oldest_dead_letter_key,
+           (SELECT created_at FROM paypal_webhook_dead_letters WHERE status = 'PENDING' ORDER BY created_at ASC LIMIT 1) AS oldest_created_at`
       );
-      return {
-        pending: Number(result?.rows?.[0]?.pending ?? 0),
-        stuck: Number(result?.rows?.[0]?.stuck ?? 0)
-      };
+      const row = result?.rows?.[0] ?? {};
+      const pending = Number(row.pending ?? 0);
+      const stuck = Number(row.stuck ?? 0);
+      const oldestKey = row.oldest_dead_letter_key ?? null;
+      const oldestPending = oldestKey == null
+        ? null
+        : { dead_letter_key: oldestKey, created_at: row.oldest_created_at ?? null };
+      return { pending, stuck, oldestPending };
     },
 
     async oldestPending() {
-      const result = await pg.query(
-        `SELECT dead_letter_key, created_at
-           FROM paypal_webhook_dead_letters
-          WHERE status = 'PENDING'
-          ORDER BY created_at ASC
-          LIMIT 1`
-      );
-      return result?.rows?.[0] ?? null;
+      const { oldestPending } = await this.counts();
+      return oldestPending;
     },
 
     async listPending({ limit = 10 } = {}) {
@@ -394,10 +393,9 @@ export async function pendingPaypalWebhookDeadLetterCount(env = process.env) {
         const pg = await getPostgresClient(env);
         if (!pg) return { available: false, pending: null, stuck: null, last_retry_at: null, oldest_age_hours: null, error: null };
         const store = postgresWebhookDeadLetterStore(pg);
-        const [{ pending, stuck }, lastRetryAt, oldestPending] = await Promise.all([
+        const [{ pending, stuck, oldestPending }, lastRetryAt] = await Promise.all([
             store.counts(),
-            readDeadLetterRetryRun(pg),
-            store.oldestPending()
+            readDeadLetterRetryRun(pg)
         ]);
         const oldestAgeHours = deadLetterAgeHours(oldestPending?.created_at, Date.now());
         return { available: true, pending, stuck, last_retry_at: lastRetryAt, oldest_age_hours: oldestAgeHours, error: null };

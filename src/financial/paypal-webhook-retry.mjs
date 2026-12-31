@@ -383,11 +383,11 @@ export async function retryPaypalWebhookDeadLetters({
     }
   }
 
-  const [after, oldestPendingAfter, stuck] = await Promise.all([
+  const [after, stuck] = await Promise.all([
     store.counts(),
-    store.oldestPending(),
     store.listStuck()
   ]);
+  const oldestPendingAfter = after.oldestPending;
   try {
     await recordDeadLetterRetryRun(pg, now);
   } catch (error) {

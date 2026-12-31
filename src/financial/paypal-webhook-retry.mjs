@@ -137,7 +137,7 @@ function isSettled(result) {
   return SETTLED_REASONS.has(reason);
 }
 
-export async function sendSupportEmail({ env, fetchImpl, subject, text, idempotencyKey }) {
+async function sendSupportEmail({ env, fetchImpl, subject, text, idempotencyKey }) {
   const supportEmail = String(env.FULFILLMENT_SUPPORT_EMAIL || DEFAULT_SUPPORT_EMAIL).trim();
   const fromEmail = String(env.FULFILLMENT_FROM_EMAIL || 'billing@realworldcerts.com').trim();
   const apiKey = String(env.RESEND_API_KEY || '').trim();
@@ -204,11 +204,11 @@ async function acquireAdvisoryLock(pool) {
 }
 
 /**
- * Shared tail for the backlog and stuck dead-letter alerts: send the support
- * email, persist state on success, throttle when a cooldown applies, and clear
- * any saved state when the alert is no longer needed.
+ * Shared tail for dead-letter support alerts: send the email, persist state on
+ * success, throttle when a cooldown applies, and clear saved state when the
+ * alert is no longer needed.
  */
-async function runDeadLetterAlert({
+export async function runDeadLetterAlert({
   pg,
   env,
   fetchImpl,
@@ -220,10 +220,11 @@ async function runDeadLetterAlert({
   subject,
   text,
   idempotencyKey,
-  description,
   cooldownMs = 0,
   persistOnSuccess = null,
-  persistFailureAs = null
+  persistFailure = false,
+  notSentFinding = 'PAYPAL_WEBHOOK_DEAD_LETTER_ALERT_NOT_SENT',
+  notSentMessage
 }) {
   if (!needed) {
     if (savedState != null) {
@@ -241,17 +242,18 @@ async function runDeadLetterAlert({
   }
   const sendResult = await sendSupportEmail({ env, fetchImpl, subject, text, idempotencyKey });
   if (sendResult.ok) {
-    if (persistFailureAs) {
-      try { await writePendingAlertFailure(pg, persistFailureAs, null); } catch { /* best effort */ }
+    if (persistFailure && stateName) {
+      try { await writePendingAlertFailure(pg, stateName, null); } catch { /* best effort */ }
     }
   } else {
+    const finding = notSentFinding || 'PAYPAL_WEBHOOK_DEAD_LETTER_ALERT_NOT_SENT';
+    const message = notSentMessage || 'Support was not emailed.';
     process.stderr.write(
-      `FINDING PAYPAL_WEBHOOK_DEAD_LETTER_ALERT_NOT_SENT [critical] ` +
-      `Support was not emailed about ${description} (${sendResult.reason ?? 'unknown'}).\n`
+      `FINDING ${finding} [critical] ${message} (${sendResult.reason ?? 'unknown'}).\n`
     );
-    if (persistFailureAs) {
+    if (persistFailure && stateName) {
       try {
-        await writePendingAlertFailure(pg, persistFailureAs, {
+        await writePendingAlertFailure(pg, stateName, {
           ok: false,
           at: new Date(now).toISOString(),
           idempotencyKey
@@ -448,10 +450,9 @@ export async function retryPaypalWebhookDeadLetters({
     subject: 'ACTION REQUIRED: PayPal webhook dead letters need attention',
     text: backlogText,
     idempotencyKey: backlogIdempotencyKey,
-    description: 'the dead letter backlog',
+    notSentMessage: 'Support was not emailed about the dead letter backlog',
     cooldownMs,
-    persistOnSuccess: { last_alert_at: new Date(now).toISOString() },
-    persistFailureAs: null
+    persistOnSuccess: { last_alert_at: new Date(now).toISOString() }
   });
 
   // Alert support when rows turn STUCK during this run, so a row that reached
@@ -495,10 +496,10 @@ export async function retryPaypalWebhookDeadLetters({
     subject: 'ACTION REQUIRED: PayPal webhook dead letters are stuck',
     text: stuckText,
     idempotencyKey: stuckIdempotencyKey,
-    description: 'stuck dead letters',
+    notSentMessage: 'Support was not emailed about stuck dead letters',
     cooldownMs: 0,
     persistOnSuccess: null,
-    persistFailureAs: STUCK_ALERT_NAME
+    persistFailure: true
   });
 
   return {

@@ -156,29 +156,6 @@ export async function sendSupportEmail({ env, fetchImpl, subject, text, idempote
   return alert;
 }
 
-export async function sendDeadLetterAlert({ pg, env, fetchImpl, now, stateName = null, subject, text, idempotencyKey, description }) {
-  const alert = await sendSupportEmail({ env, fetchImpl, subject, text, idempotencyKey });
-  if (alert.ok) {
-    if (stateName) {
-      try { await writePendingAlertFailure(pg, stateName, null); } catch { /* best effort */ }
-    }
-  } else {
-    process.stderr.write(
-      `FINDING PAYPAL_WEBHOOK_DEAD_LETTER_ALERT_NOT_SENT [critical] ` +
-      `Support was not emailed about ${description} (${alert.reason ?? 'unknown'}).\n`
-    );
-    if (stateName) {
-      try {
-        await writePendingAlertFailure(pg, stateName, {
-          ok: false,
-          at: new Date(now).toISOString(),
-          idempotencyKey
-        });
-      } catch { /* the finding above already reports the missed alert */ }
-    }
-  }
-  return alert;
-}
 
 /** Stable signed 64-bit key from the fixed app name and database name. */
 export function advisoryLockKeyForDatabase(databaseName) {
@@ -251,7 +228,6 @@ async function runDeadLetterAlert({
   idempotencyKey,
   description,
   cooldownMs = 0,
-  lastSuccessAt = null,
   persistOnSuccess = null,
   sendStateName = null
 }) {
@@ -261,6 +237,7 @@ async function runDeadLetterAlert({
     }
     return baseAlert;
   }
+  const lastSuccessAt = savedState?.last_alert_at ?? null;
   if (cooldownMs > 0 && lastSuccessAt) {
     const lastMs = Date.parse(lastSuccessAt);
     const nowMs = new Date(now).getTime();
@@ -268,20 +245,27 @@ async function runDeadLetterAlert({
       return { ...baseAlert, reason: 'THROTTLED' };
     }
   }
-  const alert = {
-    ...baseAlert,
-    ...(await sendDeadLetterAlert({
-      pg,
-      env,
-      fetchImpl,
-      now,
-      stateName: sendStateName,
-      subject,
-      text,
-      idempotencyKey,
-      description
-    }))
-  };
+  const sendResult = await sendSupportEmail({ env, fetchImpl, subject, text, idempotencyKey });
+  if (sendResult.ok) {
+    if (sendStateName) {
+      try { await writePendingAlertFailure(pg, sendStateName, null); } catch { /* best effort */ }
+    }
+  } else {
+    process.stderr.write(
+      `FINDING PAYPAL_WEBHOOK_DEAD_LETTER_ALERT_NOT_SENT [critical] ` +
+      `Support was not emailed about ${description} (${sendResult.reason ?? 'unknown'}).\n`
+    );
+    if (sendStateName) {
+      try {
+        await writePendingAlertFailure(pg, sendStateName, {
+          ok: false,
+          at: new Date(now).toISOString(),
+          idempotencyKey
+        });
+      } catch { /* the finding above already reports the missed alert */ }
+    }
+  }
+  const alert = { ...baseAlert, ...sendResult };
   if (alert.ok === true && persistOnSuccess != null) {
     try { await writePendingAlertFailure(pg, stateName, persistOnSuccess); } catch { /* best effort */ }
   }
@@ -466,7 +450,6 @@ export async function retryPaypalWebhookDeadLetters({
     idempotencyKey: backlogIdempotencyKey,
     description: 'the dead letter backlog',
     cooldownMs,
-    lastSuccessAt: savedBacklogAlert?.last_alert_at ?? null,
     persistOnSuccess: { last_alert_at: new Date(now).toISOString() },
     sendStateName: null
   });

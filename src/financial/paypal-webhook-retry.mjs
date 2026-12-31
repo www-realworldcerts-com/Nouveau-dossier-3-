@@ -56,6 +56,7 @@ export async function escalateStuckDeadLetters({ pg, env, fetchImpl, now, stuckR
       env.FULFILLMENT_SUPPORT_EMAIL ||
       DEFAULT_SUPPORT_EMAIL
   ).trim();
+  const webhookUrl = String(env.PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_WEBHOOK_URL || '').trim();
   const nowMs = at.getTime();
   const escalated = slaHours > 0
     ? stuckRows.filter((row) => {
@@ -69,44 +70,9 @@ export async function escalateStuckDeadLetters({ pg, env, fetchImpl, now, stuckR
     ok: null,
     reason: 'NOT_NEEDED',
     id: null,
-    to: escalationEmail
+    to: webhookUrl || escalationEmail
   };
   if (escalated.length === 0) return baseAlert;
-  const webhookUrl = String(env.PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_WEBHOOK_URL || '').trim();
-  // When an on-call webhook is configured, POST the stuck rows as JSON so
-  // escalation does not depend on email delivery.
-  if (webhookUrl) {
-    const lastAlertMs = saved?.last_alert_at ? Date.parse(saved.last_alert_at) : NaN;
-    if (Number.isFinite(lastAlertMs) && at.getTime() - lastAlertMs < DEAD_LETTER_ESCALATION_COOLDOWN_MS) {
-      return { ...baseAlert, reason: 'THROTTLED' };
-    }
-    const alert = { attempted: true, ok: false, reason: null, id: null, to: webhookUrl };
-    try {
-      const res = await fetchImpl(webhookUrl, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          source: 'paypal-webhook-dead-letters',
-          sla_hours: slaHours,
-          escalated: escalated.map((row) => ({
-            dead_letter_key: row.dead_letter_key,
-            stuck_reason: row.stuck_reason ?? row.failure_reason ?? 'STUCK',
-            stuck_at: row.stuck_at ?? row.created_at ?? null
-          })),
-          total_stuck: stuckRows.length
-        })
-      });
-      alert.ok = res?.ok === true;
-      alert.id = res?.headers?.get?.('x-request-id') ?? null;
-      alert.reason = alert.ok ? null : `HTTP_${res?.status ?? 'UNKNOWN'}`;
-    } catch (error) {
-      alert.reason = String(error?.message ?? error).slice(0, 300);
-    }
-    if (alert.ok) {
-      try { await writePendingAlertFailure(pg, STUCK_ESCALATION_ALERT_NAME, { last_alert_at: at.toISOString() }); } catch { /* best effort */ }
-    }
-    return { ...baseAlert, ...alert };
-  }
   const text = [
     'PayPal webhook dead letters have been stuck beyond the SLA and need on-call attention.',
     `Stuck beyond ${slaHours} hours: ${escalated
@@ -119,6 +85,35 @@ export async function escalateStuckDeadLetters({ pg, env, fetchImpl, now, stuckR
     .createHash('sha256')
     .update(JSON.stringify(['escalation', escalated.map((row) => row.dead_letter_key)]))
     .digest('hex');
+  // Send through the webhook when configured, otherwise email. One channel keeps
+  // cooldown, persistence and failure handling in one place.
+  const send = webhookUrl
+    ? async () => {
+        const alert = { attempted: true, ok: false, reason: null, id: null, to: webhookUrl };
+        try {
+          const res = await fetchImpl(webhookUrl, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              source: 'paypal-webhook-dead-letters',
+              sla_hours: slaHours,
+              escalated: escalated.map((row) => ({
+                dead_letter_key: row.dead_letter_key,
+                stuck_reason: row.stuck_reason ?? row.failure_reason ?? 'STUCK',
+                stuck_at: row.stuck_at ?? row.created_at ?? null
+              })),
+              total_stuck: stuckRows.length
+            })
+          });
+          alert.ok = res?.ok === true;
+          alert.id = res?.headers?.get?.('x-request-id') ?? null;
+          alert.reason = alert.ok ? null : `HTTP_${res?.status ?? 'UNKNOWN'}`;
+        } catch (error) {
+          alert.reason = String(error?.message ?? error).slice(0, 300);
+        }
+        return alert;
+      }
+    : null;
   return runDeadLetterAlert({
     pg,
     env,
@@ -133,7 +128,8 @@ export async function escalateStuckDeadLetters({ pg, env, fetchImpl, now, stuckR
     idempotencyKey,
     cooldownMs: DEAD_LETTER_ESCALATION_COOLDOWN_MS,
     persistOnSuccess: { last_alert_at: at.toISOString() },
-    notSentMessage: 'On-call was not alerted about stuck dead letters beyond the SLA'
+    notSentMessage: 'On-call was not alerted about stuck dead letters beyond the SLA',
+    send
   });
 }
 export const ADVISORY_LOCK_APP_NAME = 'realworldcerts:paypal-webhook-dead-letter-retry';
@@ -337,7 +333,8 @@ export async function runDeadLetterAlert({
   persistOnSuccess = null,
   persistFailure = false,
   notSentFinding = 'PAYPAL_WEBHOOK_DEAD_LETTER_ALERT_NOT_SENT',
-  notSentMessage
+  notSentMessage,
+  send = null
 }) {
   if (!needed) {
     if (savedState != null) {
@@ -353,7 +350,9 @@ export async function runDeadLetterAlert({
       return { ...baseAlert, reason: 'THROTTLED' };
     }
   }
-  const sendResult = await sendSupportEmail({ env, fetchImpl, subject, text, idempotencyKey });
+  const sendResult = send
+    ? await send({ env, fetchImpl, subject, text, idempotencyKey })
+    : await sendSupportEmail({ env, fetchImpl, subject, text, idempotencyKey });
   if (sendResult.ok) {
     if (persistFailure && stateName) {
       try { await writePendingAlertFailure(pg, stateName, null); } catch { /* best effort */ }

@@ -74,6 +74,13 @@ const isDirectExecution =
   Boolean(process.argv[1]) && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 
 let requestHandler = null;
+let base44ServiceClientFactory = buildBase44ServiceClient;
+const getBase44ServiceClient = () => base44ServiceClientFactory();
+
+/** Replace the Base44 client factory in tests. */
+export function setBase44ServiceClientFactory(factory = buildBase44ServiceClient) {
+  base44ServiceClientFactory = factory;
+}
 const checkoutAttemptStoreDirectory = process.env.CHECKOUT_ATTEMPT_STORE_DIR || null;
 
 /**
@@ -850,6 +857,14 @@ function getEntityConfig() {
 
 function shouldWriteMetricsToBase44() {
   return (process.env.BASE44_ENABLE_PAYPAL_METRICS ?? "false").toLowerCase() === "true";
+}
+
+function shouldRetryPayPalRevocation(accessRevocation) {
+  if (!accessRevocation || accessRevocation.applied === true || accessRevocation.deduped === true) {
+    return false;
+  }
+  if (accessRevocation.alert && accessRevocation.alert.ok !== true) return true;
+  return accessRevocation.reason === "REVOCATION_FAILED";
 }
 
 function validateConfig() {
@@ -2555,7 +2570,7 @@ if (args.check === true || args["config-check"] === true) {
     if (status !== "SUCCESS") {
       if (shouldWriteMetricsToBase44()) {
         try {
-          const base44 = buildBase44ServiceClient();
+          const base44 = getBase44ServiceClient();
           await writeMetricToBase44(base44, evt, {
             kind: "webhook_verify_failed",
             ok: false,
@@ -2570,7 +2585,7 @@ if (args.check === true || args["config-check"] === true) {
         if (now - lastWebhookAlertAt >= cooldownMs) {
           lastWebhookAlertAt = now;
           try {
-            const base44 = buildBase44ServiceClient();
+            const base44 = getBase44ServiceClient();
             await maybeSendAlert(base44, {
               subject: "PayPal Webhook Verification Failed",
               body: JSON.stringify(
@@ -2682,7 +2697,7 @@ if (args.check === true || args["config-check"] === true) {
     const wantPayoutStatusWrite = shouldWritePayoutStatusFromPayPal() && !!payoutUpdate;
     const payoutBatchUpdate = mapPayPalWebhookToPayoutBatchUpdate(evt);
     const wantPayoutBatchWrite = shouldWritePayoutStatusFromPayPal() && !!payoutBatchUpdate;
-    const base44 = wantWriteEvent || wantMetrics || wantRevenueWrite || wantBase44Reversal || wantPayoutStatusWrite || wantPayoutBatchWrite ? buildBase44ServiceClient() : null;
+    const base44 = wantWriteEvent || wantMetrics || wantRevenueWrite || wantBase44Reversal || wantPayoutStatusWrite || wantPayoutBatchWrite ? getBase44ServiceClient() : null;
 
     if (wantMetrics && base44) {
       await writeMetricToBase44(base44, evt, {
@@ -2736,7 +2751,7 @@ if (args.check === true || args["config-check"] === true) {
           if (now - lastWebhookAlertAt >= cooldownMs) {
             lastWebhookAlertAt = now;
             try {
-              const alertClient = base44 ?? buildBase44ServiceClient();
+              const alertClient = base44 ?? getBase44ServiceClient();
               await maybeSendAlert(alertClient, {
                 subject: "Revenue Creation Failed",
                 body: JSON.stringify(
@@ -2838,7 +2853,7 @@ if (args.check === true || args["config-check"] === true) {
           if (now - lastWebhookAlertAt >= cooldownMs) {
             lastWebhookAlertAt = now;
             try {
-              const alertClient = base44 ?? buildBase44ServiceClient();
+              const alertClient = base44 ?? getBase44ServiceClient();
               await maybeSendAlert(alertClient, {
                 subject: "Payout Item Failure",
                 body: JSON.stringify(
@@ -2933,8 +2948,7 @@ if (args.check === true || args["config-check"] === true) {
       }
     }
 
-    dedupeStore.markDone(dedupeKey);
-    json(res, 200,{
+    const responseBody = {
       ok: true,
       verified: true,
       stored: !!created,
@@ -2968,7 +2982,22 @@ if (args.check === true || args["config-check"] === true) {
       webhook_receipt: webhookReceipt,
       processingMs: Date.now() - startMs,
       summary: buildSummary(evt, { revenueCandidate: revenueEvent ? true : false })
-    });
+    };
+    if (shouldRetryPayPalRevocation(accessRevocation)) {
+      // Both the revocation and its support alert failed. Do not mark the
+      // in-memory dedupe entry done; a PayPal retry stays safe because every
+      // side effect above is idempotent or only runs for other event types.
+      res.setHeader("Retry-After", "60");
+      json(res, 503, {
+        ...responseBody,
+        ok: false,
+        retryable: true,
+        retry_reason: "REVOCATION_AND_ALERT_FAILED"
+      });
+      return;
+    }
+    dedupeStore.markDone(dedupeKey);
+    json(res, 200, responseBody);
   } catch (e) {
     if (shouldAlertOnWebhookErrors()) {
       const now = Date.now();
@@ -2976,7 +3005,7 @@ if (args.check === true || args["config-check"] === true) {
       if (now - lastWebhookAlertAt >= cooldownMs) {
         lastWebhookAlertAt = now;
         try {
-          const base44 = buildBase44ServiceClient();
+          const base44 = getBase44ServiceClient();
           await maybeSendAlert(base44, {
             subject: "PayPal Webhook Error",
             body: JSON.stringify(

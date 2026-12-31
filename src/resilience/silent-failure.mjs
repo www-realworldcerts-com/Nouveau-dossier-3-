@@ -826,14 +826,14 @@ export const FINDING_CATALOG = {
     PAYPAL_WEBHOOK_DEAD_LETTER_RETRY_STALE: {
         domain: 'revenue',
         severity: 'high',
-        title: 'PayPal webhook dead letter retry job has not run recently',
-        impact: 'Pending or stuck failed revocations exist in paypal_webhook_dead_letters, but the retry job has no recent recorded run. The queue looks handled by the schedule while revocations wait forever, so the buyer may keep or lose access.',
-        containment: 'Do not assume pending rows are being retried. Treat the retry job as down until a fresh run is recorded, and revoke or restore listed orders by hand if the wait is long.',
-        obligation: 'Restore the scheduled retry job and confirm it completes a run, then let it work the pending and stuck rows.',
-        remedy: 'Check that the supervisor tick and the Swarm Tick workflow still run `node scripts/retry-paypal-webhook-dead-letters.mjs` every 15 minutes, then run `npm run webhooks:retry-dead-letters` once by hand and confirm the next audit shows a fresh last retry time.',
+        title: 'PayPal webhook dead letter retry command has not run recently',
+        impact: 'Pending or stuck failed revocations exist in paypal_webhook_dead_letters, but the retry command has no recent recorded run. The queue looks handled while revocations wait forever, so the buyer may keep or lose access.',
+        containment: 'Do not assume pending rows are handled. Treat the rows as open until PayPal replays the webhook or the retry command runs, and revoke or restore listed orders by hand if the wait is long.',
+        obligation: 'Let PayPal replay the webhook or run the retry command, then confirm a fresh run and no open rows.',
+        remedy: 'Run `npm run webhooks:retry-dead-letters` by hand after fixing the cause, or wait for PayPal to replay the 503 response, and confirm the next audit shows a fresh last retry time.',
         mitigation: 'Every retry run records its time in silent_failure_baseline, and the audit raises this finding when pending or stuck rows exist and the last run is missing or older than the limit.',
         verification: '`npm run webhooks:retry-dead-letters` records a fresh run and the next audit reports no PAYPAL_WEBHOOK_DEAD_LETTER_RETRY_STALE finding.',
-        owner_action: 'Check the retry schedule and supervisor, run `npm run webhooks:retry-dead-letters`, and confirm the recorded run time is fresh.',
+        owner_action: 'Run `npm run webhooks:retry-dead-letters` or confirm the PayPal replay cleared the row, then verify the recorded run time is fresh.',
         sla_hours: 4
     },
     SHOPIFY_PRICE_DRIFT: {
@@ -2688,7 +2688,7 @@ export function detectSilentFailures({
                 const detail = ageMin == null
                     ? 'No retry run has been recorded.'
                     : `The last retry run was ${ageMin} minute(s) ago.`;
-                add('PAYPAL_WEBHOOK_DEAD_LETTER_RETRY_STALE', `PayPal webhook dead letters exist but the retry job is not running on schedule. ${detail}`, {
+                add('PAYPAL_WEBHOOK_DEAD_LETTER_RETRY_STALE', `PayPal webhook dead letters exist but the retry command has not run recently. ${detail}`, {
                     ...deadLetterData,
                     age_minutes: ageMin,
                     stale_after_minutes: staleAfterMin

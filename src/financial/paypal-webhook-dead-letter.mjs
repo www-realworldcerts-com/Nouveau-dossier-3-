@@ -1,10 +1,11 @@
 /**
  * Durable dead letter store for failed PayPal webhook revocations.
  *
- * A revocation that fails and whose support alert also fails used to rely on a
- * PayPal webhook replay. This store keeps the event fields a retry needs so a
- * retry job can run the revocation again without a replay. Other payload
- * fields, such as buyer details, are removed before the row is saved.
+ * A revocation that fails and whose support alert also fails makes the route
+ * return 503 so PayPal retries the webhook. This store also keeps the event
+ * fields a manual retry needs when PayPal does not replay it, and a successful
+ * replay resolves the row. Other payload fields, such as buyer details, are
+ * removed before the row is saved.
  */
 import { isDeepStrictEqual } from 'node:util';
 
@@ -113,8 +114,6 @@ export function postgresWebhookDeadLetterStore(pg) {
                 resolved_reason = NULL,
                 stuck_reason = NULL,
                 stuck_at = NULL,
-                lease_owner = NULL,
-                lease_expires_at = NULL,
                 updated_at = now()`,
         [
           key,
@@ -143,13 +142,23 @@ export function postgresWebhookDeadLetterStore(pg) {
       };
     },
 
+    async oldestPending() {
+      const result = await pg.query(
+        `SELECT dead_letter_key, created_at
+           FROM paypal_webhook_dead_letters
+          WHERE status = 'PENDING'
+          ORDER BY created_at ASC
+          LIMIT 1`
+      );
+      return result?.rows?.[0] ?? null;
+    },
+
     async listPending({ limit = 10 } = {}) {
       const max = Number.isFinite(Number(limit)) && Number(limit) > 0 ? Math.floor(Number(limit)) : 10;
       const result = await pg.query(
         `SELECT dead_letter_key, event_id, event_type, payload, failure_reason, attempts, created_at
            FROM paypal_webhook_dead_letters
           WHERE status = 'PENDING'
-            AND (lease_expires_at IS NULL OR lease_expires_at < now())
           ORDER BY created_at ASC
           LIMIT $1`,
         [max]
@@ -178,40 +187,12 @@ export function postgresWebhookDeadLetterStore(pg) {
       return Number(result?.rows?.[0]?.attempts ?? 0);
     },
 
-    async claim(deadLetterKey, owner, leaseMs = 5 * 60000) {
-      const result = await pg.query(
-        `UPDATE paypal_webhook_dead_letters
-            SET lease_owner = $2,
-                lease_expires_at = now() + ($3::double precision * interval '1 millisecond'),
-                updated_at = now()
-          WHERE dead_letter_key = $1
-            AND status = 'PENDING'
-            AND (lease_expires_at IS NULL OR lease_expires_at < now())
-          RETURNING dead_letter_key`,
-        [String(deadLetterKey), String(owner), leaseMs]
-      );
-      return (result?.rows?.length ?? 0) > 0;
-    },
-
-    async releaseLease(deadLetterKey, owner) {
-      await pg.query(
-        `UPDATE paypal_webhook_dead_letters
-            SET lease_owner = NULL,
-                lease_expires_at = NULL,
-                updated_at = now()
-          WHERE dead_letter_key = $1 AND lease_owner = $2`,
-        [String(deadLetterKey), String(owner)]
-      );
-    },
-
     async markStuck(deadLetterKey, reason = 'MAX_ATTEMPTS') {
       await pg.query(
         `UPDATE paypal_webhook_dead_letters
             SET status = 'STUCK',
                 stuck_reason = $2,
                 stuck_at = now(),
-                lease_owner = NULL,
-                lease_expires_at = NULL,
                 updated_at = now()
           WHERE dead_letter_key = $1 AND status = 'PENDING'`,
         [String(deadLetterKey), String(reason)]
@@ -227,8 +208,6 @@ export function postgresWebhookDeadLetterStore(pg) {
                 resolved_by = $3,
                 resolved_reason = $4,
                 resolved_at = now(),
-                lease_owner = NULL,
-                lease_expires_at = NULL,
                 updated_at = now()
           WHERE dead_letter_key = $1 AND status IN ('PENDING', 'STUCK')
           RETURNING dead_letter_key`,
@@ -254,9 +233,7 @@ export function postgresWebhookDeadLetterStore(pg) {
                 requeue_count = requeue_count + 1,
                 requeued_at = now(),
                 requeued_by = $4,
-                requeue_reason = $5,
-                lease_owner = NULL,
-                lease_expires_at = NULL
+                requeue_reason = $5
           WHERE dead_letter_key = $1 AND status = 'STUCK'
             AND requeue_count < $2
             AND (requeued_at IS NULL OR requeued_at <= now() - ($3::double precision * interval '1 millisecond'))
@@ -365,7 +342,7 @@ export async function recordDeadLetterRetryRun(pg, at = new Date()) {
   return iso;
 }
 
-export const BACKLOG_ALERT_NAME = 'paypal_webhook_dead_letter_backlog_alert';
+export const STUCK_ALERT_NAME = 'paypal_webhook_dead_letter_stuck_alert';
 
 /** Read a saved pending alert failure, if the last email did not go out. */
 export async function readPendingAlertFailure(pg, name) {
@@ -393,11 +370,7 @@ export async function writePendingAlertFailure(pg, name, value) {
   );
 }
 
-// Backwards-compatible names used by the retry flow.
-export const readBacklogAlertFailure = (pg) => readPendingAlertFailure(pg, BACKLOG_ALERT_NAME);
-export const writeBacklogAlertFailure = (pg, value) => writePendingAlertFailure(pg, BACKLOG_ALERT_NAME, value);
-
-async function readDeadLetterRetryRun(pg) {
+export async function readDeadLetterRetryRun(pg) {
   const result = await pg.query(
     'SELECT value FROM silent_failure_baseline WHERE name = $1',
     [RETRY_RUN_NAME]

@@ -23,8 +23,9 @@ webhook continues without event dedupe.
    transaction.
 5. If revocation fails, the transaction rolls back and the claim row is gone,
    so a retry can act. The support alert runs after the rollback. If the alert
-   succeeds, the failed outcome is saved. If the alert fails, the event goes to
-   the dead letter queue.
+   succeeds, the failed outcome is saved. If the alert fails, the route returns
+   `503` so PayPal retries and saves the event to the dead letter queue. A
+   successful replay resolves that row.
 6. A repeat or concurrent webhook with the same key returns `ALREADY_PROCESSED`
    without a second revocation, email or support alert.
 
@@ -150,26 +151,29 @@ npm run reconcile:refunds -- --resolve order:<ORDER_ID>
 
 ## Dead letter queue for failed revocations
 
-When a revocation fails and its support alert also fails, the event is saved
-to the Postgres table `paypal_webhook_dead_letters` (migration 012). The row
-keeps the full webhook payload, the failure reason and the alert error, with
-status `PENDING`.
+When a revocation fails and its support alert also fails, the route returns
+HTTP `503` with `Retry-After: 60` and `retryable: true`. PayPal retries the
+webhook, and a successful replay clears the row. The event is also saved to
+the Postgres table `paypal_webhook_dead_letters` (migration 012). The row keeps
+the fields a retry needs, the failure reason and the alert error, with status
+`PENDING`.
 
-The `Swarm Tick` workflow (`.github/workflows/swarm-tick.yml`) runs this retry
-every 15 minutes and retries up to 10 pending rows. A row that still fails
-keeps its step red, and the run fails at the final check so support sees it.
-
-Retry the pending events by hand with:
+A successful PayPal replay resolves the row with `resolved_by` set to
+`paypal-webhook-replay`. No scheduled local retry job is required; PayPal's
+retry is the primary path. The retry command remains for manual use when
+PayPal does not replay the event:
 
 ```bash
 npm run webhooks:retry-dead-letters
 ```
 
 Use `--limit <n>` for more events in one run, and `--json` for a machine
-report. Each retry runs through the normal webhook handler, so the claim,
-dedupe, queue write and alert rules are the same as a PayPal replay. A retry
-that revokes access or sends the support alert marks the row `RESOLVED`. A
-retry that fails again keeps the row `PENDING` and increments `attempts`.
+report. Each retry run holds one Postgres advisory lock keyed by the database
+name and app name, so two retry runs do not overlap. There is no per-row lease.
+Each retry runs through the normal webhook handler, so the claim, dedupe, queue
+write and alert rules are the same as a PayPal replay. A retry that revokes
+access or sends the support alert marks the row `RESOLVED`. A retry that fails
+again keeps the row `PENDING` and increments `attempts`.
 
 A pending row is marked `STUCK` when it reaches the attempts cap (default 10)
 or the age limit (default 24 hours). A stuck row is no longer retried. The
@@ -183,7 +187,16 @@ Each retry run records its time in `silent_failure_baseline` (name
 `paypal_webhook_dead_letter_retry`). When pending or stuck rows exist and
 the last run is missing or older than 30 minutes, the audit raises
 `PAYPAL_WEBHOOK_DEAD_LETTER_RETRY_STALE`. Set
-`PAYPAL_WEBHOOK_DEAD_LETTER_RETRY_STALE_MINUTES` to change the limit.
+`PAYPAL_WEBHOOK_DEAD_LETTER_RETRY_STALE_MINUTES` to change the limit. A
+successful PayPal replay resolves the row, and the next retry run or cleanup
+removes old resolved rows.
+
+The independent `PayPal Dead-Letter Retry Watchdog` workflow
+(`.github/workflows/dead-letter-retry-watchdog.yml`) runs on its own schedule
+and emails support when pending or stuck rows exist and the last retry run is
+missing or stale. Run it by hand with
+`npm run webhooks:retry-dead-letters:watchdog`. The alert repeats at most once
+per `PAYPAL_WEBHOOK_DEAD_LETTER_RETRY_WATCHDOG_COOLDOWN_MS` (default 24 hours).
 
 After a manual repair, clear a stuck row with the owner command:
 

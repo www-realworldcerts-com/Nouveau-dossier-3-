@@ -4,7 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import '../src/load-env.mjs';
 import { heartbeatPath, writeHeartbeat } from '../src/swarm/loop-health.mjs';
-import { runFulfillmentDrain, runTickAudit, runWebhookDeadLetterRetry } from '../src/swarm/tick-audit.mjs';
+import { runFulfillmentDrain, runTickAudit } from '../src/swarm/tick-audit.mjs';
 
 /**
  * Long-lived supervisor for local/VM deployment (`npm start`).
@@ -108,16 +108,6 @@ async function loop() {
             } else if (audit.code !== 0) {
                 console.error(`tick audit exited ${audit.code}; see logs above`);
             }
-        }
-
-        // Same scheduled step as the CI workflow: retry PayPal webhook
-        // revocations saved in the dead letter queue every 15 minutes.
-        const deadLetters = await runWebhookDeadLetterRetry({ root: ROOT_DIR });
-        if (stopping) break;
-        if (deadLetters.timedOut) {
-            console.error('webhook dead letter retry timed out; pending revocations may remain');
-        } else if (deadLetters.code !== 0) {
-            console.error(`webhook dead letter retry exited ${deadLetters.code}; pending revocations may still need manual action`);
         }
 
         if (code === 0) {

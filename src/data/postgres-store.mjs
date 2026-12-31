@@ -89,6 +89,20 @@ export async function withPostgresTransaction(client, work) {
   }
 }
 
+/** Close every cached pool and clear the cache. */
+export async function closePostgresClients() {
+  const pending = [...sharedClients.values()];
+  sharedClients.clear();
+  await Promise.all(pending.map(async (clientPromise) => {
+    try {
+      const client = await clientPromise;
+      await client?.end?.();
+    } catch {
+      // A client that failed to open has nothing to close.
+    }
+  }));
+}
+
 /** Test helper: clear cached clients after replacing the pool factory. */
 export function resetPostgresRuntimeForTests() {
   sharedClients.clear();

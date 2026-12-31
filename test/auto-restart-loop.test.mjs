@@ -24,7 +24,7 @@ function waitForFile(file, timeoutMs) {
     });
 }
 
-test('the npm start supervisor runs the dead letter retry after the first tick, then stops cleanly', async () => {
+test('the npm start supervisor runs the first tick, then stops cleanly', async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'swarm-supervisor-'));
     fs.mkdirSync(path.join(root, 'data'), { recursive: true });
     fs.mkdirSync(path.join(root, 'scripts'), { recursive: true });
@@ -32,10 +32,6 @@ test('the npm start supervisor runs the dead letter retry after the first tick, 
     fs.writeFileSync(
         path.join(root, 'scripts', 'swarm-tick.mjs'),
         'import fs from "node:fs";\nfs.writeFileSync("data/tick.ran", new Date().toISOString());\nprocess.exit(0);\n'
-    );
-    fs.writeFileSync(
-        path.join(root, 'scripts', 'retry-paypal-webhook-dead-letters.mjs'),
-        'import fs from "node:fs";\nfs.writeFileSync("data/dead-letter-retry.ran", new Date().toISOString());\nprocess.exit(0);\n'
     );
 
     const env = {
@@ -62,9 +58,7 @@ test('the npm start supervisor runs the dead letter retry after the first tick, 
         const lockFile = path.join(root, 'data', 'swarm-loop.lock');
         await waitForFile(lockFile, 15000);
 
-        const retryMarker = path.join(root, 'data', 'dead-letter-retry.ran');
-        await waitForFile(retryMarker, 30000);
-        assert.ok(fs.existsSync(path.join(root, 'data', 'tick.ran')), 'the tick must have run before the dead letter retry');
+        await waitForFile(path.join(root, 'data', 'tick.ran'), 30000);
 
         const pid = Number(fs.readFileSync(lockFile, 'utf8').trim());
         assert.ok(Number.isFinite(pid), 'the lock file must contain the supervisor pid');

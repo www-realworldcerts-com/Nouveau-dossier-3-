@@ -46,7 +46,24 @@ resetPostgresRuntimeForTests();
 
 delete process.env.FULFILLMENT_QUEUE_FILE;
 
-const { getRequestHandler } = await import('../src/paypal-webhook-server.mjs');
+const { getRequestHandler, setBase44ServiceClientFactory } = await import('../src/paypal-webhook-server.mjs');
+
+function writeLedgerCapture(captureId, amount = 19) {
+    fs.mkdirSync(process.env.REVENUE_LEDGER_DIR, { recursive: true });
+    fs.writeFileSync(
+        path.join(process.env.REVENUE_LEDGER_DIR, `revenue_${captureId}.json`),
+        JSON.stringify({
+            event_id: `capture_${captureId}`,
+            amount,
+            currency: 'USD',
+            occurred_at: '2026-12-26T00:00:00.000Z',
+            source: 'paypal',
+            status: 'VERIFIED',
+            verification_proof: { type: 'psp_transaction_id', psp_id: captureId },
+            metadata: { kind: 'client_to_owner', paypal_capture_id: captureId }
+        })
+    );
+}
 
 function jsonResponse(body) {
     return {
@@ -231,10 +248,18 @@ test('failed support alert through the route is retried after release', async t 
     };
 
     const first = await postWebhook(firstEvent);
-    assert.equal(first.statusCode, 200, first.body);
+    assert.equal(first.statusCode, 503, first.body);
+    assert.equal(first.headers['Retry-After'], '60');
     const firstBody = JSON.parse(first.body);
+    assert.equal(firstBody.ok, false);
+    assert.equal(firstBody.retryable, true);
     assert.equal(firstBody.accessRevocation.reason, 'ORDER_NOT_FOUND');
     assert.equal(firstBody.accessRevocation.alert.ok, false);
+    const pendingDeadLetter = (await db.query(
+      "SELECT status FROM paypal_webhook_dead_letters WHERE dead_letter_key = 'refund:' || $1",
+      [refundId]
+    )).rows[0];
+    assert.equal(pendingDeadLetter.status, 'PENDING');
 
     // Retry with a working Resend, distinct event ID, same refund ID.
     globalThis.fetch = async (url, init) => {
@@ -253,6 +278,13 @@ test('failed support alert through the route is retried after release', async t 
     const secondBody = JSON.parse(second.body);
     assert.equal(secondBody.accessRevocation.reason, 'ORDER_NOT_FOUND');
     assert.equal(secondBody.accessRevocation.alert.ok, true);
+    const resolvedDeadLetter = (await db.query(
+      "SELECT status, resolved_outcome, resolved_by FROM paypal_webhook_dead_letters WHERE dead_letter_key = 'refund:' || $1",
+      [refundId]
+    )).rows[0];
+    assert.equal(resolvedDeadLetter.status, 'RESOLVED');
+    assert.equal(resolvedDeadLetter.resolved_by, 'paypal-webhook-replay');
+    assert.equal(resolvedDeadLetter.resolved_outcome, 'ORDER_NOT_FOUND');
 
     // Third request is deduped by claim store (same refund ID).
     const thirdEvent = { ...firstEvent, id: 'WH-REPLAY-ALERT-C' };
@@ -260,6 +292,195 @@ test('failed support alert through the route is retried after release', async t 
     const thirdBody = JSON.parse(third.body);
     assert.equal(thirdBody.accessRevocation.deduped, true);
     assert.equal(thirdBody.accessRevocation.reason, 'ALREADY_PROCESSED');
+});
+
+test('double failure returns 503 and a PayPal replay is safe across the whole route', async t => {
+    const refundId = 'REFUND-REPLAY-RETRY-1';
+    const captureId = 'CAP-REPLAY-RETRY-1';
+    writeLedgerCapture(captureId);
+    let resendCalls = 0;
+    let resendUp = false;
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async (url, init) => {
+        if (String(url).includes('/v1/oauth2/token')) return jsonResponse({ access_token: 'token-1', expires_in: 3600 });
+        if (String(url).includes('/v1/notifications/verify-webhook-signature')) return jsonResponse({ verification_status: 'SUCCESS' });
+        if (String(url).includes('api.resend.com')) {
+            resendCalls += 1;
+            if (!resendUp) {
+                return { ok: false, status: 500, headers: { get: () => 'application/json' }, text: async () => JSON.stringify({ message: 'fail' }), json: async () => ({ message: 'fail' }) };
+            }
+            return jsonResponse({ id: `email-${resendCalls}` });
+        }
+        throw new Error(`unexpected fetch: ${url}`);
+    };
+    t.after(() => { globalThis.fetch = originalFetch; });
+
+    const event = {
+        id: 'WH-REPLAY-RETRY-1',
+        event_type: 'PAYMENT.CAPTURE.REFUNDED',
+        resource: {
+            id: refundId,
+            amount: { value: '19.00', currency_code: 'USD' },
+            links: [{ rel: 'up', href: `https://api.paypal.com/v2/payments/captures/${captureId}` }]
+        }
+    };
+
+    const first = await postWebhook(event);
+    assert.equal(first.statusCode, 503, first.body);
+    assert.equal(first.headers['Retry-After'], '60');
+    const firstBody = JSON.parse(first.body);
+    assert.equal(firstBody.retryable, true);
+    assert.equal(firstBody.accessRevocation.reason, 'ORDER_NOT_FOUND');
+    assert.equal(firstBody.accessRevocation.alert.ok, false);
+    assert.equal(firstBody.reversal.applied, true);
+    const reversalFiles = () => fs.readdirSync(process.env.REVENUE_LEDGER_DIR).filter((name) => name.startsWith('reversal_'));
+    assert.equal(reversalFiles().length, 1);
+
+    resendUp = true;
+    const replay = await postWebhook(event);
+    assert.equal(replay.statusCode, 200, replay.body);
+    const replayBody = JSON.parse(replay.body);
+    assert.equal(replayBody.retryable, undefined);
+    assert.equal(replayBody.accessRevocation.reason, 'ORDER_NOT_FOUND');
+    assert.equal(replayBody.accessRevocation.alert.ok, true);
+    assert.equal(replayBody.reversal.reason, 'already_reversed');
+    assert.equal(reversalFiles().length, 1, 'the replay writes no second reversal');
+    assert.equal(resendCalls, 2, 'one failed alert attempt and one successful replay alert');
+
+    const deadLetter = (await db.query(
+      "SELECT status, resolved_by, resolved_outcome FROM paypal_webhook_dead_letters WHERE dead_letter_key = 'refund:' || $1",
+      [refundId]
+    )).rows[0];
+    assert.equal(deadLetter.status, 'RESOLVED');
+    assert.equal(deadLetter.resolved_by, 'paypal-webhook-replay');
+    assert.equal(deadLetter.resolved_outcome, 'ORDER_NOT_FOUND');
+    const claim = (await db.query(
+      "SELECT outcome FROM paypal_webhook_events WHERE event_id = 'refund:' || $1",
+      [refundId]
+    )).rows[0];
+    assert.equal(claim.outcome, 'ORDER_NOT_FOUND');
+});
+
+test('a 503 replay with Base44 writes enabled keeps event, revenue and reversal rows single', async t => {
+    const base44Env = {
+        SWARM_LIVE: 'true',
+        NO_PLATFORM_WALLET: 'true',
+        BASE44_ENABLE_PAYPAL_WEBHOOK_WRITE: 'true',
+        BASE44_ENABLE_REVENUE_FROM_PAYPAL: 'true',
+        BASE44_ENABLE_PAYPAL_METRICS: 'false',
+        BASE44_APP_ID: 'replay-test-app',
+        BASE44_SERVICE_TOKEN: 'replay-test-token'
+    };
+    const previousEnv = Object.fromEntries(Object.keys(base44Env).map((key) => [key, process.env[key]]));
+    Object.assign(process.env, base44Env);
+    t.after(() => {
+        for (const [key, value] of Object.entries(previousEnv)) {
+            if (value === undefined) delete process.env[key];
+            else process.env[key] = value;
+        }
+    });
+
+    const refundId = 'REFUND-REPLAY-BASE44-1';
+    const captureId = '3C679366HH908993F';
+    writeLedgerCapture(captureId);
+    let resendCalls = 0;
+    let resendUp = false;
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async (url, init) => {
+        if (String(url).includes('/v1/oauth2/token')) return jsonResponse({ access_token: 'token-1', expires_in: 3600 });
+        if (String(url).includes('/v1/notifications/verify-webhook-signature')) return jsonResponse({ verification_status: 'SUCCESS' });
+        if (String(url).includes('api.resend.com')) {
+            resendCalls += 1;
+            if (!resendUp) {
+                return { ok: false, status: 500, headers: { get: () => 'application/json' }, text: async () => JSON.stringify({ message: 'fail' }), json: async () => ({ message: 'fail' }) };
+            }
+            return jsonResponse({ id: `email-${resendCalls}` });
+        }
+        throw new Error(`unexpected fetch: ${url}`);
+    };
+    t.after(() => { globalThis.fetch = originalFetch; });
+
+    const records = { PayPalWebhookEvent: [], RevenueEvent: [], PayPalMetric: [] };
+    let nextId = 0;
+    const entity = (name) => ({
+        list: async (_sort, limit = 50, offset = 0) =>
+            records[name].slice(offset, offset + limit).map((row) => ({ ...row })),
+        filter: async (filter = {}) =>
+            records[name]
+                .filter((row) => Object.entries(filter).every(([key, value]) => row[key] === value))
+                .map((row) => ({ ...row })),
+        create: async (data) => {
+            const row = { id: `${name}_${++nextId}`, ...data };
+            records[name].push(row);
+            return { ...row };
+        }
+    });
+    const fakeBase44 = {
+        asServiceRole: {
+            entities: new Proxy({}, { get: (_target, name) => entity(String(name)) })
+        }
+    };
+    setBase44ServiceClientFactory(() => fakeBase44);
+    t.after(() => setBase44ServiceClientFactory());
+    const readBase44 = () => ({ events: records.PayPalWebhookEvent, revenue: records.RevenueEvent });
+    const reversalFiles = () => fs.readdirSync(process.env.REVENUE_LEDGER_DIR).filter((name) => name.startsWith('reversal_'));
+
+    const captureEvent = {
+        id: 'WH-REPLAY-BASE44-CAPTURE-1',
+        event_type: 'PAYMENT.CAPTURE.COMPLETED',
+        resource: {
+            id: captureId,
+            amount: { value: '19.00', currency_code: 'USD' },
+            status: 'COMPLETED'
+        }
+    };
+    const captured = await postWebhook(captureEvent);
+    assert.equal(captured.statusCode, 200, captured.body);
+    const capturedBody = JSON.parse(captured.body);
+    assert.equal(capturedBody.revenueStored, true);
+    const afterCapture = readBase44();
+    assert.equal(afterCapture.events.length, 1, 'the capture event is written once');
+    assert.equal(afterCapture.revenue.length, 1, 'the capture revenue row is written once');
+
+    const reversalsBeforeRefund = reversalFiles().length;
+    const refundEvent = {
+        id: 'WH-REPLAY-BASE44-REFUND-1',
+        event_type: 'PAYMENT.CAPTURE.REFUNDED',
+        resource: {
+            id: refundId,
+            amount: { value: '19.00', currency_code: 'USD' },
+            links: [{ rel: 'up', href: `https://api.paypal.com/v2/payments/captures/${captureId}` }]
+        }
+    };
+
+    const first = await postWebhook(refundEvent);
+    assert.equal(first.statusCode, 503, first.body);
+    const firstBody = JSON.parse(first.body);
+    assert.equal(firstBody.retryable, true);
+    assert.equal(firstBody.reversal.base44.applied, true);
+    assert.equal(firstBody.reversal.base44.reason, 'reversed');
+    const afterFirst = readBase44();
+    assert.equal(afterFirst.events.length, 2, 'the refund event is written once');
+    assert.equal(afterFirst.revenue.length, 2, 'the capture row and one reversal row exist');
+    assert.equal(afterFirst.revenue.filter((row) => Number(row.amount) < 0).length, 1);
+    assert.equal(reversalFiles().length, reversalsBeforeRefund + 1);
+
+    resendUp = true;
+    const replay = await postWebhook(refundEvent);
+    assert.equal(replay.statusCode, 200, replay.body);
+    const replayBody = JSON.parse(replay.body);
+    assert.equal(replayBody.eventDeduped, true);
+    assert.equal(replayBody.reversal.base44.applied, false);
+    assert.equal(replayBody.reversal.base44.reason, 'already_reversed');
+    assert.equal(replayBody.reversal.reason, 'already_reversed');
+    const afterReplay = readBase44();
+    assert.equal(afterReplay.events.length, 2, 'the replay writes no second Base44 event');
+    assert.equal(afterReplay.events.filter((row) => row.event_id === refundEvent.id).length, 1);
+    assert.equal(afterReplay.revenue.length, 2, 'the replay writes no second Base44 revenue or reversal row');
+    assert.equal(afterReplay.revenue.filter((row) => Number(row.amount) > 0).length, 1, 'the capture revenue row stays single');
+    assert.equal(afterReplay.revenue.filter((row) => Number(row.amount) < 0).length, 1, 'the reversal row stays single');
+    assert.equal(reversalFiles().length, reversalsBeforeRefund + 1, 'the replay writes no second local reversal');
+    assert.equal(resendCalls, 2, 'one failed alert attempt and one successful replay alert');
 });
 
 test('failed restore support alert through the route is retried after release', async t => {
@@ -321,8 +542,9 @@ test('failed restore support alert through the route is retried after release', 
     };
 
     const first = await postWebhook(event);
-    assert.equal(first.statusCode, 200, first.body);
+    assert.equal(first.statusCode, 503, first.body);
     const firstBody = JSON.parse(first.body);
+    assert.equal(firstBody.retryable, true);
     assert.equal(firstBody.accessRevocation.reason, 'QUEUE_WRITE_FAILED');
     assert.equal(firstBody.accessRevocation.alert.ok, false);
 

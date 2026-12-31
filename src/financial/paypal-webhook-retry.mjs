@@ -1,9 +1,9 @@
 import crypto from 'node:crypto';
 
-import { getPostgresClient, postgresUrlFromEnv } from '../data/postgres-store.mjs';
+import { getPostgresClient } from '../data/postgres-store.mjs';
 import { processPayPalRevocationEvent } from './access-revocation.mjs';
 import { DEFAULT_SUPPORT_EMAIL, sendResendEmail } from './fulfillment-service.mjs';
-import { postgresWebhookDeadLetterStore, recordDeadLetterRetryRun, writePendingAlertFailure, BACKLOG_ALERT_NAME } from './paypal-webhook-dead-letter.mjs';
+import { postgresWebhookDeadLetterStore, recordDeadLetterRetryRun, readDeadLetterRetryRun, readPendingAlertFailure, writePendingAlertFailure, STUCK_ALERT_NAME } from './paypal-webhook-dead-letter.mjs';
 
 /**
  * Outcomes that mean a dead-lettered revocation no longer needs a retry: the
@@ -19,7 +19,9 @@ export const DEAD_LETTER_REQUEUE_COOLDOWN_MINUTES = 360;
 export const DEAD_LETTER_RETENTION_DAYS = 90;
 export const DEAD_LETTER_ALERT_PENDING_LIMIT = 5;
 export const DEAD_LETTER_ALERT_AGE_HOURS = 1;
-export const DEAD_LETTER_LEASE_MINUTES = 5;
+export const DEAD_LETTER_RETRY_STALE_MINUTES = 30;
+export const DEAD_LETTER_RETRY_WATCHDOG_COOLDOWN_MS = 24 * 3600000;
+export const ADVISORY_LOCK_APP_NAME = 'realworldcerts:paypal-webhook-dead-letter-retry';
 const MIGRATE_HINT = 'Run npm run db:migrate first.';
 
 export async function assertDeadLetterSchema(pg) {
@@ -55,13 +57,6 @@ export async function assertDeadLetterSchema(pg) {
     throw new Error(
       'Dead letter retry needs migration 018_paypal_webhook_dead_letters_audit: ' +
       `paypal_webhook_dead_letters is missing ${missingAudit.join(', ')}. ${MIGRATE_HINT}`
-    );
-  }
-  const missingLease = ['lease_owner', 'lease_expires_at'].filter((column) => !found.has(column));
-  if (missingLease.length > 0) {
-    throw new Error(
-      'Dead letter retry needs migration 019_paypal_webhook_dead_letters_lease: ' +
-      `paypal_webhook_dead_letters is missing ${missingLease.join(', ')}. ${MIGRATE_HINT}`
     );
   }
 }
@@ -117,63 +112,117 @@ function isSettled(result) {
   return SETTLED_REASONS.has(String(result.reason ?? ''));
 }
 
+async function sendSupportEmail({ env, fetchImpl, subject, text, idempotencyKey }) {
+  const supportEmail = String(env.FULFILLMENT_SUPPORT_EMAIL || DEFAULT_SUPPORT_EMAIL).trim();
+  const fromEmail = String(env.FULFILLMENT_FROM_EMAIL || 'billing@realworldcerts.com').trim();
+  const apiKey = String(env.RESEND_API_KEY || '').trim();
+  const alert = { attempted: true, ok: false, reason: null, id: null, to: supportEmail };
+  try {
+    const result = await sendResendEmail(
+      { to: supportEmail, subject, text, idempotencyKey },
+      { fetchImpl, apiKey, from: fromEmail }
+    );
+    alert.ok = result.ok === true;
+    alert.id = result.id ?? null;
+    alert.reason = result.ok ? null : (result.reason ?? result.error ?? 'EMAIL_FAILED');
+  } catch (error) {
+    alert.reason = String(error?.message ?? error).slice(0, 300);
+  }
+  return alert;
+}
+
+async function sendDeadLetterAlert({ pg, env, fetchImpl, now, stateName = null, subject, text, idempotencyKey, description }) {
+  const alert = await sendSupportEmail({ env, fetchImpl, subject, text, idempotencyKey });
+  if (alert.ok) {
+    if (stateName) {
+      try { await writePendingAlertFailure(pg, stateName, null); } catch { /* best effort */ }
+    }
+  } else {
+    process.stderr.write(
+      `FINDING PAYPAL_WEBHOOK_DEAD_LETTER_ALERT_NOT_SENT [critical] ` +
+      `Support was not emailed about ${description} (${alert.reason ?? 'unknown'}).\n`
+    );
+    if (stateName) {
+      try {
+        await writePendingAlertFailure(pg, stateName, {
+          ok: false,
+          at: new Date(now).toISOString(),
+          idempotencyKey
+        });
+      } catch { /* the finding above already reports the missed alert */ }
+    }
+  }
+  return alert;
+}
+
+/** Stable signed 64-bit key from the fixed app name and database name. */
+export function advisoryLockKeyForDatabase(databaseName) {
+  const name = String(databaseName ?? '').trim();
+  return crypto
+    .createHash('sha256')
+    .update(`${ADVISORY_LOCK_APP_NAME}:${name}`)
+    .digest()
+    .readBigInt64BE(0)
+    .toString();
+}
+
+/** Read the database name from Postgres so URL formats share one lock key. */
+export async function advisoryLockKey(pg) {
+  if (!pg || typeof pg.query !== 'function') {
+    throw new Error('Advisory lock key needs a Postgres client.');
+  }
+  const result = await pg.query('SELECT current_database() AS name');
+  const databaseName = String(result?.rows?.[0]?.name ?? '').trim();
+  if (!databaseName) {
+    throw new Error('Could not read current_database() for the dead letter retry lock.');
+  }
+  return advisoryLockKeyForDatabase(databaseName);
+}
+
+async function acquireAdvisoryLock(pool) {
+  const conn = await pool.connect();
+  try {
+    const key = await advisoryLockKey(conn);
+    const result = await conn.query('SELECT pg_try_advisory_lock($1::bigint) AS locked', [key]);
+    if (result?.rows?.[0]?.locked !== true) {
+      conn.release();
+      return null;
+    }
+    return {
+      pg: conn,
+      release: async () => {
+        try { await conn.query('SELECT pg_advisory_unlock($1::bigint)', [key]); } catch {}
+        try { conn.release(); } catch {}
+      }
+    };
+  } catch (error) {
+    try { conn.release(); } catch {}
+    throw error;
+  }
+}
+
 /**
  * Re-run pending dead letter events. Each event goes through the normal
  * webhook handler, so the claim, queue write, support alert and dedupe rules
  * are the same as a PayPal replay. A row that reaches its attempts cap or age
  * limit is marked STUCK and is not retried again.
  */
-export function advisoryLockKey(env = process.env) {
-  // Derive a stable signed 64-bit key from the app name and the database URL,
-  // so unrelated jobs on the same Postgres server use different keys.
-  const input = `realworldcerts:paypal-webhook-dead-letter-retry:${postgresUrlFromEnv(env) || ''}`;
-  const buf = crypto.createHash('sha256').update(input).digest();
-  let value = 0n;
-  for (let i = 0; i < 8; i += 1) value = (value << 8n) | BigInt(buf[i]);
-  if (value >= 2n ** 63n) value -= 2n ** 64n;
-  return value.toString();
-}
-
-async function acquireAdvisoryLock(pool, key) {
-  if (typeof pool?.connect !== 'function') {
-    return { pg: pool, release: async () => {} };
-  }
-  const conn = await pool.connect();
-  const result = await conn.query('SELECT pg_try_advisory_lock($1::bigint) AS locked', [key]);
-  if (result?.rows?.[0]?.locked !== true) {
-    conn.release();
-    return { locked: true };
-  }
-  return {
-    pg: conn,
-    release: async () => {
-      try { await conn.query('SELECT pg_advisory_unlock($1::bigint)', [key]); } catch {}
-      try { conn.release(); } catch {}
-    }
-  };
-}
-
 export async function retryPaypalWebhookDeadLetters({
   env = process.env,
   client = null,
   limit = 10,
   now = new Date(),
-  fetchImpl = globalThis.fetch,
-  lock = true
+  fetchImpl = globalThis.fetch
 } = {}) {
   const pool = client || await getPostgresClient(env);
   if (!pool) throw new Error('Dead letter retry needs Postgres: set DATABASE_URL.');
   const maxAttempts = positiveInt(env.PAYPAL_WEBHOOK_DEAD_LETTER_MAX_ATTEMPTS, DEAD_LETTER_MAX_ATTEMPTS);
   const maxAgeHours = positiveNumber(env.PAYPAL_WEBHOOK_DEAD_LETTER_MAX_AGE_HOURS, DEAD_LETTER_MAX_AGE_HOURS);
   const retentionDays = positiveNumber(env.PAYPAL_WEBHOOK_DEAD_LETTER_RETENTION_DAYS, DEAD_LETTER_RETENTION_DAYS);
-  const advisoryKey = advisoryLockKey(env);
-  // Hold a session advisory lock on one connection for the whole run. It
-  // releases on its own if the process dies. Skip the lock when a test client
-  // is injected, since the pool may be a single connection.
-  const lockHandle = lock && !client
-    ? await acquireAdvisoryLock(pool, advisoryKey)
-    : { pg: pool, release: async () => {} };
-  if (lockHandle.locked) {
+  // Hold one session advisory lock for the whole run. It releases on its own
+  // if the process dies. Tests inject a client and run the work directly.
+  const lockHandle = client ? { pg: pool, release: async () => {} } : await acquireAdvisoryLock(pool);
+  if (!lockHandle) {
     return {
       at: new Date(now).toISOString(),
       locked: true,
@@ -194,6 +243,7 @@ export async function retryPaypalWebhookDeadLetters({
   const store = postgresWebhookDeadLetterStore(pg);
   const maxAgeMs = maxAgeHours * 3600000;
   const nowMs = new Date(now).getTime();
+  const oldestPending = await store.oldestPending();
   const before = await store.counts();
   const retryLimit = Number.isFinite(Number(limit)) && Number(limit) > 0 ? Math.floor(Number(limit)) : 10;
   // Fetch more than the retry limit so rows that are marked STUCK do not
@@ -208,7 +258,6 @@ export async function retryPaypalWebhookDeadLetters({
     newlyStuck.push({ dead_letter_key: key, reason });
   }
   let retried = 0;
-  const workerId = `pid-${process.pid}-${Date.now()}`;
 
   for (const row of pendingRows) {
     const key = row.dead_letter_key;
@@ -226,53 +275,47 @@ export async function retryPaypalWebhookDeadLetters({
       // The retry batch is full; leave this row pending for the next run.
       continue;
     }
-    // Claim a per-row lease so a second worker does not retry the same row.
-    const claimed = await store.claim(key, workerId, DEAD_LETTER_LEASE_MINUTES * 60000).catch(() => false);
-    if (!claimed) continue;
     retried += 1;
 
+    let result = null;
+    let failure = null;
     try {
-      let result = null;
-      let failure = null;
+      result = await processPayPalRevocationEvent(row.payload, {
+        env,
+        client: pg,
+        now,
+        fetchImpl,
+        resolveDeadLetterOnSuccess: false
+      });
+    } catch (error) {
+      failure = { reason: 'RETRY_FAILED', error: String(error?.message ?? error).slice(0, 300) };
       try {
-        result = await processPayPalRevocationEvent(row.payload, {
-          env,
-          client: pg,
-          now,
-          fetchImpl
-        });
-      } catch (error) {
-        failure = { reason: 'RETRY_FAILED', error: String(error?.message ?? error).slice(0, 300) };
-        try {
-          await store.noteFailure(key, failure);
-        } catch {
-          // The row stays pending; the next run tries again or marks it stuck.
-        }
+        await store.noteFailure(key, failure);
+      } catch {
+        // The row stays pending; the next run tries again or marks it stuck.
       }
+    }
 
-      if (result && isSettled(result)) {
-        await store.resolve(key, result.reason, {
-          owner: 'paypal-webhook-retry',
-          reason: `automatic retry: ${result.reason}`
-        });
-        resolved.push({
-          dead_letter_key: key,
-          reason: result.reason,
-          ...(result.deduped ? { deduped: true } : {})
-        });
-        continue;
-      }
+    if (result && isSettled(result)) {
+      await store.resolve(key, result.reason, {
+        owner: 'paypal-webhook-retry',
+        reason: `automatic retry: ${result.reason}`
+      });
+      resolved.push({
+        dead_letter_key: key,
+        reason: result.reason,
+        ...(result.deduped ? { deduped: true } : {})
+      });
+      continue;
+    }
 
-      // The handler recorded its own attempt when it failed without throwing.
-      if (!failure) failure = { reason: result?.reason ?? 'UNKNOWN', error: result?.error ?? null };
-      attempts = await store.attemptCount(key).catch(() => attempts + 1);
-      if (attempts >= maxAttempts) {
-        await markStuck(key, 'MAX_ATTEMPTS');
-      } else {
-        stillPending.push({ dead_letter_key: key, ...failure });
-      }
-    } finally {
-      await store.releaseLease(key, workerId).catch(() => {});
+    // The handler recorded its own attempt when it failed without throwing.
+    if (!failure) failure = { reason: result?.reason ?? 'UNKNOWN', error: result?.error ?? null };
+    attempts = await store.attemptCount(key).catch(() => attempts + 1);
+    if (attempts >= maxAttempts) {
+      await markStuck(key, 'MAX_ATTEMPTS');
+    } else {
+      stillPending.push({ dead_letter_key: key, ...failure });
     }
   }
 
@@ -300,7 +343,6 @@ export async function retryPaypalWebhookDeadLetters({
   // Notify support when the backlog is large or old. The retry run is the
   // natural place for this: it already knows the counts and the oldest row.
   const { pendingLimit, ageHours } = deadLetterAlertPolicy(env);
-  const oldestPending = pendingRows[0] ?? null;
   const oldestCreatedMs = oldestPending?.created_at
     ? new Date(oldestPending.created_at).getTime()
     : NaN;
@@ -324,9 +366,6 @@ export async function retryPaypalWebhookDeadLetters({
     conditions: alertConditions
   };
   if (alertConditions.length > 0) {
-    const fromEmail = String(env.FULFILLMENT_FROM_EMAIL || 'billing@realworldcerts.com').trim();
-    const apiKey = String(env.RESEND_API_KEY || '').trim();
-    const alertSubject = 'ACTION REQUIRED: PayPal webhook dead letters need attention';
     const text = [
       'PayPal webhook dead letters need attention.',
       `Pending: ${after.pending}`,
@@ -337,104 +376,77 @@ export async function retryPaypalWebhookDeadLetters({
     ].filter(Boolean).join('\n\n');
     const idempotencyKey = crypto
       .createHash('sha256')
-      .update(
-        JSON.stringify([
-          supportEmail,
-          'dead-letter-backlog',
-          after.pending,
-          oldestPending?.dead_letter_key ?? null,
-          alertConditions
-        ])
-      )
+      .update(JSON.stringify([
+        supportEmail,
+        'dead-letter-backlog',
+        after.pending,
+        oldestPending?.dead_letter_key ?? null,
+        alertConditions
+      ]))
       .digest('hex');
-    alert = { ...alert, attempted: true, reason: null };
-    try {
-      const result = await sendResendEmail(
-        { to: supportEmail, subject: alertSubject, text, idempotencyKey },
-        { fetchImpl, apiKey, from: fromEmail }
-      );
-      alert.ok = result.ok === true;
-      alert.id = result.id ?? null;
-      alert.reason = result.ok ? null : (result.reason ?? result.error ?? 'EMAIL_FAILED');
-      if (result.ok) {
-        try { await writePendingAlertFailure(pg, BACKLOG_ALERT_NAME, null); } catch { /* best effort */ }
-      } else {
-        process.stderr.write(
-          `FINDING PAYPAL_WEBHOOK_DEAD_LETTER_ALERT_NOT_SENT [critical] ` +
-          `Support was not emailed about the dead letter backlog (${result.reason ?? result.error ?? 'unknown'}).\n`
-        );
-      }
-    } catch (error) {
-      alert.ok = false;
-      alert.id = null;
-      alert.reason = String(error?.message ?? error).slice(0, 300);
-      process.stderr.write(
-        `FINDING PAYPAL_WEBHOOK_DEAD_LETTER_ALERT_NOT_SENT [critical] ` +
-        `Support was not emailed about the dead letter backlog: ${alert.reason}.\n`
-      );
-    }
-    if (!alert.ok) {
-      try {
-        await writePendingAlertFailure(pg, BACKLOG_ALERT_NAME, {
-          ok: false,
-          at: new Date(now).toISOString(),
-          idempotencyKey
-        });
-      } catch { /* the finding above already reports the missed alert */ }
-    }
-  } else {
-    // No alert needed now: clear any saved failure so it does not linger.
-    try { await writePendingAlertFailure(pg, BACKLOG_ALERT_NAME, null); } catch { /* best effort */ }
+    alert = {
+      ...alert,
+      ...(await sendDeadLetterAlert({
+        pg,
+        env,
+        fetchImpl,
+        now,
+        subject: 'ACTION REQUIRED: PayPal webhook dead letters need attention',
+        text,
+        idempotencyKey,
+        description: 'the dead letter backlog'
+      }))
+    };
   }
 
   // Alert support when rows turn STUCK during this run, so a row that reached
-  // the retry limit is not silent. The run still fails red (see CLI exit code).
-  const stuckAlertNeeded = newlyStuck.length > 0;
+  // the retry limit is not silent. If that email failed, retry it on later
+  // runs while stuck rows remain. The run still fails red (see CLI exit code).
+  const savedStuckAlertFailure = await readPendingAlertFailure(pg, STUCK_ALERT_NAME).catch(() => null);
+  const retryingStuckAlert = after.stuck > 0 && savedStuckAlertFailure != null;
+  const stuckAlertNeeded = newlyStuck.length > 0 || retryingStuckAlert;
+  const stuckAlertItems = retryingStuckAlert
+    ? stuck.map((row) => ({
+        dead_letter_key: row.dead_letter_key,
+        reason: row.stuck_reason ?? row.failure_reason ?? 'STUCK'
+      }))
+    : newlyStuck;
   let stuckAlert = {
     attempted: false,
     ok: null,
     reason: 'NOT_NEEDED',
     id: null,
     to: supportEmail,
-    keys: newlyStuck.map((item) => item.dead_letter_key),
+    keys: stuckAlertItems.map((item) => item.dead_letter_key),
     conditions: stuckAlertNeeded ? ['stuck'] : []
   };
   if (stuckAlertNeeded) {
-    const fromEmail = String(env.FULFILLMENT_FROM_EMAIL || 'billing@realworldcerts.com').trim();
-    const apiKey = String(env.RESEND_API_KEY || '').trim();
-    const stuckKeys = newlyStuck.map((item) => `${item.dead_letter_key} (${item.reason})`);
-    const subject = 'ACTION REQUIRED: PayPal webhook dead letters are stuck';
+    const stuckKeys = stuckAlertItems.map((item) => `${item.dead_letter_key} (${item.reason})`);
     const text = [
       'PayPal webhook dead letters reached the retry limit and need manual repair.',
-      `Stuck this run: ${stuckKeys.join(', ')}`,
+      `${retryingStuckAlert ? 'Stuck rows' : 'Stuck this run'}: ${stuckKeys.join(', ')}`,
       `Total stuck: ${after.stuck}`,
       'Run: npm run webhooks:retry-dead-letters -- --requeue <key> --owner <name> --reason "<why>"',
       'Or resolve with --resolve <key> --outcome <text>.'
     ].filter(Boolean).join('\n\n');
     const idempotencyKey = crypto.createHash('sha256').update(JSON.stringify(['stuck', stuckKeys])).digest('hex');
-    stuckAlert = { ...stuckAlert, attempted: true, reason: null };
-    try {
-      const result = await sendResendEmail(
-        { to: supportEmail, subject, text, idempotencyKey },
-        { fetchImpl, apiKey, from: fromEmail }
-      );
-      stuckAlert.ok = result.ok === true;
-      stuckAlert.id = result.id ?? null;
-      stuckAlert.reason = result.ok ? null : (result.reason ?? result.error ?? 'EMAIL_FAILED');
-      if (!result.ok) {
-        process.stderr.write(
-          `FINDING PAYPAL_WEBHOOK_DEAD_LETTER_ALERT_NOT_SENT [critical] ` +
-          `Support was not emailed about stuck dead letters (${result.reason ?? result.error ?? 'unknown'}).\n`
-        );
-      }
-    } catch (error) {
-      stuckAlert.ok = false;
-      stuckAlert.reason = String(error?.message ?? error).slice(0, 300);
-      process.stderr.write(
-        `FINDING PAYPAL_WEBHOOK_DEAD_LETTER_ALERT_NOT_SENT [critical] ` +
-        `Support was not emailed about stuck dead letters: ${stuckAlert.reason}.\n`
-      );
-    }
+    stuckAlert = {
+      ...stuckAlert,
+      ...(await sendDeadLetterAlert({
+        pg,
+        env,
+        fetchImpl,
+        now,
+        stateName: STUCK_ALERT_NAME,
+        subject: 'ACTION REQUIRED: PayPal webhook dead letters are stuck',
+        text,
+        idempotencyKey,
+        description: 'stuck dead letters'
+      }))
+    };
+  } else if (savedStuckAlertFailure != null) {
+    // No stuck rows remain: clear any saved failure so it does not linger.
+    try { await writePendingAlertFailure(pg, STUCK_ALERT_NAME, null); } catch { /* best effort */ }
   }
 
   return {
@@ -458,4 +470,93 @@ export async function retryPaypalWebhookDeadLetters({
   } finally {
     await lockHandle.release();
   }
+}
+
+const WATCHDOG_STATE_NAME = 'paypal_webhook_dead_letter_retry_watchdog';
+
+/**
+ * Email support when pending or stuck dead letters exist and the retry run is
+ * missing or stale. The saved state is only the last successful alert time,
+ * which drives the cooldown.
+ */
+export async function checkDeadLetterRetryWatchdog({
+  env = process.env,
+  client = null,
+  now = new Date(),
+  fetchImpl = globalThis.fetch
+} = {}) {
+  const at = new Date(now);
+  const pool = client || await getPostgresClient(env);
+  if (!pool) throw new Error('Dead letter retry watchdog needs Postgres: set DATABASE_URL.');
+  const store = postgresWebhookDeadLetterStore(pool);
+  const [{ pending, stuck }, lastRetryAt] = await Promise.all([
+    store.counts(),
+    readDeadLetterRetryRun(pool)
+  ]);
+  const staleAfterMin = positiveNumber(
+    env.PAYPAL_WEBHOOK_DEAD_LETTER_RETRY_STALE_MINUTES,
+    DEAD_LETTER_RETRY_STALE_MINUTES
+  );
+  const lastMs = Date.parse(lastRetryAt ?? '');
+  const stale = pending + stuck > 0 &&
+    (!Number.isFinite(lastMs) || at.getTime() - lastMs > staleAfterMin * 60000);
+  const base = {
+    at: at.toISOString(),
+    pending,
+    stuck,
+    last_retry_at: lastRetryAt,
+    stale,
+    alert: null
+  };
+  if (!stale) return base;
+
+  const supportEmail = String(env.FULFILLMENT_SUPPORT_EMAIL || DEFAULT_SUPPORT_EMAIL).trim();
+  const cooldownMs = nonNegativeNumber(
+    env.PAYPAL_WEBHOOK_DEAD_LETTER_RETRY_WATCHDOG_COOLDOWN_MS,
+    DEAD_LETTER_RETRY_WATCHDOG_COOLDOWN_MS
+  );
+  const saved = await readPendingAlertFailure(pool, WATCHDOG_STATE_NAME).catch(() => null);
+  const lastAlertMs = Date.parse(saved?.last_alert_at ?? '');
+  if (Number.isFinite(lastAlertMs) && at.getTime() - lastAlertMs < cooldownMs) {
+    return { ...base, alert: { attempted: false, ok: null, reason: 'THROTTLED', id: null } };
+  }
+
+  const lastRunText = Number.isFinite(lastMs)
+    ? `The last completed retry run was ${Math.floor(Math.max(0, at.getTime() - lastMs) / 60000)} minute(s) ago (${lastRetryAt}).`
+    : 'No retry run has been recorded.';
+  const text = [
+    'The PayPal webhook dead-letter check found that the retry job is not running.',
+    lastRunText,
+    `Time limit: ${staleAfterMin} minutes.`,
+    `Pending rows: ${pending}`,
+    `Stuck rows: ${stuck}`,
+    'Run: npm run webhooks:retry-dead-letters'
+  ].join('\n\n');
+  const idempotencyKey = crypto
+    .createHash('sha256')
+    .update(JSON.stringify([
+      supportEmail,
+      'dead-letter-retry-watchdog',
+      lastRetryAt ?? null,
+      saved?.last_alert_at ?? null
+    ]))
+    .digest('hex');
+  const alert = await sendSupportEmail({
+    env,
+    fetchImpl,
+    subject: 'ACTION REQUIRED: PayPal webhook dead letter retry job is not running',
+    text,
+    idempotencyKey
+  });
+  if (alert.ok === true) {
+    try {
+      await writePendingAlertFailure(pool, WATCHDOG_STATE_NAME, { last_alert_at: at.toISOString() });
+    } catch { /* the next run retries the alert */ }
+  } else {
+    process.stderr.write(
+      `FINDING PAYPAL_WEBHOOK_DEAD_LETTER_RETRY_ALERT_NOT_SENT [critical] ` +
+      `Support was not emailed that the dead letter retry job is not running (${alert.reason ?? 'unknown'}).\n`
+    );
+  }
+  return { ...base, alert };
 }

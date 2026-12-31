@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
@@ -53,7 +54,7 @@ delete process.env.FULFILLMENT_QUEUE_FILE;
 
 const { processPayPalRevocationEvent } = await import('../src/financial/access-revocation.mjs');
 const { postgresWebhookDeadLetterStore } = await import('../src/financial/paypal-webhook-dead-letter.mjs');
-const { retryPaypalWebhookDeadLetters, deadLetterAlertPolicy, advisoryLockKey } = await import('../src/financial/paypal-webhook-retry.mjs');
+const { retryPaypalWebhookDeadLetters, deadLetterAlertPolicy, advisoryLockKey, advisoryLockKeyForDatabase } = await import('../src/financial/paypal-webhook-retry.mjs');
 
 const env = { ...process.env };
 const repoRoot = fileURLToPath(new URL('..', import.meta.url));
@@ -190,6 +191,39 @@ for (const mode of useRealPostgres ? ['real-postgres'] : ['pglite']) {
       "SELECT status FROM fulfillment_queue WHERE order_id = 'ORDER-DLQ-1'"
     )).rows[0];
     assert.equal(order.status, 'REFUNDED');
+  });
+
+  test(`[${mode}] a successful PayPal replay resolves the dead letter without a retry job`, async () => {
+    await insertQueueRow('ORDER-DLQ-REPLAY', 'CAP-DLQ-REPLAY');
+    let failQueue = true;
+    const client = queuedPool({ failQueueWrites: () => failQueue });
+    const event = refundEvent({ eventId: 'WH-DLQ-REPLAY', refundId: 'REF-DLQ-REPLAY', captureId: 'CAP-DLQ-REPLAY' });
+
+    const first = await processPayPalRevocationEvent(event, {
+      env,
+      client,
+      fetchImpl: emailFetch(500),
+      now: new Date('2026-12-27T10:00:00.000Z')
+    });
+    assert.equal(first.reason, 'QUEUE_WRITE_FAILED');
+    assert.equal(first.alert.ok, false);
+    assert.equal(first.dead_letter_key, 'refund:REF-DLQ-REPLAY');
+
+    failQueue = false;
+    const replay = await processPayPalRevocationEvent(event, {
+      env,
+      client,
+      fetchImpl: emailFetch(200),
+      now: new Date('2026-12-27T10:05:00.000Z')
+    });
+    assert.equal(replay.reason, 'REVOKED');
+    assert.equal(replay.applied, true);
+    const resolved = (await db.query(
+      "SELECT status, resolved_outcome, resolved_by FROM paypal_webhook_dead_letters WHERE dead_letter_key = 'refund:REF-DLQ-REPLAY'"
+    )).rows[0];
+    assert.equal(resolved.status, 'RESOLVED');
+    assert.equal(resolved.resolved_outcome, 'REVOKED');
+    assert.equal(resolved.resolved_by, 'paypal-webhook-replay');
   });
 
   test(`[${mode}] a dead letter retry that fails again stays pending and counts the attempt`, async () => {
@@ -762,6 +796,42 @@ test('dead letter backlog alert emails support when a pending row is old', async
   await db.query('DELETE FROM paypal_webhook_dead_letters WHERE dead_letter_key = $1', [key]);
 });
 
+test('the age alert uses the oldest pending row even when this run leaves it unprocessed', async () => {
+  const key = 'refund:REF-ALERT-AGE-UNPROCESSED-1';
+  await db.query('DELETE FROM paypal_webhook_dead_letters WHERE dead_letter_key = $1', [key]);
+  await db.query(
+    `INSERT INTO paypal_webhook_dead_letters
+       (dead_letter_key, event_id, event_type, payload, failure_reason, attempts, status, created_at)
+     VALUES ($1, 'WH-ALERT-AGE-UNPROCESSED-1', 'UNKNOWN', '{}'::jsonb, 'QUEUE_WRITE_FAILED', 1, 'PENDING', now() - interval '2 days')`,
+    [key]
+  );
+  const { fetchImpl } = capturingFetch(200);
+  const report = await retryPaypalWebhookDeadLetters({
+    env: {
+      ...env,
+      PAYPAL_WEBHOOK_DEAD_LETTER_MAX_ATTEMPTS: '1',
+      PAYPAL_WEBHOOK_DEAD_LETTER_MAX_AGE_HOURS: '240',
+      PAYPAL_WEBHOOK_DEAD_LETTER_ALERT_PENDING_LIMIT: '100',
+      PAYPAL_WEBHOOK_DEAD_LETTER_ALERT_AGE_HOURS: '1'
+    },
+    client: db,
+    fetchImpl,
+    limit: 1,
+    now: new Date()
+  });
+  assert.equal(report.alert.attempted, true);
+  assert.equal(report.alert.ok, true);
+  assert.ok(report.alert.conditions.includes('age'));
+  assert.ok(!report.alert.conditions.includes('pending_count'));
+  assert.ok(report.alert.oldest_age_hours >= 24, 'the age comes from the old row left pending at the start');
+  const row = (await db.query(
+    'SELECT status FROM paypal_webhook_dead_letters WHERE dead_letter_key = $1',
+    [key]
+  )).rows[0];
+  assert.equal(row.status, 'STUCK', 'this run did not retry the old row');
+  await db.query('DELETE FROM paypal_webhook_dead_letters WHERE dead_letter_key = $1', [key]);
+});
+
 test('dead letter backlog alert is skipped below the limits', async () => {
   const key = 'refund:REF-ALERT-NONE-1';
   await db.query('DELETE FROM paypal_webhook_dead_letters WHERE dead_letter_key = $1', [key]);
@@ -832,7 +902,7 @@ test('an age threshold of 0 turns the age alert off', async () => {
   await db.query('DELETE FROM paypal_webhook_dead_letters WHERE dead_letter_key = $1', [key]);
 });
 
-test('a failed backlog alert send is recorded and retried while the condition still holds', async () => {
+test('a failed backlog alert is retried while the condition still holds', async () => {
   await db.query("DELETE FROM paypal_webhook_dead_letters WHERE dead_letter_key = 'refund:REF-CLI-1'");
   const keys = [
     'refund:REF-RETRY-ALERT-1',
@@ -842,7 +912,6 @@ test('a failed backlog alert send is recorded and retried while the condition st
     'refund:REF-RETRY-ALERT-5'
   ];
   await db.query('DELETE FROM paypal_webhook_dead_letters WHERE dead_letter_key = ANY($1::text[])', [keys]);
-  await db.query("DELETE FROM silent_failure_baseline WHERE name = 'paypal_webhook_dead_letter_backlog_alert'");
   for (const key of keys) {
     await db.query(
       `INSERT INTO paypal_webhook_dead_letters
@@ -862,12 +931,6 @@ test('a failed backlog alert send is recorded and retried while the condition st
   assert.equal(firstReport.alert.attempted, true);
   assert.equal(firstReport.alert.ok, false);
   assert.ok(firstReport.alert.conditions.includes('pending_count'));
-  const saved = (await db.query(
-    "SELECT value FROM silent_failure_baseline WHERE name = 'paypal_webhook_dead_letter_backlog_alert'"
-  )).rows[0];
-  assert.ok(saved, 'the failed alert is saved');
-  assert.equal(saved.value.ok, false);
-  assert.ok(saved.value.idempotencyKey, 'the idempotency key is saved');
 
   // The condition still holds, so the next run retries and succeeds.
   const second = capturingFetch(200);
@@ -883,85 +946,145 @@ test('a failed backlog alert send is recorded and retried while the condition st
   assert.ok(secondReport.alert.conditions.includes('pending_count'));
   const backlogEmails = second.calls.filter((call) => /dead letters need attention/i.test(call.body?.subject ?? ''));
   assert.equal(backlogEmails.length, 1, 'the backlog alert email is sent once');
-  const cleared = (await db.query(
-    "SELECT value FROM silent_failure_baseline WHERE name = 'paypal_webhook_dead_letter_backlog_alert'"
-  )).rows[0];
-  assert.equal(cleared, undefined, 'the saved failure is cleared after success');
   await db.query('DELETE FROM paypal_webhook_dead_letters WHERE dead_letter_key = ANY($1::text[])', [keys]);
 });
 
-const leaseSkip = useRealPostgres ? false : 'row lease needs a real Postgres server';
-test('a dead-letter row lease is held by one worker and released for the next', { skip: leaseSkip }, async () => {
-  const key = 'refund:REF-LEASE-1';
-  await db.query('DELETE FROM paypal_webhook_dead_letters WHERE dead_letter_key = $1', [key]);
-  await db.query(
-    `INSERT INTO paypal_webhook_dead_letters
-       (dead_letter_key, event_id, event_type, payload, failure_reason, attempts, status)
-     VALUES ($1, 'WH-LEASE', 'UNKNOWN', '{}'::jsonb, 'QUEUE_WRITE_FAILED', 1, 'PENDING')`,
-    [key]
-  );
-  const store = postgresWebhookDeadLetterStore(db);
-  assert.equal(await store.claim(key, 'worker-a', 60000), true, 'first worker claims the lease');
-  assert.equal(await store.claim(key, 'worker-b', 60000), false, 'second worker cannot claim a held lease');
-  const pending = await store.listPending({ limit: 10 });
-  assert.ok(!pending.some((row) => row.dead_letter_key === key), 'leased row is not listed as pending');
-  await store.releaseLease(key, 'worker-a');
-  assert.equal(await store.claim(key, 'worker-b', 60000), true, 'lease releases for the next worker');
-  // Expired leases can be reclaimed.
-  await db.query(
-    `UPDATE paypal_webhook_dead_letters SET lease_expires_at = now() - interval '1 minute' WHERE dead_letter_key = $1`,
-    [key]
-  );
-  assert.equal(await store.claim(key, 'worker-c', 60000), true, 'an expired lease is reclaimed');
-  await store.releaseLease(key, 'worker-c');
-  await db.query('DELETE FROM paypal_webhook_dead_letters WHERE dead_letter_key = $1', [key]);
-});
-
-const leaseConcurrencySkip = useRealPostgres ? false : 'row lease concurrency needs a real Postgres server';
-test('two concurrent retry runs do not both process the same dead-letter row', { skip: leaseConcurrencySkip }, async () => {
-  const key = 'refund:REF-LEASE-RACE';
-  await insertQueueRow('ORDER-LEASE-RACE', 'CAP-LEASE-RACE');
-  const event = refundEvent({ eventId: 'WH-LEASE-RACE', refundId: 'REF-LEASE-RACE', captureId: 'CAP-LEASE-RACE' });
-  await db.query('DELETE FROM paypal_webhook_dead_letters WHERE dead_letter_key = $1', [key]);
-  await db.query(
-    `INSERT INTO paypal_webhook_dead_letters
-       (dead_letter_key, event_id, event_type, payload, failure_reason, attempts, status)
-     VALUES ($1, 'WH-LEASE-RACE', 'PAYMENT.CAPTURE.REFUNDED', $2::jsonb, 'QUEUE_WRITE_FAILED', 1, 'PENDING')`,
-    [key, JSON.stringify(event)]
-  );
-  const capturing = (status) => {
-    const calls = [];
-    const fetchImpl = async () => ({ ok: status === 200, status, json: async () => ({ id: 'msg' }) });
-    return { fetchImpl, calls };
+test('a failed stuck alert send is saved and retried while stuck rows remain', async () => {
+  const key = 'refund:REF-RETRY-STUCK-1';
+  const secondKey = 'refund:REF-RETRY-STUCK-2';
+  await db.query('DELETE FROM paypal_webhook_dead_letters WHERE dead_letter_key = ANY($1::text[])', [[key, secondKey]]);
+  await db.query("DELETE FROM paypal_webhook_dead_letters WHERE status = 'STUCK'");
+  await db.query("DELETE FROM silent_failure_baseline WHERE name = 'paypal_webhook_dead_letter_stuck_alert'");
+  const insertStuckCandidate = async (deadLetterKey, eventId) => {
+    await db.query(
+      `INSERT INTO paypal_webhook_dead_letters
+         (dead_letter_key, event_id, event_type, payload, failure_reason, attempts, status)
+       VALUES ($1, $2, 'UNKNOWN', '{}'::jsonb, 'QUEUE_WRITE_FAILED', 10, 'PENDING')`,
+      [deadLetterKey, eventId]
+    );
   };
-  const a = capturing(200);
-  const b = capturing(200);
-  const [ra, rb] = await Promise.all([
-    retryPaypalWebhookDeadLetters({ env: { ...env, PAYPAL_WEBHOOK_DEAD_LETTER_ALERT_PENDING_LIMIT: '0', PAYPAL_WEBHOOK_DEAD_LETTER_ALERT_AGE_HOURS: '0' }, client: db, fetchImpl: a.fetchImpl, limit: 50, now: new Date('2026-12-27T11:00:00.000Z') }),
-    retryPaypalWebhookDeadLetters({ env: { ...env, PAYPAL_WEBHOOK_DEAD_LETTER_ALERT_PENDING_LIMIT: '0', PAYPAL_WEBHOOK_DEAD_LETTER_ALERT_AGE_HOURS: '0' }, client: db, fetchImpl: b.fetchImpl, limit: 50, now: new Date('2026-12-27T11:00:00.000Z') })
-  ]);
-  const resolvedCount = ra.resolved.length + rb.resolved.length;
-  assert.equal(resolvedCount, 1, 'only one worker resolves the row');
-  const row = (await db.query("SELECT status FROM paypal_webhook_dead_letters WHERE dead_letter_key = $1", [key])).rows[0];
-  assert.equal(row.status, 'RESOLVED');
+  const alertOffEnv = {
+    ...env,
+    PAYPAL_WEBHOOK_DEAD_LETTER_MAX_ATTEMPTS: '10',
+    PAYPAL_WEBHOOK_DEAD_LETTER_ALERT_PENDING_LIMIT: '0',
+    PAYPAL_WEBHOOK_DEAD_LETTER_ALERT_AGE_HOURS: '0'
+  };
+
+  await insertStuckCandidate(key, 'WH-RETRY-STUCK-1');
+  const first = capturingFetch(500);
+  const firstReport = await retryPaypalWebhookDeadLetters({
+    env: alertOffEnv,
+    client: db,
+    fetchImpl: first.fetchImpl,
+    limit: 50,
+    now: new Date('2026-12-27T10:00:00.000Z')
+  });
+  assert.equal(firstReport.stuck_alert.attempted, true);
+  assert.equal(firstReport.stuck_alert.ok, false);
+  assert.ok(firstReport.stuck_alert.conditions.includes('stuck'));
+  const saved = (await db.query(
+    "SELECT value FROM silent_failure_baseline WHERE name = 'paypal_webhook_dead_letter_stuck_alert'"
+  )).rows[0];
+  assert.ok(saved, 'the failed stuck alert is saved');
+  assert.equal(saved.value.ok, false);
+  assert.ok(saved.value.idempotencyKey, 'the idempotency key is saved');
+
+  // The row is already STUCK, so only the saved failure triggers the retry.
+  const second = capturingFetch(200);
+  const secondReport = await retryPaypalWebhookDeadLetters({
+    env: alertOffEnv,
+    client: db,
+    fetchImpl: second.fetchImpl,
+    limit: 50,
+    now: new Date('2026-12-27T10:05:00.000Z')
+  });
+  assert.equal(secondReport.stuck_alert.attempted, true, 'the stuck alert is retried while stuck rows remain');
+  assert.equal(secondReport.stuck_alert.ok, true);
+  assert.ok(secondReport.stuck_alert.keys.includes(key));
+  const stuckEmails = second.calls.filter((call) => /dead letters are stuck/i.test(call.body?.subject ?? ''));
+  assert.equal(stuckEmails.length, 1, 'the stuck alert email is sent once');
+  const cleared = (await db.query(
+    "SELECT value FROM silent_failure_baseline WHERE name = 'paypal_webhook_dead_letter_stuck_alert'"
+  )).rows[0];
+  assert.equal(cleared, undefined, 'the saved failure is cleared after success');
+
+  // With no saved failure and no new stuck row, the alert stays quiet.
+  const third = capturingFetch(200);
+  const thirdReport = await retryPaypalWebhookDeadLetters({
+    env: alertOffEnv,
+    client: db,
+    fetchImpl: third.fetchImpl,
+    limit: 50,
+    now: new Date('2026-12-27T10:10:00.000Z')
+  });
+  assert.equal(thirdReport.stuck_alert.attempted, false);
+  assert.equal(third.calls.length, 0);
+
+  // A saved failure is cleared when no stuck rows remain.
   await db.query('DELETE FROM paypal_webhook_dead_letters WHERE dead_letter_key = $1', [key]);
+  await insertStuckCandidate(secondKey, 'WH-RETRY-STUCK-2');
+  const fourth = capturingFetch(500);
+  await retryPaypalWebhookDeadLetters({
+    env: alertOffEnv,
+    client: db,
+    fetchImpl: fourth.fetchImpl,
+    limit: 50,
+    now: new Date('2026-12-27T10:15:00.000Z')
+  });
+  const savedAgain = (await db.query(
+    "SELECT value FROM silent_failure_baseline WHERE name = 'paypal_webhook_dead_letter_stuck_alert'"
+  )).rows[0];
+  assert.ok(savedAgain, 'the second failed stuck alert is saved');
+  await db.query('DELETE FROM paypal_webhook_dead_letters WHERE dead_letter_key = $1', [secondKey]);
+  const fifth = capturingFetch(200);
+  const fifthReport = await retryPaypalWebhookDeadLetters({
+    env: alertOffEnv,
+    client: db,
+    fetchImpl: fifth.fetchImpl,
+    limit: 50,
+    now: new Date('2026-12-27T10:20:00.000Z')
+  });
+  assert.equal(fifthReport.stuck_alert.attempted, false, 'no stuck rows means no stuck alert');
+  assert.equal(fifth.calls.length, 0);
+  const clearedWithRows = (await db.query(
+    "SELECT value FROM silent_failure_baseline WHERE name = 'paypal_webhook_dead_letter_stuck_alert'"
+  )).rows[0];
+  assert.equal(clearedWithRows, undefined, 'the saved failure is cleared when stuck rows are gone');
 });
 
-test('the advisory lock key is derived from the app and database URL', () => {
-  const a = advisoryLockKey({ DATABASE_URL: 'postgresql://postgres@127.0.0.1:5432/webhook_test' });
-  const b = advisoryLockKey({ DATABASE_URL: 'postgresql://postgres@127.0.0.1:5432/other_db' });
-  const c = advisoryLockKey({ DATABASE_URL: 'postgresql://postgres@127.0.0.1:5432/webhook_test' });
+test('the advisory lock key is derived from the fixed app and database name', () => {
+  const a = advisoryLockKeyForDatabase('webhook_test');
+  const b = advisoryLockKeyForDatabase('other_db');
+  const c = advisoryLockKeyForDatabase('webhook_test');
   assert.notEqual(a, b, 'different databases use different keys');
   assert.equal(a, c, 'the same database yields the same key');
   assert.match(a, /^-?\d+$/, 'the key is a signed integer');
 });
 
 const advisoryLockSkip = useRealPostgres ? false : 'the advisory lock test needs a real Postgres server';
+test('different URL formats for the same database yield the same advisory lock key', { skip: advisoryLockSkip }, async () => {
+  const { default: pg } = await import('pg');
+  const firstUrl = new URL(process.env.DATABASE_URL);
+  const secondUrl = new URL(process.env.DATABASE_URL);
+  secondUrl.protocol = firstUrl.protocol === 'postgresql:' ? 'postgres:' : 'postgresql:';
+  secondUrl.searchParams.set('application_name', 'dead-letter-url-format-test');
+  assert.notEqual(secondUrl.toString(), firstUrl.toString(), 'the test uses different URL text');
+  const first = new pg.Client({ connectionString: firstUrl.toString() });
+  const second = new pg.Client({ connectionString: secondUrl.toString() });
+  await Promise.all([first.connect(), second.connect()]);
+  try {
+    const [firstKey, secondKey] = await Promise.all([advisoryLockKey(first), advisoryLockKey(second)]);
+    assert.equal(firstKey, secondKey, 'the database name, not the URL text, chooses the lock');
+  } finally {
+    await Promise.all([first.end().catch(() => {}), second.end().catch(() => {})]);
+  }
+});
+
 test('a second retry run is blocked while the advisory lock is held, then runs after release', { skip: advisoryLockSkip }, async () => {
   const { default: pg } = await import('pg');
   const client = new pg.Client({ connectionString: process.env.DATABASE_URL });
   await client.connect();
-  const key = advisoryLockKey({ DATABASE_URL: process.env.DATABASE_URL });
+  const key = await advisoryLockKey(client);
   try {
     const held = await client.query('SELECT pg_try_advisory_lock($1::bigint) AS locked', [key]);
     assert.equal(held.rows[0].locked, true, 'the test holds the advisory lock');
@@ -983,6 +1106,105 @@ test('a second retry run is blocked while the advisory lock is held, then runs a
   } finally {
     await client.end().catch(() => {});
   }
+});
+
+const watchdogCliSkip = useRealPostgres ? false : 'the watchdog CLI test needs a real Postgres server';
+test('the watchdog CLI returns 0, 2 and 1 and prints the alert failure finding', { skip: watchdogCliSkip }, async (t) => {
+  const watchdogCli = fileURLToPath(new URL('../scripts/check-paypal-webhook-dead-letter-retry.mjs', import.meta.url));
+  const key = 'refund:REF-WATCHDOG-CLI';
+  const requests = [];
+  let alertStatus = 200;
+  const server = http.createServer((req, res) => {
+    let raw = '';
+    req.on('data', (chunk) => { raw += chunk; });
+    req.on('end', () => {
+      if (req.url.endsWith('/emails')) requests.push(JSON.parse(raw || '{}'));
+      res.writeHead(req.url.endsWith('/emails') ? alertStatus : 404, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(alertStatus === 200 ? { id: `email-${requests.length}` } : { message: 'alert down' }));
+    });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const cliEnv = {
+    ...process.env,
+    DATABASE_URL: process.env.DATABASE_URL,
+    RESEND_API_BASE_URL: `http://127.0.0.1:${server.address().port}/resend`,
+    RESEND_API_KEY: 're_test_watchdog',
+    FULFILLMENT_FROM_EMAIL: 'billing@realworldcerts.com',
+    FULFILLMENT_SUPPORT_EMAIL: 'support@realworldcerts.com'
+  };
+  const runCli = (args = []) => new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [watchdogCli, ...args], { cwd: repoRoot, env: cliEnv, stdio: ['ignore', 'pipe', 'pipe'] });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', (chunk) => { stdout += chunk; });
+    child.stderr.on('data', (chunk) => { stderr += chunk; });
+    child.on('error', reject);
+    child.on('close', (status) => resolve({ status, stdout, stderr }));
+  });
+  const clearState = () => db.query(
+    `DELETE FROM paypal_webhook_dead_letters WHERE dead_letter_key = $1`,
+    [key]
+  ).then(() => db.query(
+    `DELETE FROM silent_failure_baseline
+      WHERE name IN ('paypal_webhook_dead_letter_retry', 'paypal_webhook_dead_letter_retry_watchdog')`
+  ));
+  await clearState();
+  t.after(clearState);
+
+  const clean = await runCli();
+  assert.equal(clean.status, 0, clean.stderr);
+  assert.match(clean.stdout, /No pending or stuck PayPal webhook dead letters/);
+  assert.equal(requests.length, 0, 'no email is sent when there are no rows');
+
+  const cleanJson = await runCli(['--json']);
+  assert.equal(cleanJson.status, 0, cleanJson.stderr);
+  const cleanReport = JSON.parse(cleanJson.stdout);
+  assert.equal(cleanReport.stale, false);
+  assert.equal(cleanReport.pending, 0);
+  assert.equal(cleanReport.alert, null);
+  assert.equal(requests.length, 0, 'JSON output sends no email when there are no rows');
+
+  await db.query(
+    `INSERT INTO paypal_webhook_dead_letters
+       (dead_letter_key, event_id, event_type, payload, failure_reason, attempts, status)
+     VALUES ($1, 'WH-WATCHDOG-CLI', 'UNKNOWN', '{}'::jsonb, 'QUEUE_WRITE_FAILED', 1, 'PENDING')`,
+    [key]
+  );
+  const stale = await runCli();
+  assert.equal(stale.status, 2, stale.stderr);
+  assert.match(stale.stdout, /Support alert: sent/);
+  assert.equal(requests.length, 1, 'the stale check emails support');
+  assert.match(requests[0].subject, /dead letter retry job is not running/i);
+  const saved = (await db.query(
+    "SELECT value FROM silent_failure_baseline WHERE name = 'paypal_webhook_dead_letter_retry_watchdog'"
+  )).rows[0];
+  assert.ok(saved?.value?.last_alert_at, 'the alert time is saved for the cooldown');
+
+  const throttled = await runCli(['--json']);
+  assert.equal(throttled.status, 2, throttled.stderr);
+  const throttledReport = JSON.parse(throttled.stdout);
+  assert.equal(throttledReport.stale, true);
+  assert.equal(throttledReport.alert.reason, 'THROTTLED');
+  assert.equal(requests.length, 1, 'the cooldown stops a second email');
+
+  await db.query(
+    "DELETE FROM silent_failure_baseline WHERE name IN ('paypal_webhook_dead_letter_retry', 'paypal_webhook_dead_letter_retry_watchdog')"
+  );
+  alertStatus = 500;
+  const failed = await runCli();
+  assert.equal(failed.status, 1, failed.stderr);
+  assert.match(
+    failed.stderr,
+    /FINDING PAYPAL_WEBHOOK_DEAD_LETTER_RETRY_ALERT_NOT_SENT \[critical\] Support was not emailed that the dead letter retry job is not running \(EMAIL_HTTP_500\)\./
+  );
+  assert.equal(requests.length, 2, 'the failed alert was attempted');
+  const notSaved = (await db.query(
+    "SELECT value FROM silent_failure_baseline WHERE name = 'paypal_webhook_dead_letter_retry_watchdog'"
+  )).rows[0];
+  assert.equal(notSaved, undefined, 'a failed alert does not start the cooldown');
 });
 
 const cliDbSkip = useRealPostgres ? false : 'the retry command runs in its own process and needs a real Postgres server';

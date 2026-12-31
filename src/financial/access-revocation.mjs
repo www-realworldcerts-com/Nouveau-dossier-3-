@@ -684,6 +684,26 @@ async function recordDeadLetter({ pgClient, dedupeKey, eventId, type, evt, revoc
   }
 }
 
+async function resolveDeadLetter({ pgClient, dedupeKey, outcome, reason }) {
+  if (!pgClient || !dedupeKey) return;
+  try {
+    const resolved = await postgresWebhookDeadLetterStore(pgClient).resolve(dedupeKey, outcome, {
+      owner: 'paypal-webhook-replay',
+      reason
+    });
+    if (resolved) {
+      process.stderr.write(
+        `PAYPAL_WEBHOOK_DEAD_LETTER_RESOLVED [info] key=${dedupeKey} outcome=${outcome}\n`
+      );
+    }
+  } catch (error) {
+    process.stderr.write(
+      `PAYPAL_WEBHOOK_DEAD_LETTER_RESOLVE_FAILED [warning] Could not resolve dead letter ` +
+      `${dedupeKey} after a settled replay: ${error?.message ?? error}\n`
+    );
+  }
+}
+
 /**
  * Handle a verified PayPal refund or dispute webhook once per claimed event ID.
  * The claim is atomic, so a repeat or concurrent event returns `deduped: true`
@@ -696,7 +716,8 @@ export async function processPayPalRevocationEvent(evt, {
   client = null,
   queueFile = null,
   now = new Date(),
-  fetchImpl = globalThis.fetch
+  fetchImpl = globalThis.fetch,
+  resolveDeadLetterOnSuccess = true
 } = {}) {
   const type = String(evt?.event_type ?? '').trim().toUpperCase();
   const isDisputeResolution = type === DISPUTE_RESOLVED_EVENT_TYPE;
@@ -783,6 +804,14 @@ export async function processPayPalRevocationEvent(evt, {
     addMetric('claim', txResult.claimResult);
     addMetric('save_outcome', txResult.saveOutcomeResult);
     if (txResult.deduped) {
+      if (resolveDeadLetterOnSuccess) {
+        await resolveDeadLetter({
+          pgClient,
+          dedupeKey,
+          outcome: 'ALREADY_PROCESSED',
+          reason: 'a PayPal replay found the event already processed'
+        });
+      }
       await flushMetrics();
       return txResult.deduped;
     }
@@ -842,6 +871,14 @@ export async function processPayPalRevocationEvent(evt, {
         `${error?.message ?? error}. A repeat webhook can act again.\n`
       );
     }
+  }
+  if (resolveDeadLetterOnSuccess && (isHandledOutcome(revocation.reason, isDisputeResolution) || revocation.alert?.ok === true)) {
+    await resolveDeadLetter({
+      pgClient,
+      dedupeKey,
+      outcome: revocation.reason,
+      reason: `a PayPal replay settled the failed revocation: ${revocation.reason}`
+    });
   }
   process.stderr.write(
     `PAYPAL_WEBHOOK_RESULT [info] type=${type} reason=${revocation.reason} alert_ok=${revocation.alert?.ok === true} saved_in_transaction=${savedInTransaction}\n`

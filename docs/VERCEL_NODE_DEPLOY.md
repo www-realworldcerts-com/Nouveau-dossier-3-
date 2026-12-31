@@ -279,10 +279,10 @@ returns `accessRevocation.deduped: true` with `reason: 'ALREADY_PROCESSED'` and
 does not revoke access, send another email or alert support again. If the
 revocation succeeds, the outcome is saved in the same transaction. If the
 revocation fails, the transaction rolls back and the support alert runs; if
-the alert fails too, the event is saved to `paypal_webhook_dead_letters`. The
-`Swarm Tick` workflow runs `node scripts/retry-paypal-webhook-dead-letters.mjs`
-every 15 minutes to retry pending rows; run it by hand with
-`npm run webhooks:retry-dead-letters`. See
+the alert fails too, the route returns `503` so PayPal retries, and the event is
+saved to `paypal_webhook_dead_letters`. A successful PayPal replay resolves the
+row. Run the retry command by hand with `npm run webhooks:retry-dead-letters`
+when PayPal does not replay the event. See
 `docs/PAYPAL_WEBHOOK_CLAIMS_RUNBOOK.md` for operator recovery steps.
 
 ### Scheduled refund and dispute reconciliation

@@ -8,8 +8,7 @@ import {
     buildTickAuditArgs,
     hasShopifyAdminCredentials,
     runFulfillmentDrain,
-    runTickAudit,
-    runWebhookDeadLetterRetry
+    runTickAudit
 } from '../src/swarm/tick-audit.mjs';
 
 function tempRoot() {
@@ -121,16 +120,3 @@ test('runFulfillmentDrain applies the drain and surfaces its exit code', async (
     assert.equal((await runFulfillmentDrain({ root, script: failing, env: process.env })).code, 1);
 });
 
-test('runWebhookDeadLetterRetry runs the dead letter script and surfaces its exit code', async () => {
-    const root = tempRoot();
-    fs.mkdirSync(path.join(root, 'scripts'));
-    fs.writeFileSync(
-        path.join(root, 'scripts', 'retry-paypal-webhook-dead-letters.mjs'),
-        'process.exit(process.env.RETRY_FAIL === "1" ? 1 : 0);\n'
-    );
-    const ok = await runWebhookDeadLetterRetry({ root, env: { ...process.env, RETRY_FAIL: '0' } });
-    assert.equal(ok.code, 0);
-
-    const pending = await runWebhookDeadLetterRetry({ root, env: { ...process.env, RETRY_FAIL: '1' } });
-    assert.equal(pending.code, 1);
-});

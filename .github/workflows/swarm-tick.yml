@@ -118,16 +118,6 @@ jobs:
         # /access/<token> link still works.
         run: node scripts/reconcile-refunds.mjs
 
-      - name: Retry dead-lettered PayPal webhooks
-        id: deadletters
-        continue-on-error: true
-        # A failed revocation whose support alert also failed is saved in
-        # paypal_webhook_dead_letters. This runs the same handler as a PayPal
-        # replay, so a pending revocation retries every 15 minutes instead of
-        # waiting for a manual command. A row that still fails keeps the step
-        # red, and the final check fails the run so support sees it.
-        run: node scripts/retry-paypal-webhook-dead-letters.mjs
-
       - name: Fail the run on any failed step
         # continue-on-error keeps the later steps running but hides the failure
         # from the job result. This step reads the outcome of each one and fails
@@ -141,7 +131,6 @@ jobs:
           VERIFY: ${{ steps.verify.outcome }}
           SENTINEL: ${{ steps.sentinel.outcome }}
           REFUNDS: ${{ steps.refunds.outcome }}
-          DEADLETTERS: ${{ steps.deadletters.outcome }}
         run: |
           failed=()
           [ "$DOCTOR" = failure ] && failed+=("Preflight (doctor)")
@@ -150,7 +139,6 @@ jobs:
           [ "$VERIFY" = failure ] && failed+=("Verify the loop is alive")
           [ "$SENTINEL" = failure ] && failed+=("Silent-failure sentinel")
           [ "$REFUNDS" = failure ] && failed+=("Refund and dispute access reconciliation")
-          [ "$DEADLETTERS" = failure ] && failed+=("Retry dead-lettered PayPal webhooks")
           if [ ${#failed[@]} -gt 0 ]; then
             names=""
             for name in "${failed[@]}"; do names="${names:+$names, }$name"; done

@@ -1,0 +1,43 @@
+name: PayPal Dead-Letter Retry Watchdog
+
+# Independent of Swarm Tick. Emails support when pending or stuck dead letters
+# exist and the retry run is missing or stale.
+
+on:
+  schedule:
+    - cron: '*/30 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: paypal-dead-letter-retry-watchdog
+  cancel-in-progress: false
+
+jobs:
+  watchdog:
+    name: PayPal dead-letter retry watchdog
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Set up Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Alert support when dead-letter retries are stale
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
+          FULFILLMENT_FROM_EMAIL: ${{ secrets.FULFILLMENT_FROM_EMAIL }}
+          FULFILLMENT_SUPPORT_EMAIL: ${{ secrets.FULFILLMENT_SUPPORT_EMAIL }}
+        run: node scripts/check-paypal-webhook-dead-letter-retry.mjs

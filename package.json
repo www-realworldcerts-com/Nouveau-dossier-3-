@@ -43,6 +43,7 @@
     "reconcile:refunds": "node scripts/reconcile-refunds.mjs",
     "reconcile:refunds:watchdog": "node scripts/check-refund-reconciliation.mjs",
     "webhooks:retry-dead-letters": "node scripts/retry-paypal-webhook-dead-letters.mjs",
+    "webhooks:retry-dead-letters:watchdog": "node scripts/check-paypal-webhook-dead-letter-retry.mjs",
     "fulfillment:drain": "node scripts/drain-fulfillment.mjs",
     "audit:revenue-proofs": "node scripts/revenue-proof-audit.mjs",
     "ledger:quarantine": "node scripts/quarantine-unverified-revenue.mjs",

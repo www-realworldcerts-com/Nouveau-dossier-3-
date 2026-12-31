@@ -50,11 +50,8 @@ export async function checkDeadLetterRetryWatchdog({
   };
   try {
     cleanup = await store.cleanup({ retentionDays });
-    // Clear any saved cleanup alert failure once cleanup succeeds again.
-    const savedCleanupFailure = await readPendingAlertFailure(pool, CLEANUP_ALERT_NAME).catch(() => null);
-    if (savedCleanupFailure != null) {
-      try { await writePendingAlertFailure(pool, CLEANUP_ALERT_NAME, null); } catch { /* best effort */ }
-    }
+    // Cleanup succeeded again: drop any saved cleanup-alert failure.
+    try { await writePendingAlertFailure(pool, CLEANUP_ALERT_NAME, null); } catch { /* best effort */ }
   } catch (error) {
     cleanup = {
       deleted: 0,
@@ -103,13 +100,7 @@ export async function checkDeadLetterRetryWatchdog({
           `FINDING PAYPAL_WEBHOOK_DEAD_LETTER_CLEANUP_ALERT_NOT_SENT [critical] ` +
           `Support was not emailed about the failed cleanup (${cleanupAlert.reason ?? 'unknown'}).\\n`
         );
-        try {
-          await writePendingAlertFailure(pool, CLEANUP_ALERT_NAME, {
-            ok: false,
-            at: new Date(at).toISOString(),
-            idempotencyKey
-          });
-        } catch { /* the next run retries the alert */ }
+        // Leave no saved state so the next run retries the alert.
       }
     }
   }

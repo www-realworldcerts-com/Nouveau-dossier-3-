@@ -124,8 +124,7 @@ export async function checkDeadLetterRetryWatchdog({
     id: null,
     to: String(env.FULFILLMENT_SUPPORT_EMAIL || DEFAULT_SUPPORT_EMAIL).trim()
   };
-  const auditGapAlertEnabled = String(env.PAYPAL_WEBHOOK_DEAD_LETTER_AUDIT_GAP_ALERT ?? 'true').toLowerCase() !== 'false';
-  if (auditGaps.length > 0 && auditGapAlertEnabled) {
+  if (auditGaps.length > 0) {
     const supportEmail = String(env.FULFILLMENT_SUPPORT_EMAIL || DEFAULT_SUPPORT_EMAIL).trim();
     const text = [
       'Resolved PayPal webhook dead letters are missing replay audit rows.',

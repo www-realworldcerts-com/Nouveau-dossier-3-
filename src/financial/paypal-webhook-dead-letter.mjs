@@ -157,7 +157,7 @@ export function postgresWebhookDeadLetterStore(pg) {
     async listPending({ limit = 10 } = {}) {
       const max = Number.isFinite(Number(limit)) && Number(limit) > 0 ? Math.floor(Number(limit)) : 10;
       const result = await pg.query(
-        `SELECT dead_letter_key, event_id, event_type, payload, failure_reason, attempts, created_at, next_retry_at
+        `SELECT dead_letter_key, event_id, event_type, payload, failure_reason, attempts, created_at
            FROM paypal_webhook_dead_letters
           WHERE status = 'PENDING'
             AND (next_retry_at IS NULL OR next_retry_at <= now())
@@ -347,7 +347,7 @@ export function postgresWebhookDeadLetterStore(pg) {
             SET failure_reason = $2,
                 failure_error = $3,
                 attempts = attempts + 1,
-                next_retry_at = CASE WHEN $4::bigint IS NULL THEN NULL ELSE now() + ($4::double precision * interval '1 millisecond') END,
+                next_retry_at = now() + ($4::double precision * interval '1 millisecond'),
                 updated_at = now()
           WHERE dead_letter_key = $1 AND status = 'PENDING'`,
         [String(deadLetterKey), String(reason ?? 'UNKNOWN'), shortError(error), retryAfterMs == null ? null : Number(retryAfterMs)]
@@ -357,7 +357,7 @@ export function postgresWebhookDeadLetterStore(pg) {
     async scheduleRetry(deadLetterKey, retryAfterMs = null) {
       await pg.query(
         `UPDATE paypal_webhook_dead_letters
-            SET next_retry_at = CASE WHEN $2::bigint IS NULL THEN NULL ELSE now() + ($2::double precision * interval '1 millisecond') END,
+            SET next_retry_at = now() + ($2::double precision * interval '1 millisecond'),
                 updated_at = now()
           WHERE dead_letter_key = $1 AND status = 'PENDING'`,
         [String(deadLetterKey), retryAfterMs == null ? null : Number(retryAfterMs)]

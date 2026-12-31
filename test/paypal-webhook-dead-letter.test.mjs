@@ -49,7 +49,6 @@ process.env.FULFILLMENT_ACCESS_SECRET = 'dead-letter-secret';
 process.env.RESEND_API_KEY = 're_test_dead_letter';
 process.env.FULFILLMENT_SUPPORT_EMAIL = 'support@realworldcerts.com';
 process.env.FULFILLMENT_FROM_EMAIL = 'billing@realworldcerts.com';
-process.env.PAYPAL_WEBHOOK_DEAD_LETTER_AUDIT_GAP_ALERT = 'false';
 process.env.DATABASE_URL ||= 'postgres://pglite-dead-letter/test';
 delete process.env.FULFILLMENT_QUEUE_FILE;
 
@@ -505,11 +504,12 @@ for (const mode of useRealPostgres ? ['real-postgres'] : ['pglite']) {
     assert.equal(report.limits.max_attempts, 2);
 
     const row = (await db.query(
-      "SELECT status, attempts, stuck_reason FROM paypal_webhook_dead_letters WHERE dead_letter_key = 'refund:REF-DLQ-4'"
+      "SELECT status, attempts, stuck_reason, next_retry_at FROM paypal_webhook_dead_letters WHERE dead_letter_key = 'refund:REF-DLQ-4'"
     )).rows[0];
     assert.equal(row.status, 'STUCK');
     assert.equal(row.attempts, 2);
     assert.equal(row.stuck_reason, 'MAX_ATTEMPTS');
+    assert.equal(row.next_retry_at, null, 'a stuck row clears its next retry time');
     assert.equal(report.stuck_total, 1, 'the report counts stuck rows separately');
     const counts = await postgresWebhookDeadLetterStore(db).counts();
     assert.equal(counts.pending, 0);
@@ -1908,7 +1908,7 @@ test('watchdog alerts support when a resolved dead letter has no replay audit', 
     });
   };
   const report = await checkDeadLetterRetryWatchdog({
-    env: { ...env, PAYPAL_WEBHOOK_DEAD_LETTER_AUDIT_GAP_ALERT: 'true' },
+    env,
     client: db,
     now,
     fetchImpl
@@ -1941,7 +1941,7 @@ test('watchdog reports no audit gaps when every resolved row has a replay', asyn
     });
   };
   const report = await checkDeadLetterRetryWatchdog({
-    env: { ...env, PAYPAL_WEBHOOK_DEAD_LETTER_AUDIT_GAP_ALERT: 'true' },
+    env,
     client: db,
     now,
     fetchImpl

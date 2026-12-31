@@ -866,7 +866,7 @@ test('the watchdog runs cleanup and payload redaction with the retention limit',
   await db.query("DELETE FROM silent_failure_baseline WHERE name = 'paypal_webhook_dead_letter_retry'");
 });
 
-test('the watchdog reports a failed cleanup and marks cleanup_failed', async () => {
+test('the watchdog reports a failed cleanup, emails support, and marks cleanup_failed', async () => {
   const now = new Date();
   await recordDeadLetterRetryRun(db, now);
   const failingClient = {
@@ -877,16 +877,28 @@ test('the watchdog reports a failed cleanup and marks cleanup_failed', async () 
       return db.query(text, params);
     }
   };
+  const requests = [];
+  const fetchImpl = async (url, init = {}) => {
+    requests.push({ url, init });
+    return new Response(JSON.stringify({ id: 'cleanup-email-1' }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' }
+    });
+  };
   const report = await checkDeadLetterRetryWatchdog({
     env: { ...env, PAYPAL_WEBHOOK_DEAD_LETTER_RETENTION_DAYS: '30' },
     client: failingClient,
     now,
-    fetchImpl: async () => { throw new Error('the watchdog should not email'); }
+    fetchImpl
   });
   assert.equal(report.cleanup_failed, true, 'a failed cleanup sets cleanup_failed');
   assert.ok(report.cleanup?.error, 'a failed cleanup sets cleanup.error');
   assert.match(report.cleanup.error, /cleanup boom/);
+  assert.equal(report.cleanup_alert?.attempted, true, 'a failed cleanup emails support');
+  assert.equal(report.cleanup_alert?.ok, true, 'the cleanup alert email is sent');
+  assert.equal(requests.length, 1, 'one support email is sent');
   await db.query("DELETE FROM silent_failure_baseline WHERE name = 'paypal_webhook_dead_letter_retry'");
+  await db.query("DELETE FROM silent_failure_baseline WHERE name = 'paypal_webhook_dead_letter_cleanup_alert'");
 });
 
 

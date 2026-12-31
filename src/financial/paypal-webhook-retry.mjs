@@ -223,7 +223,7 @@ async function runDeadLetterAlert({
   description,
   cooldownMs = 0,
   persistOnSuccess = null,
-  sendStateName = null
+  persistFailureAs = null
 }) {
   if (!needed) {
     if (savedState != null) {
@@ -241,17 +241,17 @@ async function runDeadLetterAlert({
   }
   const sendResult = await sendSupportEmail({ env, fetchImpl, subject, text, idempotencyKey });
   if (sendResult.ok) {
-    if (sendStateName) {
-      try { await writePendingAlertFailure(pg, sendStateName, null); } catch { /* best effort */ }
+    if (persistFailureAs) {
+      try { await writePendingAlertFailure(pg, persistFailureAs, null); } catch { /* best effort */ }
     }
   } else {
     process.stderr.write(
       `FINDING PAYPAL_WEBHOOK_DEAD_LETTER_ALERT_NOT_SENT [critical] ` +
       `Support was not emailed about ${description} (${sendResult.reason ?? 'unknown'}).\n`
     );
-    if (sendStateName) {
+    if (persistFailureAs) {
       try {
-        await writePendingAlertFailure(pg, sendStateName, {
+        await writePendingAlertFailure(pg, persistFailureAs, {
           ok: false,
           at: new Date(now).toISOString(),
           idempotencyKey
@@ -451,7 +451,7 @@ export async function retryPaypalWebhookDeadLetters({
     description: 'the dead letter backlog',
     cooldownMs,
     persistOnSuccess: { last_alert_at: new Date(now).toISOString() },
-    sendStateName: null
+    persistFailureAs: null
   });
 
   // Alert support when rows turn STUCK during this run, so a row that reached
@@ -498,7 +498,7 @@ export async function retryPaypalWebhookDeadLetters({
     description: 'stuck dead letters',
     cooldownMs: 0,
     persistOnSuccess: null,
-    sendStateName: STUCK_ALERT_NAME
+    persistFailureAs: STUCK_ALERT_NAME
   });
 
   return {

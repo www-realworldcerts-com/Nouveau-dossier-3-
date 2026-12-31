@@ -17,6 +17,8 @@
  * It is read-only: one GET, no credentials, no money movement.
  */
 
+import { normalizeDeadLetterOldestAgeHours } from '../financial/paypal-webhook-dead-letter.mjs';
+
 export function resolveCheckoutGateUrl({ flag = null, env = process.env } = {}) {
     const explicit = String(flag ?? '').trim();
     if (explicit) return explicit;
@@ -56,14 +58,14 @@ function readDeadLetters(body) {
     if (candidate && typeof candidate === 'object' && candidate.available !== false) {
         const pending = Number(candidate.pending);
         const stuck = Number(candidate.stuck ?? 0);
-        const oldestAge = candidate.oldest_age_hours == null ? null : Number(candidate.oldest_age_hours);
+        const oldestAge = normalizeDeadLetterOldestAgeHours(candidate.oldest_age_hours);
         if (candidate.pending != null && Number.isFinite(pending) && Number.isFinite(stuck)) {
             return {
                 available: true,
                 pending: Math.max(0, Math.floor(pending)),
                 stuck: Math.max(0, Math.floor(stuck)),
                 last_retry_at: typeof candidate.last_retry_at === 'string' ? candidate.last_retry_at : null,
-                oldest_age_hours: Number.isFinite(oldestAge) ? oldestAge : null,
+                oldest_age_hours: oldestAge,
                 error: null
             };
         }

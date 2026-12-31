@@ -14,6 +14,7 @@ import { evaluatePo } from '../procurement/po.mjs';
 import { buildContentieuxCases } from '../procurement/contentieux.mjs';
 import { RedressEngine } from './redress.mjs';
 import { probeVerdictHint } from './webhook-probe.mjs';
+import { normalizeDeadLetterOldestAgeHours } from '../financial/paypal-webhook-dead-letter.mjs';
 import { storefrontVerdictHint } from './storefront-probe.mjs';
 import { loadWebhookMetricsBaseline, saveWebhookMetricsBaseline } from './webhook-metrics-baseline.mjs';
 import { isCompensationReversal, readLedgerRecords } from '../real/ledger/reversals.mjs';
@@ -2661,14 +2662,13 @@ export function detectSilentFailures({
         const stuck = Number(value.stuck ?? 0);
         if (value.pending == null || !Number.isFinite(pending) || !Number.isFinite(stuck)) return null;
         const retryMs = value.last_retry_at ? Date.parse(value.last_retry_at) : NaN;
-        const rawOldestAge = value.oldest_age_hours;
-        const oldestAge = rawOldestAge == null ? null : Number(rawOldestAge);
+        const oldestAge = normalizeDeadLetterOldestAgeHours(value.oldest_age_hours);
         return {
             available: true,
             pending: Math.max(0, Math.floor(pending)),
             stuck: Math.max(0, Math.floor(stuck)),
             last_retry_at: Number.isFinite(retryMs) ? new Date(retryMs).toISOString() : null,
-            oldest_age_hours: Number.isFinite(oldestAge) ? oldestAge : null,
+            oldest_age_hours: oldestAge,
             error: null
         };
     };

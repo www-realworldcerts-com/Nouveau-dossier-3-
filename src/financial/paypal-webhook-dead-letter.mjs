@@ -405,6 +405,13 @@ export async function readDeadLetterRetryRun(pg) {
   return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
 }
 
+/** Normalize a raw oldest_age_hours value: null when absent or not a finite number. */
+export function normalizeDeadLetterOldestAgeHours(value) {
+    if (value == null) return null;
+    const n = Number(value);
+    return Number.isFinite(n) ? n : null;
+}
+
 /** Return the age of a dead letter in hours, or null when its creation time is unknown. */
 export function deadLetterAgeHours(createdAt, now = Date.now()) {
     const createdMs = Date.parse(createdAt ?? '');

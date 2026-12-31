@@ -847,9 +847,9 @@ export async function processPayPalRevocationEvent(evt, {
         `${isDisputeResolution ? 'restoration' : 'revocation'} (${revocation.reason}): ` +
         `${revocation.alert.reason ?? 'unknown'}.\n`
       );
-      // Keep the event so a retry job can try the revocation again even if
-      // PayPal never replays the webhook.
-      if (!isDisputeResolution && dedupeKey && pgClient) {
+      // Keep the event so a retry job can try the revocation or restoration
+      // again even if PayPal never replays the webhook.
+      if (dedupeKey && pgClient) {
         await recordDeadLetter({ pgClient, dedupeKey, eventId, type, evt, revocation });
       }
     }

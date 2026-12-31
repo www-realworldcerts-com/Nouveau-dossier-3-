@@ -151,12 +151,12 @@ npm run reconcile:refunds -- --resolve order:<ORDER_ID>
 
 ## Dead letter queue for failed revocations
 
-When a revocation fails and its support alert also fails, the route returns
-HTTP `503` with `Retry-After: 60` and `retryable: true`. PayPal retries the
-webhook, and a successful replay clears the row. The event is also saved to
-the Postgres table `paypal_webhook_dead_letters` (migration 012). The row keeps
-the fields a retry needs, the failure reason and the alert error, with status
-`PENDING`.
+When a revocation or a seller-favour dispute restoration fails and its support
+alert also fails, the route returns HTTP `503` with `Retry-After: 60` and
+`retryable: true`. PayPal retries the webhook, and a successful replay clears
+the row. The event is also saved to the Postgres table
+`paypal_webhook_dead_letters` (migration 012). The row keeps the fields a retry
+needs, the failure reason and the alert error, with status `PENDING`.
 
 A successful PayPal replay resolves the row with `resolved_by` set to
 `paypal-webhook-replay`. No scheduled local retry job is required; PayPal's
@@ -188,7 +188,7 @@ Each retry run records its time in `silent_failure_baseline` (name
 the last run is missing or older than 30 minutes, the audit raises
 `PAYPAL_WEBHOOK_DEAD_LETTER_RETRY_STALE`. Set
 `PAYPAL_WEBHOOK_DEAD_LETTER_RETRY_STALE_MINUTES` to change the limit. A
-successful PayPal replay resolves the row, and the next retry run or cleanup
+successful PayPal replay resolves the row, and the scheduled watchdog cleanup
 removes old resolved rows.
 
 The independent `PayPal Dead-Letter Retry Watchdog` workflow
@@ -197,6 +197,10 @@ and emails support when pending or stuck rows exist and the last retry run is
 missing or stale. Run it by hand with
 `npm run webhooks:retry-dead-letters:watchdog`. The alert repeats at most once
 per `PAYPAL_WEBHOOK_DEAD_LETTER_RETRY_WATCHDOG_COOLDOWN_MS` (default 24 hours).
+Each scheduled watchdog run cleans the dead-letter table, even when no retry
+command runs. If cleanup fails, the watchdog emails support (at most once per
+`PAYPAL_WEBHOOK_DEAD_LETTER_CLEANUP_ALERT_COOLDOWN_MS`, default 24 hours) and
+exits non-zero. A failed email send is retried on the next run.
 
 After a manual repair, clear a stuck row with the owner command:
 
@@ -240,26 +244,33 @@ alert section, then clear the row with `--resolve` or `--requeue` above.
 
 ## Retention and payload cleanup
 
-Each retry run also cleans the dead-letter table. RESOLVED rows older than 90
-days are deleted. Set `PAYPAL_WEBHOOK_DEAD_LETTER_RETENTION_DAYS` to change the
-retention. Stored payloads keep only the fields the retry needs. Buyer details
-and other unused fields are removed when a row is saved, and old rows are
-redacted on the next cleanup. RESOLVED rows keep an empty payload because they
-are never retried.
+The scheduled watchdog run cleans the dead-letter table, so old rows and
+payloads are handled even when no one runs the manual retry command. The manual
+retry command does not clean the table. RESOLVED rows older than 90 days are
+deleted. Set
+`PAYPAL_WEBHOOK_DEAD_LETTER_RETENTION_DAYS` to change the retention. Stored
+payloads keep only the fields the retry needs. Buyer details and other unused
+fields are removed when a row is saved, and old rows are redacted on the next
+cleanup. RESOLVED rows keep an empty payload because they are never retried.
 
 ## Dead letter backlog alert
 
 Each retry run also checks the pending backlog. Support is emailed when the
 pending count reaches `PAYPAL_WEBHOOK_DEAD_LETTER_ALERT_PENDING_LIMIT` (default
-5) or when the oldest pending row is at least
-`PAYPAL_WEBHOOK_DEAD_LETTER_ALERT_AGE_HOURS` hours old (default 1). The email
-goes to `FULFILLMENT_SUPPORT_EMAIL` through Resend. The run report includes an
-`alert` object with `attempted`, `ok`, `to`, `pending`,
-`oldest_age_hours` and `conditions`.
+5) or when the oldest row still pending after the run is at least
+`PAYPAL_WEBHOOK_DEAD_LETTER_ALERT_AGE_HOURS` hours old (default 1). A backlog
+that this run clears does not send an age alert. The email goes to
+`FULFILLMENT_SUPPORT_EMAIL` through Resend. The run report includes an `alert`
+object with `attempted`, `ok`, `to`, `pending`, `oldest_age_hours` and
+`conditions`. A backlog alert is throttled for
+`PAYPAL_WEBHOOK_DEAD_LETTER_ALERT_COOLDOWN_MS` (default 24 hours) after a
+successful send, so a lasting backlog does not email on every run. A failed
+send starts no cooldown and is retried on the next run.
 
 Set `PAYPAL_WEBHOOK_DEAD_LETTER_ALERT_PENDING_LIMIT` to 0 to turn off the
 count check. Set `PAYPAL_WEBHOOK_DEAD_LETTER_ALERT_AGE_HOURS` to 0 to turn off
-the age check.
+the age check. Set `PAYPAL_WEBHOOK_DEAD_LETTER_ALERT_COOLDOWN_MS` to 0 to turn
+off the cooldown.
 
 ## Scheduled reconciliation fallback
 

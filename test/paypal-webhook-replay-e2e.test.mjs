@@ -547,6 +547,11 @@ test('failed restore support alert through the route is retried after release', 
     assert.equal(firstBody.retryable, true);
     assert.equal(firstBody.accessRevocation.reason, 'QUEUE_WRITE_FAILED');
     assert.equal(firstBody.accessRevocation.alert.ok, false);
+    const pendingDeadLetter = (await db.query(
+      "SELECT status FROM paypal_webhook_dead_letters WHERE dead_letter_key = 'dispute_resolved:' || $1",
+      [disputeId]
+    )).rows[0];
+    assert.equal(pendingDeadLetter?.status, 'PENDING', 'a failed restoration with a failed alert is dead-lettered');
 
     // Retry with a working Resend, distinct event ID, same dispute ID.
     globalThis.fetch = async (url, init) => {
@@ -565,4 +570,11 @@ test('failed restore support alert through the route is retried after release', 
     const secondBody = JSON.parse(second.body);
     assert.equal(secondBody.accessRevocation.reason, 'QUEUE_WRITE_FAILED');
     assert.equal(secondBody.accessRevocation.alert.ok, true);
+    const resolvedDeadLetter = (await db.query(
+      "SELECT status, resolved_outcome, resolved_by FROM paypal_webhook_dead_letters WHERE dead_letter_key = 'dispute_resolved:' || $1",
+      [disputeId]
+    )).rows[0];
+    assert.equal(resolvedDeadLetter.status, 'RESOLVED');
+    assert.equal(resolvedDeadLetter.resolved_outcome, 'QUEUE_WRITE_FAILED');
+    assert.equal(resolvedDeadLetter.resolved_by, 'paypal-webhook-replay');
 });

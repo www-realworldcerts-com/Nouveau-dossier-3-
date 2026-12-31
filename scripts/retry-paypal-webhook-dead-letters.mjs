@@ -53,10 +53,11 @@ Env:
   PAYPAL_WEBHOOK_DEAD_LETTER_MAX_REQUEUES   Manual requeues allowed per row (default 3)
   PAYPAL_WEBHOOK_DEAD_LETTER_REQUEUE_COOLDOWN_MINUTES
                                             Minutes between manual requeues (default 360)
-  PAYPAL_WEBHOOK_DEAD_LETTER_RETENTION_DAYS Days to keep RESOLVED rows (default 90)
   PAYPAL_WEBHOOK_DEAD_LETTER_ALERT_PENDING_LIMIT
                                             Pending rows before support is emailed (default 5)
   PAYPAL_WEBHOOK_DEAD_LETTER_ALERT_AGE_HOURS Hours before an old pending row emails support (default 1)
+  PAYPAL_WEBHOOK_DEAD_LETTER_ALERT_COOLDOWN_MS
+                                            Backlog alert cooldown in milliseconds (default 24 hours)
 
 Exit codes: 0 no pending or stuck events remain, 1 some events are still
 pending or stuck, or Postgres is unavailable. Re-running is safe: the normal
@@ -159,12 +160,6 @@ async function main() {
     console.log(`PayPal webhook dead letter retry — ${report.at}`);
     console.log(`  pending ${report.pending}; resolved ${report.resolved.length}; pending after ${report.remaining_pending}; stuck ${report.stuck_total}`);
     console.log(`  limits: max attempts ${report.limits.max_attempts}, max age hours ${report.limits.max_age_hours}`);
-    if (report.cleanup) {
-      console.log(
-        `  cleanup: deleted ${report.cleanup.deleted} old RESOLVED rows; ` +
-        `redacted ${report.cleanup.redacted} payloads (retention ${report.cleanup.retention_days} days)`
-      );
-    }
     if (report.alert?.attempted) {
       console.log(
         `  alert: ${report.alert.ok ? 'sent' : 'failed'} to ${report.alert.to} ` +

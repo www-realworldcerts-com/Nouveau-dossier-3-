@@ -35,9 +35,10 @@ export const DEAD_LETTER_RETENTION_DAYS = 90;
 export const DEAD_LETTER_ALERT_PENDING_LIMIT = 5;
 export const DEAD_LETTER_ALERT_AGE_HOURS = 1;
 export const DEAD_LETTER_ALERT_COOLDOWN_MS = 24 * 3600000;
-const BACKLOG_ALERT_NAME = 'paypal_webhook_dead_letter_backlog_alert';
+export const BACKLOG_ALERT_NAME = 'paypal_webhook_dead_letter_backlog_alert';
 export const DEAD_LETTER_RETRY_STALE_MINUTES = 30;
 export const DEAD_LETTER_RETRY_WATCHDOG_COOLDOWN_MS = 24 * 3600000;
+export const DEAD_LETTER_CLEANUP_ALERT_COOLDOWN_MS = 24 * 3600000;
 export const ADVISORY_LOCK_APP_NAME = 'realworldcerts:paypal-webhook-dead-letter-retry';
 const MIGRATE_HINT = 'Run npm run db:migrate first.';
 
@@ -78,23 +79,23 @@ export async function assertDeadLetterSchema(pg) {
   }
 }
 
-function positiveInt(value, fallback) {
+export function positiveInt(value, fallback) {
   const n = Number(value);
   return Number.isFinite(n) && n > 0 ? Math.floor(n) : fallback;
 }
 
-function positiveNumber(value, fallback) {
+export function positiveNumber(value, fallback) {
   const n = Number(value);
   return Number.isFinite(n) && n > 0 ? n : fallback;
 }
 
-function nonNegativeNumber(value, fallback) {
+export function nonNegativeNumber(value, fallback) {
   if (value == null || (typeof value === 'string' && value.trim() === '')) return fallback;
   const n = Number(value);
   return Number.isFinite(n) && n >= 0 ? n : fallback;
 }
 
-function nonNegativeInt(value, fallback) {
+export function nonNegativeInt(value, fallback) {
   return Math.floor(nonNegativeNumber(value, fallback));
 }
 
@@ -113,13 +114,6 @@ export function deadLetterAlertPolicy(env = process.env) {
       DEAD_LETTER_ALERT_COOLDOWN_MS
     )
   };
-}
-
-export function deadLetterRetentionDays(env = process.env) {
-  return positiveNumber(
-    env.PAYPAL_WEBHOOK_DEAD_LETTER_RETENTION_DAYS,
-    DEAD_LETTER_RETENTION_DAYS
-  );
 }
 
 export function requeuePolicy(env = process.env) {
@@ -144,7 +138,7 @@ function isSettled(result) {
   return SETTLED_REASONS.has(reason);
 }
 
-async function sendSupportEmail({ env, fetchImpl, subject, text, idempotencyKey }) {
+export async function sendSupportEmail({ env, fetchImpl, subject, text, idempotencyKey }) {
   const supportEmail = String(env.FULFILLMENT_SUPPORT_EMAIL || DEFAULT_SUPPORT_EMAIL).trim();
   const fromEmail = String(env.FULFILLMENT_FROM_EMAIL || 'billing@realworldcerts.com').trim();
   const apiKey = String(env.RESEND_API_KEY || '').trim();
@@ -163,7 +157,7 @@ async function sendSupportEmail({ env, fetchImpl, subject, text, idempotencyKey 
   return alert;
 }
 
-async function sendDeadLetterAlert({ pg, env, fetchImpl, now, stateName = null, subject, text, idempotencyKey, description }) {
+export async function sendDeadLetterAlert({ pg, env, fetchImpl, now, stateName = null, subject, text, idempotencyKey, description }) {
   const alert = await sendSupportEmail({ env, fetchImpl, subject, text, idempotencyKey });
   if (alert.ok) {
     if (stateName) {
@@ -503,111 +497,6 @@ export async function retryPaypalWebhookDeadLetters({
   }
 }
 
-const WATCHDOG_STATE_NAME = 'paypal_webhook_dead_letter_retry_watchdog';
+export const WATCHDOG_STATE_NAME = 'paypal_webhook_dead_letter_retry_watchdog';
+export const CLEANUP_ALERT_NAME = 'paypal_webhook_dead_letter_cleanup_alert';
 
-/**
- * Email support when pending or stuck dead letters exist and the retry run is
- * missing or stale. The saved state is only the last successful alert time,
- * which drives the cooldown.
- */
-export async function checkDeadLetterRetryWatchdog({
-  env = process.env,
-  client = null,
-  now = new Date(),
-  fetchImpl = globalThis.fetch
-} = {}) {
-  const at = new Date(now);
-  const pool = client || await getPostgresClient(env);
-  if (!pool) throw new Error('Dead letter retry watchdog needs Postgres: set DATABASE_URL.');
-  const store = postgresWebhookDeadLetterStore(pool);
-  const [{ pending, stuck }, lastRetryAt] = await Promise.all([
-    store.counts(),
-    readDeadLetterRetryRun(pool)
-  ]);
-  // Clean the table on every check, so old RESOLVED rows and payloads do not
-  // wait for someone to run the manual retry command.
-  const retentionDays = deadLetterRetentionDays(env);
-  let cleanup = null;
-  try {
-    cleanup = await store.cleanup({ retentionDays });
-  } catch (error) {
-    cleanup = {
-      deleted: 0,
-      redacted: 0,
-      retention_days: retentionDays,
-      error: String(error?.message ?? error).slice(0, 200)
-    };
-    process.stderr.write(
-      `FINDING PAYPAL_WEBHOOK_DEAD_LETTER_CLEANUP_FAILED [critical] Dead letter cleanup failed: ` +
-      `${error?.message ?? error}\n`
-    );
-  }
-  const staleAfterMin = positiveNumber(
-    env.PAYPAL_WEBHOOK_DEAD_LETTER_RETRY_STALE_MINUTES,
-    DEAD_LETTER_RETRY_STALE_MINUTES
-  );
-  const lastMs = Date.parse(lastRetryAt ?? '');
-  const stale = pending + stuck > 0 &&
-    (!Number.isFinite(lastMs) || at.getTime() - lastMs > staleAfterMin * 60000);
-  const base = {
-    at: at.toISOString(),
-    pending,
-    stuck,
-    last_retry_at: lastRetryAt,
-    stale,
-    cleanup,
-    cleanup_failed: Boolean(cleanup?.error),
-    alert: null
-  };
-  if (!stale) return base;
-
-  const supportEmail = String(env.FULFILLMENT_SUPPORT_EMAIL || DEFAULT_SUPPORT_EMAIL).trim();
-  const cooldownMs = nonNegativeNumber(
-    env.PAYPAL_WEBHOOK_DEAD_LETTER_RETRY_WATCHDOG_COOLDOWN_MS,
-    DEAD_LETTER_RETRY_WATCHDOG_COOLDOWN_MS
-  );
-  const saved = await readPendingAlertFailure(pool, WATCHDOG_STATE_NAME).catch(() => null);
-  const lastAlertMs = Date.parse(saved?.last_alert_at ?? '');
-  if (Number.isFinite(lastAlertMs) && at.getTime() - lastAlertMs < cooldownMs) {
-    return { ...base, alert: { attempted: false, ok: null, reason: 'THROTTLED', id: null } };
-  }
-
-  const lastRunText = Number.isFinite(lastMs)
-    ? `The last completed retry run was ${Math.floor(Math.max(0, at.getTime() - lastMs) / 60000)} minute(s) ago (${lastRetryAt}).`
-    : 'No retry run has been recorded.';
-  const text = [
-    'The PayPal webhook dead-letter check found that the retry job is not running.',
-    lastRunText,
-    `Time limit: ${staleAfterMin} minutes.`,
-    `Pending rows: ${pending}`,
-    `Stuck rows: ${stuck}`,
-    'Run: npm run webhooks:retry-dead-letters'
-  ].join('\n\n');
-  const idempotencyKey = crypto
-    .createHash('sha256')
-    .update(JSON.stringify([
-      supportEmail,
-      'dead-letter-retry-watchdog',
-      lastRetryAt ?? null,
-      saved?.last_alert_at ?? null
-    ]))
-    .digest('hex');
-  const alert = await sendSupportEmail({
-    env,
-    fetchImpl,
-    subject: 'ACTION REQUIRED: PayPal webhook dead letter retry job is not running',
-    text,
-    idempotencyKey
-  });
-  if (alert.ok === true) {
-    try {
-      await writePendingAlertFailure(pool, WATCHDOG_STATE_NAME, { last_alert_at: at.toISOString() });
-    } catch { /* the next run retries the alert */ }
-  } else {
-    process.stderr.write(
-      `FINDING PAYPAL_WEBHOOK_DEAD_LETTER_RETRY_ALERT_NOT_SENT [critical] ` +
-      `Support was not emailed that the dead letter retry job is not running (${alert.reason ?? 'unknown'}).\n`
-    );
-  }
-  return { ...base, alert };
-}

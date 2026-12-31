@@ -53,12 +53,17 @@ process.env.DATABASE_URL ||= 'postgres://pglite-dead-letter/test';
 delete process.env.FULFILLMENT_QUEUE_FILE;
 
 const { processPayPalRevocationEvent } = await import('../src/financial/access-revocation.mjs');
-const { postgresWebhookDeadLetterStore } = await import('../src/financial/paypal-webhook-dead-letter.mjs');
+const { postgresWebhookDeadLetterStore, recordDeadLetterRetryRun } = await import('../src/financial/paypal-webhook-dead-letter.mjs');
 const { retryPaypalWebhookDeadLetters, deadLetterAlertPolicy, advisoryLockKey, advisoryLockKeyForDatabase } = await import('../src/financial/paypal-webhook-retry.mjs');
+const { checkDeadLetterRetryWatchdog } = await import('../src/financial/paypal-webhook-dead-letter-watchdog.mjs');
 
 const env = { ...process.env };
+test.beforeEach(async () => {
+  await db.query("DELETE FROM silent_failure_baseline WHERE name = 'paypal_webhook_dead_letter_backlog_alert'");
+});
 const repoRoot = fileURLToPath(new URL('..', import.meta.url));
 const retryCli = fileURLToPath(new URL('../scripts/retry-paypal-webhook-dead-letters.mjs', import.meta.url));
+const watchdogCli = fileURLToPath(new URL('../scripts/check-paypal-webhook-dead-letter-retry.mjs', import.meta.url));
 
 function runRetryCli(args, extraEnv = {}) {
   return spawnSync(process.execPath, [retryCli, ...args], {
@@ -179,7 +184,7 @@ for (const mode of useRealPostgres ? ['real-postgres'] : ['pglite']) {
       "SELECT value FROM silent_failure_baseline WHERE name = 'paypal_webhook_dead_letter_retry'"
     )).rows[0];
     assert.equal(run.value.at, report.at, 'the retry run time is recorded');
-    assert.equal(report.cleanup.retention_days, 90, 'the retry run also cleans the table');
+    assert.equal(report.cleanup, undefined, 'the manual retry leaves cleanup to the scheduled watchdog');
     const resolved = (await db.query(
       "SELECT status, resolved_outcome, resolved_by, resolved_reason FROM paypal_webhook_dead_letters WHERE dead_letter_key = 'refund:REF-DLQ-1'"
     )).rows[0];
@@ -191,6 +196,87 @@ for (const mode of useRealPostgres ? ['real-postgres'] : ['pglite']) {
       "SELECT status FROM fulfillment_queue WHERE order_id = 'ORDER-DLQ-1'"
     )).rows[0];
     assert.equal(order.status, 'REFUNDED');
+  });
+
+  test(`[${mode}] a failed dispute restoration with a failed alert is saved and a retry restores and resolves it`, async () => {
+    const orderId = 'ORDER-DLQ-RESTORE-1';
+    const captureId = 'CAP-DLQ-RESTORE-1';
+    const disputeId = 'PP-D-DLQ-RESTORE-1';
+    const queuePayload = {
+      order_id: orderId,
+      capture_id: captureId,
+      status: 'REFUNDED',
+      reason: 'CUSTOMER.DISPUTE.CREATED',
+      previous_status: 'DELIVERED',
+      dispute_id: disputeId,
+      open_dispute_count: 1,
+      access_revoked: true,
+      timestamp: '2026-12-26T00:00:00.000Z'
+    };
+    await db.query(
+      `INSERT INTO fulfillment_queue (order_id, capture_id, status, payload)
+       VALUES ($1, $2, $3, $4::jsonb)
+       ON CONFLICT (order_id) DO UPDATE SET capture_id = EXCLUDED.capture_id, status = EXCLUDED.status, payload = EXCLUDED.payload`,
+      [orderId, captureId, 'REFUNDED', JSON.stringify(queuePayload)]
+    );
+    let failQueue = true;
+    const client = queuedPool({ failQueueWrites: () => failQueue });
+    const event = {
+      id: 'WH-DLQ-RESTORE-1',
+      event_type: 'CUSTOMER.DISPUTE.RESOLVED',
+      create_time: '2026-12-27T10:00:00.000Z',
+      resource: {
+        dispute_id: disputeId,
+        dispute_outcome: { outcome_code: 'RESOLVED_SELLER_FAVOUR' },
+        disputed_transactions: [{ seller_transaction_id: captureId }]
+      }
+    };
+
+    const first = await processPayPalRevocationEvent(event, {
+      env,
+      client,
+      fetchImpl: emailFetch(500),
+      now: new Date('2026-12-27T10:00:00.000Z')
+    });
+    assert.equal(first.reason, 'QUEUE_WRITE_FAILED');
+    assert.equal(first.alert.ok, false);
+    assert.equal(first.dead_letter_key, `dispute_resolved:${disputeId}`);
+
+    const saved = (await db.query(
+      'SELECT * FROM paypal_webhook_dead_letters WHERE dead_letter_key = $1',
+      [`dispute_resolved:${disputeId}`]
+    )).rows[0];
+    assert.equal(saved.status, 'PENDING');
+    assert.equal(saved.event_type, 'CUSTOMER.DISPUTE.RESOLVED');
+    assert.equal(saved.failure_reason, 'QUEUE_WRITE_FAILED');
+    assert.equal(saved.payload.resource.dispute_id, disputeId);
+    assert.equal(saved.payload.resource.dispute_outcome.outcome_code, 'RESOLVED_SELLER_FAVOUR');
+    assert.equal(saved.payload.resource.disputed_transactions[0].seller_transaction_id, captureId);
+
+    failQueue = false;
+    const report = await retryPaypalWebhookDeadLetters({
+      env,
+      client,
+      fetchImpl: emailFetch(200),
+      limit: 50,
+      now: new Date('2026-12-27T10:05:00.000Z')
+    });
+    const resolvedItem = report.resolved.find((item) => item.dead_letter_key === `dispute_resolved:${disputeId}`);
+    assert.equal(resolvedItem?.reason, 'RESTORED', 'the retry restores access and settles the row');
+    const resolved = (await db.query(
+      'SELECT status, resolved_outcome, resolved_by FROM paypal_webhook_dead_letters WHERE dead_letter_key = $1',
+      [`dispute_resolved:${disputeId}`]
+    )).rows[0];
+    assert.equal(resolved.status, 'RESOLVED');
+    assert.equal(resolved.resolved_outcome, 'RESTORED');
+    assert.equal(resolved.resolved_by, 'paypal-webhook-retry');
+    const order = (await db.query(
+      'SELECT status, payload FROM fulfillment_queue WHERE order_id = $1',
+      [orderId]
+    )).rows[0];
+    assert.equal(order.status, 'DELIVERED');
+    assert.equal(order.payload.access_restored, true);
+    assert.equal(order.payload.access_revoked, false);
   });
 
   test(`[${mode}] a successful PayPal replay resolves the dead letter without a retry job`, async () => {
@@ -725,6 +811,86 @@ for (const mode of useRealPostgres ? ['real-postgres'] : ['pglite']) {
   });
 }
 
+test('the watchdog runs cleanup and payload redaction with the retention limit', async () => {
+  const oldKey = 'refund:REF-WATCHDOG-CLEAN-OLD';
+  const keptKey = 'refund:REF-WATCHDOG-CLEAN-KEPT';
+  const pendingKey = 'refund:REF-WATCHDOG-CLEAN-PENDING';
+  const keys = [oldKey, keptKey, pendingKey];
+  const clear = () => db.query(
+    'DELETE FROM paypal_webhook_dead_letters WHERE dead_letter_key = ANY($1::text[])',
+    [keys]
+  );
+  await clear();
+  const payload = {
+    id: 'WH-WATCHDOG-CLEAN',
+    event_type: 'PAYMENT.CAPTURE.REFUNDED',
+    payer: { email_address: 'buyer@example.com' },
+    resource: {
+      id: 'REF-WATCHDOG-CLEAN',
+      amount: { value: '19.00', currency_code: 'USD' },
+      description: 'private description'
+    }
+  };
+  await db.query(
+    `INSERT INTO paypal_webhook_dead_letters
+       (dead_letter_key, event_id, event_type, payload, failure_reason, attempts, status, resolved_outcome, resolved_at)
+     VALUES ($1, 'WH-WATCHDOG-CLEAN-OLD', 'PAYMENT.CAPTURE.REFUNDED', $4::jsonb, 'REVOKED', 1, 'RESOLVED', 'REVOKED', now() - interval '31 days'),
+            ($2, 'WH-WATCHDOG-CLEAN-KEPT', 'PAYMENT.CAPTURE.REFUNDED', $4::jsonb, 'REVOKED', 1, 'RESOLVED', 'REVOKED', now() - interval '29 days'),
+            ($3, 'WH-WATCHDOG-CLEAN-PENDING', 'PAYMENT.CAPTURE.REFUNDED', $4::jsonb, 'QUEUE_WRITE_FAILED', 1, 'PENDING', NULL, NULL)`,
+    [oldKey, keptKey, pendingKey, JSON.stringify(payload)]
+  );
+  const now = new Date();
+  await recordDeadLetterRetryRun(db, now);
+  const report = await checkDeadLetterRetryWatchdog({
+    env: { ...env, PAYPAL_WEBHOOK_DEAD_LETTER_RETENTION_DAYS: '30' },
+    client: db,
+    now,
+    fetchImpl: async () => { throw new Error('the watchdog should not email'); }
+  });
+  assert.equal(report.stale, false, 'a fresh retry run with a pending row is not stale');
+  assert.equal(report.cleanup.retention_days, 30, 'the watchdog uses the retention setting');
+  assert.ok(report.cleanup.deleted >= 1, 'the old RESOLVED row is deleted');
+  assert.ok(report.cleanup.redacted >= 2, 'payloads are redacted without a retry run');
+  const rows = (await db.query(
+    'SELECT dead_letter_key, payload FROM paypal_webhook_dead_letters WHERE dead_letter_key = ANY($1::text[])',
+    [keys]
+  )).rows;
+  assert.equal(rows.some((row) => row.dead_letter_key === oldKey), false, 'the expired row is gone');
+  const kept = rows.find((row) => row.dead_letter_key === keptKey);
+  assert.deepEqual(kept?.payload, {}, 'a recent RESOLVED row keeps no payload');
+  const pending = rows.find((row) => row.dead_letter_key === pendingKey);
+  assert.equal(pending?.payload.payer, undefined);
+  assert.equal(pending?.payload.resource.description, undefined);
+  assert.equal(pending?.payload.resource.id, 'REF-WATCHDOG-CLEAN');
+  await clear();
+  await db.query("DELETE FROM silent_failure_baseline WHERE name = 'paypal_webhook_dead_letter_retry'");
+});
+
+test('the watchdog reports a failed cleanup and marks cleanup_failed', async () => {
+  const now = new Date();
+  await recordDeadLetterRetryRun(db, now);
+  const failingClient = {
+    query: async (text, params = []) => {
+      if (/paypal_webhook_dead_letters/i.test(text) && (/\bDELETE\b/i.test(text) || /\bpayload\b/i.test(text))) {
+        throw new Error('cleanup boom');
+      }
+      return db.query(text, params);
+    }
+  };
+  const report = await checkDeadLetterRetryWatchdog({
+    env: { ...env, PAYPAL_WEBHOOK_DEAD_LETTER_RETENTION_DAYS: '30' },
+    client: failingClient,
+    now,
+    fetchImpl: async () => { throw new Error('the watchdog should not email'); }
+  });
+  assert.equal(report.cleanup_failed, true, 'a failed cleanup sets cleanup_failed');
+  assert.ok(report.cleanup?.error, 'a failed cleanup sets cleanup.error');
+  assert.match(report.cleanup.error, /cleanup boom/);
+  await db.query("DELETE FROM silent_failure_baseline WHERE name = 'paypal_webhook_dead_letter_retry'");
+});
+
+
+
 function capturingFetch(status = 200) {
   const calls = [];
   const fetchImpl = async (url, init = {}) => {
@@ -783,7 +949,12 @@ test('dead letter backlog alert emails support when a pending row is old', async
   );
   const { fetchImpl, calls } = capturingFetch(200);
   const report = await retryPaypalWebhookDeadLetters({
-    env: { ...env, PAYPAL_WEBHOOK_DEAD_LETTER_ALERT_PENDING_LIMIT: '100', PAYPAL_WEBHOOK_DEAD_LETTER_ALERT_AGE_HOURS: '1' },
+    env: {
+      ...env,
+      PAYPAL_WEBHOOK_DEAD_LETTER_MAX_AGE_HOURS: '240',
+      PAYPAL_WEBHOOK_DEAD_LETTER_ALERT_PENDING_LIMIT: '100',
+      PAYPAL_WEBHOOK_DEAD_LETTER_ALERT_AGE_HOURS: '1'
+    },
     client: db,
     fetchImpl,
     limit: 50,
@@ -796,39 +967,44 @@ test('dead letter backlog alert emails support when a pending row is old', async
   await db.query('DELETE FROM paypal_webhook_dead_letters WHERE dead_letter_key = $1', [key]);
 });
 
-test('the age alert uses the oldest pending row even when this run leaves it unprocessed', async () => {
-  const key = 'refund:REF-ALERT-AGE-UNPROCESSED-1';
+test('a backlog age alert does not fire when this run clears the old row', async () => {
+  const orderId = 'ORDER-ALERT-AGE-CLEAR-1';
+  const captureId = 'CAP-ALERT-AGE-CLEAR-1';
+  const event = refundEvent({ eventId: 'WH-ALERT-AGE-CLEAR-1', refundId: 'REF-ALERT-AGE-CLEAR-1', captureId });
+  const key = 'refund:REF-ALERT-AGE-CLEAR-1';
   await db.query('DELETE FROM paypal_webhook_dead_letters WHERE dead_letter_key = $1', [key]);
+  await insertQueueRow(orderId, captureId);
   await db.query(
     `INSERT INTO paypal_webhook_dead_letters
        (dead_letter_key, event_id, event_type, payload, failure_reason, attempts, status, created_at)
-     VALUES ($1, 'WH-ALERT-AGE-UNPROCESSED-1', 'UNKNOWN', '{}'::jsonb, 'QUEUE_WRITE_FAILED', 1, 'PENDING', now() - interval '2 days')`,
-    [key]
+     VALUES ($1, $2, 'PAYMENT.CAPTURE.REFUNDED', $3::jsonb, 'QUEUE_WRITE_FAILED', 1, 'PENDING', now() - interval '2 days')`,
+    [key, event.id, JSON.stringify(event)]
   );
-  const { fetchImpl } = capturingFetch(200);
+  const { fetchImpl, calls } = capturingFetch(200);
   const report = await retryPaypalWebhookDeadLetters({
     env: {
       ...env,
-      PAYPAL_WEBHOOK_DEAD_LETTER_MAX_ATTEMPTS: '1',
+      PAYPAL_WEBHOOK_DEAD_LETTER_MAX_ATTEMPTS: '10',
       PAYPAL_WEBHOOK_DEAD_LETTER_MAX_AGE_HOURS: '240',
       PAYPAL_WEBHOOK_DEAD_LETTER_ALERT_PENDING_LIMIT: '100',
       PAYPAL_WEBHOOK_DEAD_LETTER_ALERT_AGE_HOURS: '1'
     },
     client: db,
     fetchImpl,
-    limit: 1,
+    limit: 50,
     now: new Date()
   });
-  assert.equal(report.alert.attempted, true);
-  assert.equal(report.alert.ok, true);
-  assert.ok(report.alert.conditions.includes('age'));
-  assert.ok(!report.alert.conditions.includes('pending_count'));
-  assert.ok(report.alert.oldest_age_hours >= 24, 'the age comes from the old row left pending at the start');
+  assert.equal(report.resolved.length, 1, 'this run resolved the old row');
+  assert.equal(report.resolved[0].reason, 'REVOKED');
   const row = (await db.query(
     'SELECT status FROM paypal_webhook_dead_letters WHERE dead_letter_key = $1',
     [key]
   )).rows[0];
-  assert.equal(row.status, 'STUCK', 'this run did not retry the old row');
+  assert.equal(row.status, 'RESOLVED');
+  assert.equal(report.alert.attempted, false, 'no backlog alert fires when no old row is left pending');
+  assert.equal(report.alert.reason, 'NOT_NEEDED');
+  assert.ok(!report.alert.conditions.includes('age'), 'the resolved old row does not trigger the age alert');
+  assert.equal(calls.length, 0, 'no email is sent when the old row is resolved');
   await db.query('DELETE FROM paypal_webhook_dead_letters WHERE dead_letter_key = $1', [key]);
 });
 
@@ -900,6 +1076,74 @@ test('an age threshold of 0 turns the age alert off', async () => {
   assert.equal(report.stuck_alert.attempted, true);
   assert.equal(calls.length, 1);
   await db.query('DELETE FROM paypal_webhook_dead_letters WHERE dead_letter_key = $1', [key]);
+});
+
+test('a lasting backlog alert is throttled by the cooldown and sends again after it', async () => {
+  const keys = [
+    'refund:REF-ALERT-COOL-1',
+    'refund:REF-ALERT-COOL-2',
+    'refund:REF-ALERT-COOL-3',
+    'refund:REF-ALERT-COOL-4',
+    'refund:REF-ALERT-COOL-5'
+  ];
+  await db.query('DELETE FROM paypal_webhook_dead_letters WHERE dead_letter_key = ANY($1::text[])', [keys]);
+  for (const key of keys) {
+    await db.query(
+      `INSERT INTO paypal_webhook_dead_letters
+         (dead_letter_key, event_id, event_type, payload, failure_reason, attempts, status)
+       VALUES ($1, $2, 'UNKNOWN', '{}'::jsonb, 'QUEUE_WRITE_FAILED', 1, 'PENDING')`,
+      [key, key.replace('refund:', 'WH-')]
+    );
+  }
+  const cooldownEnv = {
+    ...env,
+    PAYPAL_WEBHOOK_DEAD_LETTER_MAX_ATTEMPTS: '10',
+    PAYPAL_WEBHOOK_DEAD_LETTER_MAX_AGE_HOURS: '240',
+    PAYPAL_WEBHOOK_DEAD_LETTER_ALERT_PENDING_LIMIT: '2',
+    PAYPAL_WEBHOOK_DEAD_LETTER_ALERT_AGE_HOURS: '0',
+    PAYPAL_WEBHOOK_DEAD_LETTER_ALERT_COOLDOWN_MS: String(60 * 60 * 1000)
+  };
+  const first = capturingFetch(200);
+  const firstReport = await retryPaypalWebhookDeadLetters({
+    env: cooldownEnv,
+    client: db,
+    fetchImpl: first.fetchImpl,
+    limit: 1,
+    now: new Date('2026-12-27T10:00:00.000Z')
+  });
+  assert.equal(firstReport.alert.attempted, true);
+  assert.equal(firstReport.alert.ok, true);
+  assert.equal(first.calls.length, 1);
+  const saved = (await db.query(
+    "SELECT value FROM silent_failure_baseline WHERE name = 'paypal_webhook_dead_letter_backlog_alert'"
+  )).rows[0];
+  assert.equal(saved.value.last_alert_at, '2026-12-27T10:00:00.000Z');
+
+  const second = capturingFetch(200);
+  const secondReport = await retryPaypalWebhookDeadLetters({
+    env: cooldownEnv,
+    client: db,
+    fetchImpl: second.fetchImpl,
+    limit: 1,
+    now: new Date('2026-12-27T10:05:00.000Z')
+  });
+  assert.equal(secondReport.alert.attempted, false, 'the lasting backlog does not email inside the cooldown');
+  assert.equal(secondReport.alert.reason, 'THROTTLED');
+  assert.ok(secondReport.alert.conditions.includes('pending_count'));
+  assert.equal(second.calls.length, 0);
+
+  const third = capturingFetch(200);
+  const thirdReport = await retryPaypalWebhookDeadLetters({
+    env: cooldownEnv,
+    client: db,
+    fetchImpl: third.fetchImpl,
+    limit: 1,
+    now: new Date('2026-12-27T11:01:00.000Z')
+  });
+  assert.equal(thirdReport.alert.attempted, true, 'the alert sends again after the cooldown');
+  assert.equal(thirdReport.alert.ok, true);
+  assert.equal(third.calls.length, 1);
+  await db.query('DELETE FROM paypal_webhook_dead_letters WHERE dead_letter_key = ANY($1::text[])', [keys]);
 });
 
 test('a failed backlog alert is retried while the condition still holds', async () => {
@@ -1205,6 +1449,47 @@ test('the watchdog CLI returns 0, 2 and 1 and prints the alert failure finding',
     "SELECT value FROM silent_failure_baseline WHERE name = 'paypal_webhook_dead_letter_retry_watchdog'"
   )).rows[0];
   assert.equal(notSaved, undefined, 'a failed alert does not start the cooldown');
+});
+
+test('the watchdog CLI exits 1 when cleanup fails', { skip: useRealPostgres ? false : 'the watchdog CLI test needs a real Postgres server' }, async () => {
+  const pg = (await import('pg')).default;
+  const baseUrl = new URL(process.env.DATABASE_URL);
+  const adminUrl = new URL(baseUrl);
+  adminUrl.pathname = '/postgres';
+  const name = `cli_cleanup_fail_${process.pid}`;
+  const targetUrl = new URL(baseUrl);
+  targetUrl.pathname = `/${name}`;
+
+  const admin = new pg.Client({ connectionString: adminUrl.toString() });
+  await admin.connect();
+  await admin.query(`DROP DATABASE IF EXISTS "${name}"`);
+  await admin.query(`CREATE DATABASE "${name}"`);
+  const target = new pg.Client({ connectionString: targetUrl.toString() });
+  try {
+    await target.connect();
+    for (const migration of migrations) {
+      await target.query(fs.readFileSync(new URL(migration, MIGRATIONS_DIR), 'utf8'));
+    }
+    await target.query('ALTER TABLE paypal_webhook_dead_letters DROP COLUMN payload');
+  } finally {
+    await target.end().catch(() => {});
+  }
+
+  try {
+    const result = spawnSync(process.execPath, [watchdogCli, '--json'], {
+      cwd: repoRoot,
+      env: { ...process.env, DATABASE_URL: targetUrl.toString() },
+      encoding: 'utf8'
+    });
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stderr, /FINDING PAYPAL_WEBHOOK_DEAD_LETTER_CLEANUP_FAILED \[critical\]/);
+    const report = JSON.parse(result.stdout);
+    assert.equal(report.cleanup_failed, true);
+    assert.ok(report.cleanup?.error, 'cleanup.error is set');
+  } finally {
+    await admin.query(`DROP DATABASE IF EXISTS "${name}"`);
+    await admin.end();
+  }
 });
 
 const cliDbSkip = useRealPostgres ? false : 'the retry command runs in its own process and needs a real Postgres server';

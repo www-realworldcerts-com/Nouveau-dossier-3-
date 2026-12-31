@@ -1,7 +1,8 @@
 name: PayPal Dead-Letter Retry Watchdog
 
-# Independent of Swarm Tick. Emails support when pending or stuck dead letters
-# exist and the retry run is missing or stale.
+# Independent of Swarm Tick. Cleans old dead letters and redacts payloads, and
+# emails support when pending or stuck dead letters exist and the retry run is
+# missing or stale.
 
 on:
   schedule:
@@ -34,7 +35,7 @@ jobs:
       - name: Install dependencies
         run: npm ci --no-audit --no-fund
 
-      - name: Alert support when dead-letter retries are stale
+      - name: Clean up dead letters and alert when retries are stale
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}

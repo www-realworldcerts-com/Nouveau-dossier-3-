@@ -2,7 +2,7 @@
 import '../src/load-env.mjs';
 
 import { closePostgresClients } from '../src/data/postgres-store.mjs';
-import { checkDeadLetterRetryWatchdog } from '../src/financial/paypal-webhook-retry.mjs';
+import { checkDeadLetterRetryWatchdog } from '../src/financial/paypal-webhook-dead-letter-watchdog.mjs';
 
 /**
  * Alert support when pending or stuck dead letters exist and the retry run is
@@ -26,6 +26,8 @@ Env:
     Alert cooldown in milliseconds (default 24 hours)
   PAYPAL_WEBHOOK_DEAD_LETTER_RETENTION_DAYS
     Days to keep RESOLVED rows; cleanup runs on every check (default 90)
+  PAYPAL_WEBHOOK_DEAD_LETTER_CLEANUP_ALERT_COOLDOWN_MS
+    Cleanup alert cooldown in milliseconds (default 24 hours)
 
 Exit codes: 0 fresh or no rows, 2 stale with alert sent or throttled,
 1 error, the support alert failed, or dead letter cleanup failed.`;
@@ -57,16 +59,12 @@ async function main() {
 
   if (report.stale && report.alert?.reason === 'THROTTLED') {
     process.exitCode = 2;
-  } else   if (report.stale && report.alert?.ok !== true) {
-    process.stderr.write(
-      `FINDING PAYPAL_WEBHOOK_DEAD_LETTER_RETRY_ALERT_NOT_SENT [critical] Support was not emailed ` +
-      `that the dead letter retry job is not running (${report.alert?.reason ?? 'unknown'}).\n`
-    );
+  } else if (report.stale && report.alert?.ok !== true) {
     process.exitCode = 1;
   } else if (report.stale) {
     process.exitCode = 2;
   }
-  if (report.cleanup?.error) {
+  if (report.cleanup?.error || (report.cleanup_alert?.attempted && report.cleanup_alert?.ok !== true)) {
     process.exitCode = 1;
   }
   await closePostgresClients();

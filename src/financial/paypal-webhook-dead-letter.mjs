@@ -235,11 +235,9 @@ export function postgresWebhookDeadLetterStore(pg) {
           WHERE dead_letter_key = $1`,
         [key, actor, iso, outcome]
       );
-      await pg.query(
-        `INSERT INTO paypal_webhook_dead_letter_replays
-           (dead_letter_key, replayed_by, replayed_at, result)
-         VALUES ($1, $2, $3::timestamptz, $4)`,
-        [key, actor, iso, outcome]
+      // Full replay history is logged instead of stored in a separate table.
+      process.stdout.write(
+        `PAYPAL_WEBHOOK_DEAD_LETTER_REPLAY [info] key=${key} by=${actor} at=${iso} result=${outcome}\n`
       );
       return true;
     },

@@ -73,6 +73,7 @@ async function getMetrics() {
 }
 
 test('GET /metrics returns Prometheus gauges with zero values when no dead letters exist', async () => {
+    await db.query('DELETE FROM paypal_webhook_dead_letter_replays');
     await db.query('DELETE FROM paypal_webhook_dead_letters');
     const res = await getMetrics();
     assert.equal(res.statusCode, 200);
@@ -84,6 +85,7 @@ test('GET /metrics returns Prometheus gauges with zero values when no dead lette
 });
 
 test('GET /metrics reflects pending count and oldest age after inserting a dead letter', async () => {
+    await db.query('DELETE FROM paypal_webhook_dead_letter_replays');
     await db.query('DELETE FROM paypal_webhook_dead_letters');
     const store = postgresWebhookDeadLetterStore(pool);
     await store.record({
@@ -109,6 +111,7 @@ test('GET /metrics reflects pending count and oldest age after inserting a dead 
 });
 
 test('recordDeadLetterReplay updates the dead letter replay columns', async () => {
+    await db.query('DELETE FROM paypal_webhook_dead_letter_replays');
     await db.query('DELETE FROM paypal_webhook_dead_letters');
     const store = postgresWebhookDeadLetterStore(pool);
     await store.record({
@@ -134,8 +137,10 @@ test('recordDeadLetterReplay updates the dead letter replay columns', async () =
     assert.ok(row.replayed_at);
 });
 
-test('replaying a dead letter twice keeps the last replay on the row', async () => {
+test('replaying a dead letter twice records two audit rows', async () => {
+    await db.query('DELETE FROM paypal_webhook_dead_letter_replays');
     await db.query('DELETE FROM paypal_webhook_dead_letters');
+    await db.query('DELETE FROM paypal_webhook_dead_letter_replays');
     const store = postgresWebhookDeadLetterStore(pool);
     await store.record({
         deadLetterKey: 'refund:AUDIT-2',
@@ -148,15 +153,17 @@ test('replaying a dead letter twice keeps the last replay on the row', async () 
     });
     await recordDeadLetterReplay(pool, 'refund:AUDIT-2', { by: 'a', result: 'FIRST' });
     await recordDeadLetterReplay(pool, 'refund:AUDIT-2', { by: 'b', result: 'SECOND' });
-    const row = (await db.query(
-        'SELECT replayed_by, replay_result FROM paypal_webhook_dead_letters WHERE dead_letter_key = $1',
+    const audit = (await db.query(
+        'SELECT replayed_by, result FROM paypal_webhook_dead_letter_replays WHERE dead_letter_key = $1 ORDER BY replayed_at',
         ['refund:AUDIT-2']
-    )).rows[0];
-    assert.equal(row.replayed_by, 'b');
-    assert.equal(row.replay_result, 'SECOND');
+    )).rows;
+    assert.equal(audit.length, 2);
+    assert.equal(audit[0].replayed_by, 'a');
+    assert.equal(audit[1].replayed_by, 'b');
 });
 
 test('GET /metrics exposes retry-run outcome gauges', async () => {
+    await db.query('DELETE FROM paypal_webhook_dead_letter_replays');
     await db.query('DELETE FROM paypal_webhook_dead_letters');
     await db.query("DELETE FROM silent_failure_baseline WHERE name = 'paypal_webhook_dead_letter_retry'");
     await recordDeadLetterRetryRun(pool, { resolved: 3, stuck: 1, pending: 2 });

@@ -25,7 +25,7 @@ if (useRealPostgres) {
   }
   await realClient.query(
     `TRUNCATE TABLE fulfillment_queue, paypal_webhook_dead_letters,
-       paypal_webhook_events, paypal_webhook_metrics`
+       paypal_webhook_dead_letter_replays, paypal_webhook_events, paypal_webhook_metrics`
   );
 } else {
   const { PGlite } = await import('@electric-sql/pglite');
@@ -60,6 +60,9 @@ const { checkDeadLetterRetryWatchdog } = await import('../src/financial/paypal-w
 
 const env = { ...process.env };
 test.beforeEach(async () => {
+  await db.query('DELETE FROM paypal_webhook_dead_letter_replays');
+  await db.query('DELETE FROM paypal_webhook_dead_letters');
+  await db.query('DELETE FROM fulfillment_queue');
   await db.query("DELETE FROM silent_failure_baseline WHERE name = 'paypal_webhook_dead_letter_backlog_alert'");
 });
 const repoRoot = fileURLToPath(new URL('..', import.meta.url));
@@ -1925,6 +1928,9 @@ test('watchdog reports no audit gaps when every resolved row has a replay', asyn
     `INSERT INTO paypal_webhook_dead_letters
        (dead_letter_key, event_id, event_type, payload, failure_reason, attempts, status, resolved_outcome, resolved_at, replayed_by, replayed_at, replay_result)
      VALUES ('refund:AUDIT-OK-1', 'WH-OK', 'PAYMENT.CAPTURE.REFUNDED', '{}'::jsonb, 'REVOKED', 1, 'RESOLVED', 'REVOKED', now(), 'tester', now(), 'REVOKED')`
+  );
+  await db.query(
+    `INSERT INTO paypal_webhook_dead_letter_replays (dead_letter_key, replayed_by, replayed_at, result) VALUES ('refund:AUDIT-OK-1', 'tester', now(), 'REVOKED')`
   );
   const requests = [];
   const fetchImpl = async (url, init = {}) => {

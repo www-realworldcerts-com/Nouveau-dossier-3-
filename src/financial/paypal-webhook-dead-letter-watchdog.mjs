@@ -106,10 +106,12 @@ export async function checkDeadLetterRetryWatchdog({
   let auditGaps = [];
   try {
     const result = await pool.query(
-      `SELECT dead_letter_key
-         FROM paypal_webhook_dead_letters
-        WHERE status = 'RESOLVED'
-          AND replayed_by IS NULL`
+      `SELECT d.dead_letter_key
+         FROM paypal_webhook_dead_letters d
+         LEFT JOIN paypal_webhook_dead_letter_replays r
+           ON r.dead_letter_key = d.dead_letter_key
+        WHERE d.status = 'RESOLVED'
+          AND r.id IS NULL`
     );
     auditGaps = (result?.rows ?? []).map((row) => row.dead_letter_key);
   } catch (error) {

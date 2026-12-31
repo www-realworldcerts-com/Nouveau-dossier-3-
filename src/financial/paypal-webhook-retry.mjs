@@ -37,6 +37,8 @@ export const DEAD_LETTER_ALERT_AGE_HOURS = 1;
 export const DEAD_LETTER_ALERT_COOLDOWN_MS = 24 * 3600000;
 export const BACKLOG_ALERT_NAME = 'paypal_webhook_dead_letter_backlog_alert';
 export const DEAD_LETTER_RETRY_STALE_MINUTES = 30;
+export const DEAD_LETTER_RETRY_BACKOFF_BASE_MINUTES = 5;
+export const DEAD_LETTER_RETRY_BACKOFF_MAX_MINUTES = 60;
 export const DEAD_LETTER_RETRY_WATCHDOG_COOLDOWN_MS = 24 * 3600000;
 export const ADVISORY_LOCK_APP_NAME = 'realworldcerts:paypal-webhook-dead-letter-retry';
 const MIGRATE_HINT = 'Run npm run db:migrate first.';
@@ -74,6 +76,13 @@ export async function assertDeadLetterSchema(pg) {
     throw new Error(
       'Dead letter retry needs migration 018_paypal_webhook_dead_letters_audit: ' +
       `paypal_webhook_dead_letters is missing ${missingAudit.join(', ')}. ${MIGRATE_HINT}`
+    );
+  }
+  const missingBackoff = ['next_retry_at'].filter((column) => !found.has(column));
+  if (missingBackoff.length > 0) {
+    throw new Error(
+      'Dead letter retry needs migration 020_paypal_webhook_dead_letter_retry_backoff: ' +
+      `paypal_webhook_dead_letters is missing ${missingBackoff.join(', ')}. ${MIGRATE_HINT}`
     );
   }
 }
@@ -124,6 +133,28 @@ export function requeuePolicy(env = process.env) {
         DEAD_LETTER_REQUEUE_COOLDOWN_MINUTES
       ) * 60000
   };
+}
+
+export function retryBackoffPolicy(env = process.env) {
+  return {
+    baseMs:
+      nonNegativeNumber(
+        env.PAYPAL_WEBHOOK_DEAD_LETTER_RETRY_BACKOFF_BASE_MINUTES,
+        DEAD_LETTER_RETRY_BACKOFF_BASE_MINUTES
+      ) * 60000,
+    maxMs:
+      nonNegativeNumber(
+        env.PAYPAL_WEBHOOK_DEAD_LETTER_RETRY_BACKOFF_MAX_MINUTES,
+        DEAD_LETTER_RETRY_BACKOFF_MAX_MINUTES
+      ) * 60000
+  };
+}
+
+export function deadLetterRetryBackoffMs(attempts, env = process.env) {
+  const { baseMs, maxMs } = retryBackoffPolicy(env);
+  const n = Math.max(1, Number(attempts ?? 1));
+  const delay = baseMs * Math.pow(2, Math.max(0, n - 1));
+  return Math.min(delay, maxMs);
 }
 
 function isSettled(result) {
@@ -362,7 +393,7 @@ export async function retryPaypalWebhookDeadLetters({
     } catch (error) {
       failure = { reason: 'RETRY_FAILED', error: String(error?.message ?? error).slice(0, 300) };
       try {
-        await store.noteFailure(key, failure);
+        await store.noteFailure(key, { ...failure, retryAfterMs: deadLetterRetryBackoffMs(attempts + 1, env) });
       } catch {
         // The row stays pending; the next run tries again or marks it stuck.
       }
@@ -391,6 +422,9 @@ export async function retryPaypalWebhookDeadLetters({
     } else {
       stillPending.push({ dead_letter_key: key, ...failure });
       await audit(key, failure?.reason ?? 'PENDING');
+      try {
+        await store.scheduleRetry(key, deadLetterRetryBackoffMs(attempts, env));
+      } catch { /* best effort */ }
     }
   }
 

@@ -117,6 +117,7 @@ export function postgresWebhookDeadLetterStore(pg) {
                 replayed_by = NULL,
                 replayed_at = NULL,
                 replay_result = NULL,
+                next_retry_at = NULL,
                 updated_at = now()`,
         [
           key,
@@ -156,9 +157,10 @@ export function postgresWebhookDeadLetterStore(pg) {
     async listPending({ limit = 10 } = {}) {
       const max = Number.isFinite(Number(limit)) && Number(limit) > 0 ? Math.floor(Number(limit)) : 10;
       const result = await pg.query(
-        `SELECT dead_letter_key, event_id, event_type, payload, failure_reason, attempts, created_at
+        `SELECT dead_letter_key, event_id, event_type, payload, failure_reason, attempts, created_at, next_retry_at
            FROM paypal_webhook_dead_letters
           WHERE status = 'PENDING'
+            AND (next_retry_at IS NULL OR next_retry_at <= now())
           ORDER BY created_at ASC
           LIMIT $1`,
         [max]
@@ -193,6 +195,7 @@ export function postgresWebhookDeadLetterStore(pg) {
             SET status = 'STUCK',
                 stuck_reason = $2,
                 stuck_at = now(),
+                next_retry_at = NULL,
                 updated_at = now()
           WHERE dead_letter_key = $1 AND status = 'PENDING'`,
         [String(deadLetterKey), String(reason)]
@@ -208,6 +211,7 @@ export function postgresWebhookDeadLetterStore(pg) {
                 resolved_by = $3,
                 resolved_reason = $4,
                 resolved_at = now(),
+                next_retry_at = NULL,
                 updated_at = now()
           WHERE dead_letter_key = $1 AND status IN ('PENDING', 'STUCK')
           RETURNING dead_letter_key`,
@@ -231,6 +235,12 @@ export function postgresWebhookDeadLetterStore(pg) {
           WHERE dead_letter_key = $1`,
         [key, actor, iso, outcome]
       );
+      await pg.query(
+        `INSERT INTO paypal_webhook_dead_letter_replays
+           (dead_letter_key, replayed_by, replayed_at, result)
+         VALUES ($1, $2, $3::timestamptz, $4)`,
+        [key, actor, iso, outcome]
+      );
       return true;
     },
 
@@ -247,6 +257,7 @@ export function postgresWebhookDeadLetterStore(pg) {
                 stuck_reason = NULL,
                 stuck_at = NULL,
                 created_at = now(),
+                next_retry_at = NULL,
                 updated_at = now(),
                 requeue_count = requeue_count + 1,
                 requeued_at = now(),
@@ -330,15 +341,26 @@ export function postgresWebhookDeadLetterStore(pg) {
       return { deleted: deleted.length, redacted, retention_days: days };
     },
 
-    async noteFailure(deadLetterKey, { reason, error = null } = {}) {
+    async noteFailure(deadLetterKey, { reason, error = null, retryAfterMs = null } = {}) {
       await pg.query(
         `UPDATE paypal_webhook_dead_letters
             SET failure_reason = $2,
                 failure_error = $3,
                 attempts = attempts + 1,
+                next_retry_at = CASE WHEN $4::bigint IS NULL THEN NULL ELSE now() + ($4::double precision * interval '1 millisecond') END,
                 updated_at = now()
           WHERE dead_letter_key = $1 AND status = 'PENDING'`,
-        [String(deadLetterKey), String(reason ?? 'UNKNOWN'), shortError(error)]
+        [String(deadLetterKey), String(reason ?? 'UNKNOWN'), shortError(error), retryAfterMs == null ? null : Number(retryAfterMs)]
+      );
+    },
+
+    async scheduleRetry(deadLetterKey, retryAfterMs = null) {
+      await pg.query(
+        `UPDATE paypal_webhook_dead_letters
+            SET next_retry_at = CASE WHEN $2::bigint IS NULL THEN NULL ELSE now() + ($2::double precision * interval '1 millisecond') END,
+                updated_at = now()
+          WHERE dead_letter_key = $1 AND status = 'PENDING'`,
+        [String(deadLetterKey), retryAfterMs == null ? null : Number(retryAfterMs)]
       );
     }
   };

@@ -134,19 +134,20 @@ export function postgresWebhookDeadLetterStore(pg) {
         `SELECT
            COUNT(*) FILTER (WHERE status = 'PENDING')::int AS pending,
            COUNT(*) FILTER (WHERE status = 'STUCK')::int AS stuck,
-           (SELECT dead_letter_key FROM paypal_webhook_dead_letters WHERE status = 'PENDING' ORDER BY created_at ASC LIMIT 1) AS oldest_dead_letter_key,
-           (SELECT created_at FROM paypal_webhook_dead_letters WHERE status = 'PENDING' ORDER BY created_at ASC LIMIT 1) AS oldest_created_at
+           (SELECT jsonb_build_object('dead_letter_key', dead_letter_key, 'created_at', created_at)
+              FROM paypal_webhook_dead_letters
+             WHERE status = 'PENDING'
+             ORDER BY created_at ASC
+             LIMIT 1) AS oldest_pending
          FROM paypal_webhook_dead_letters
         WHERE status IN ('PENDING', 'STUCK')`
       );
       const row = result?.rows?.[0] ?? {};
-      const pending = Number(row.pending ?? 0);
-      const stuck = Number(row.stuck ?? 0);
-      const oldestKey = row.oldest_dead_letter_key ?? null;
-      const oldestPending = oldestKey == null
-        ? null
-        : { dead_letter_key: oldestKey, created_at: row.oldest_created_at ?? null };
-      return { pending, stuck, oldestPending };
+      return {
+        pending: Number(row.pending ?? 0),
+        stuck: Number(row.stuck ?? 0),
+        oldestPending: row.oldest_pending ?? null
+      };
     },
 
     async listPending({ limit = 10 } = {}) {

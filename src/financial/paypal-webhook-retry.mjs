@@ -387,7 +387,6 @@ export async function retryPaypalWebhookDeadLetters({
     store.counts(),
     store.listStuck()
   ]);
-  const oldestPendingAfter = after.oldestPending;
   try {
     await recordDeadLetterRetryRun(pg, now);
   } catch (error) {
@@ -397,7 +396,7 @@ export async function retryPaypalWebhookDeadLetters({
   // Notify support when the backlog is large or old. The retry run is the
   // natural place for this: it already knows the counts and the oldest row.
   const { pendingLimit, ageHours, cooldownMs } = deadLetterAlertPolicy(env);
-  const oldestAgeHours = deadLetterAgeHours(oldestPendingAfter?.created_at, nowMs);
+  const oldestAgeHours = deadLetterAgeHours(after.oldestPending?.created_at, nowMs);
   const alertConditions = [];
   if (pendingLimit > 0 && after.pending >= pendingLimit) alertConditions.push('pending_count');
   if (ageHours > 0 && Number.isFinite(oldestAgeHours) && oldestAgeHours >= ageHours) {
@@ -419,7 +418,7 @@ export async function retryPaypalWebhookDeadLetters({
       supportEmail,
       'dead-letter-backlog',
       after.pending,
-      oldestPendingAfter?.dead_letter_key ?? null,
+      after.oldestPending?.dead_letter_key ?? null,
       alertConditions,
       savedBacklogAlert?.last_alert_at ?? null
     ]))

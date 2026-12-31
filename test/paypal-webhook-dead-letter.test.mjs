@@ -899,6 +899,140 @@ for (const mode of useRealPostgres ? ['real-postgres'] : ['pglite']) {
     assert.equal(again.deleted, 0);
     assert.equal(again.redacted, 0, 'cleanup is idempotent');
   });
+
+  const advisorySkip = useRealPostgres ? false : 'advisory lock tests need a real Postgres server';
+
+  test(`[${mode}] a second retry runner does not run while the advisory lock is held`, { skip: advisorySkip }, async () => {
+    await insertQueueRow('ORDER-DLQ-LOCK-1', 'CAP-DLQ-LOCK-1');
+    const setupClient = queuedPool({ failQueueWrites: () => true });
+    const event = refundEvent({ eventId: 'WH-DLQ-LOCK-1', refundId: 'REF-DLQ-LOCK-1', captureId: 'CAP-DLQ-LOCK-1' });
+    await processPayPalRevocationEvent(event, {
+      env,
+      client: setupClient,
+      fetchImpl: emailFetch(500),
+      now: new Date('2026-12-27T10:00:00.000Z')
+    });
+
+    const holder = await connectReal();
+    const key = await advisoryLockKey(holder);
+    await holder.query('SELECT pg_advisory_lock($1::bigint)', [key]);
+    try {
+      const blocked = await retryPaypalWebhookDeadLetters({
+        env,
+        fetchImpl: emailFetch(200),
+        limit: 50,
+        now: new Date('2026-12-27T10:05:00.000Z')
+      });
+      assert.equal(blocked.locked, true, 'the second runner reports that it could not get the lock');
+      assert.equal(blocked.pending, 0);
+      assert.equal(blocked.resolved.length, 0);
+      const row = (await db.query(
+        "SELECT status FROM paypal_webhook_dead_letters WHERE dead_letter_key = 'refund:REF-DLQ-LOCK-1'"
+      )).rows[0];
+      assert.equal(row.status, 'PENDING', 'the locked runner does not touch the pending row');
+    } finally {
+      await holder.query('SELECT pg_advisory_unlock($1::bigint)', [key]);
+      await holder.release();
+    }
+
+    const ran = await retryPaypalWebhookDeadLetters({
+      env,
+      client: queuedPool({ failQueueWrites: () => false }),
+      fetchImpl: emailFetch(200),
+      limit: 50,
+      now: new Date('2026-12-27T10:10:00.000Z')
+    });
+    assert.notEqual(ran.locked, true);
+    const resolvedLock = ran.resolved.find((item) => item.dead_letter_key === 'refund:REF-DLQ-LOCK-1');
+    assert.ok(resolvedLock, 'the unlocked runner resolves the held row');
+    const lockRow = (await db.query(
+      "SELECT status FROM paypal_webhook_dead_letters WHERE dead_letter_key = 'refund:REF-DLQ-LOCK-1'"
+    )).rows[0];
+    assert.equal(lockRow.status, 'RESOLVED');
+    await db.query("DELETE FROM paypal_webhook_dead_letters WHERE dead_letter_key = 'refund:REF-DLQ-LOCK-1'");
+  });
+
+  test(`[${mode}] two retry runners that start together run only one`, { skip: advisorySkip }, async () => {
+    await insertQueueRow('ORDER-DLQ-RACE-1', 'CAP-DLQ-RACE-1');
+    const setupClient = queuedPool({ failQueueWrites: () => true });
+    const event = refundEvent({ eventId: 'WH-DLQ-RACE-1', refundId: 'REF-DLQ-RACE-1', captureId: 'CAP-DLQ-RACE-1' });
+    await processPayPalRevocationEvent(event, {
+      env,
+      client: setupClient,
+      fetchImpl: emailFetch(500),
+      now: new Date('2026-12-27T10:00:00.000Z')
+    });
+
+    const [a, b] = await Promise.all([
+      retryPaypalWebhookDeadLetters({
+        env,
+        fetchImpl: emailFetch(200),
+        limit: 50,
+        now: new Date('2026-12-27T10:05:00.000Z')
+      }),
+      retryPaypalWebhookDeadLetters({
+        env,
+        fetchImpl: emailFetch(200),
+        limit: 50,
+        now: new Date('2026-12-27T10:05:00.000Z')
+      })
+    ]);
+    const lockedCount = [a, b].filter((report) => report.locked === true).length;
+    assert.equal(lockedCount, 1, 'exactly one runner is blocked by the lock');
+    const ran = [a, b].find((report) => report.locked !== true);
+    assert.ok(ran);
+    assert.equal(ran.resolved.length, 1);
+    assert.equal(ran.resolved[0].dead_letter_key, 'refund:REF-DLQ-RACE-1');
+    const row = (await db.query(
+      "SELECT status FROM paypal_webhook_dead_letters WHERE dead_letter_key = 'refund:REF-DLQ-RACE-1'"
+    )).rows[0];
+    assert.equal(row.status, 'RESOLVED');
+    await db.query("DELETE FROM paypal_webhook_dead_letters WHERE dead_letter_key = 'refund:REF-DLQ-RACE-1'");
+  });
+
+  test(`[${mode}] a retry lock is released when the holding process exits`, { skip: advisorySkip }, async () => {
+    await insertQueueRow('ORDER-DLQ-DIE-1', 'CAP-DLQ-DIE-1');
+    const setupClient = queuedPool({ failQueueWrites: () => true });
+    const event = refundEvent({ eventId: 'WH-DLQ-DIE-1', refundId: 'REF-DLQ-DIE-1', captureId: 'CAP-DLQ-DIE-1' });
+    await processPayPalRevocationEvent(event, {
+      env,
+      client: setupClient,
+      fetchImpl: emailFetch(500),
+      now: new Date('2026-12-27T10:00:00.000Z')
+    });
+
+    const storeModuleUrl = new URL('../src/data/postgres-store.mjs', import.meta.url).href;
+    const retryModuleUrl = new URL('../src/financial/paypal-webhook-retry.mjs', import.meta.url).href;
+    const script = [
+      `const { getPostgresClient } = await import(${JSON.stringify(storeModuleUrl)});`,
+      `const { advisoryLockKey } = await import(${JSON.stringify(retryModuleUrl)});`,
+      'const pg = await getPostgresClient();',
+      'const conn = await pg.connect();',
+      'const key = await advisoryLockKey(conn);',
+      "await conn.query('SELECT pg_advisory_lock($1::bigint)', [key]);", 
+      'await new Promise((resolve) => setTimeout(resolve, 50));',
+      'process.exit(0);'
+    ].join('\n');
+    const child = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
+      cwd: repoRoot,
+      env: { ...process.env, DATABASE_URL: process.env.DATABASE_URL },
+      encoding: 'utf8',
+      timeout: 10000
+    });
+    assert.equal(child.status, 0, child.stderr || child.stdout);
+
+    const report = await retryPaypalWebhookDeadLetters({
+      env,
+      client: queuedPool({ failQueueWrites: () => false }),
+      fetchImpl: emailFetch(200),
+      limit: 50,
+      now: new Date('2026-12-27T10:10:00.000Z')
+    });
+    assert.notEqual(report.locked, true);
+    assert.equal(report.resolved.length, 1);
+    assert.equal(report.resolved[0].dead_letter_key, 'refund:REF-DLQ-DIE-1');
+    await db.query("DELETE FROM paypal_webhook_dead_letters WHERE dead_letter_key = 'refund:REF-DLQ-DIE-1'");
+  });
 }
 
 test('the watchdog runs cleanup and payload redaction with the retention limit', async () => {

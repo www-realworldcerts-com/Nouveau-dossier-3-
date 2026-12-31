@@ -1,9 +1,8 @@
 name: PayPal Dead-Letter Retry
 
 # Runs the dead-letter retry job on a timer so failed revocations are retried
-# without manual intervention. Emails support through the retry job's own
-# backlog alert when pending or stuck rows exist. A non-zero exit also notifies
-# the repository owner through GitHub Actions.
+# without manual intervention. Pending rows do not fail the job; the retry
+# command's own backlog alert emails support when pending or stuck rows exist.
 
 on:
   schedule:
@@ -37,6 +36,7 @@ jobs:
         run: npm ci --no-audit --no-fund
 
       - name: Retry dead letters
+        continue-on-error: true
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}

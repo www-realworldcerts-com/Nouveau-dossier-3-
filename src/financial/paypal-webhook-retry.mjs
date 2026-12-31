@@ -204,12 +204,6 @@ async function acquireAdvisoryLock(pool) {
 }
 
 /**
- * Re-run pending dead letter events. Each event goes through the normal
- * webhook handler, so the claim, queue write, support alert and dedupe rules
- * are the same as a PayPal replay. A row that reaches its attempts cap or age
- * limit is marked STUCK and is not retried again.
- */
-/**
  * Shared tail for the backlog and stuck dead-letter alerts: send the support
  * email, persist state on success, throttle when a cooldown applies, and clear
  * any saved state when the alert is no longer needed.
@@ -272,6 +266,12 @@ async function runDeadLetterAlert({
   return alert;
 }
 
+/**
+ * Re-run pending dead letter events. Each event goes through the normal
+ * webhook handler, so the claim, queue write, support alert and dedupe rules
+ * are the same as a PayPal replay. A row that reaches its attempts cap or age
+ * limit is marked STUCK and is not retried again.
+ */
 export async function retryPaypalWebhookDeadLetters({
   env = process.env,
   client = null,

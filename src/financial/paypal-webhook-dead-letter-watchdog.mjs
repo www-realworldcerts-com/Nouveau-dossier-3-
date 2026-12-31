@@ -32,18 +32,10 @@ async function runWatchdogSupportAlert({
   subject,
   text,
   idempotencyKey,
-  cooldownMs = 0,
-  lastSuccessAt = null,
   persistOnSuccess = null,
   notSentFinding = null,
   notSentMessage = null
 }) {
-  if (cooldownMs > 0 && lastSuccessAt) {
-    const lastMs = Date.parse(lastSuccessAt);
-    if (Number.isFinite(lastMs) && new Date(now).getTime() - lastMs < cooldownMs) {
-      return { attempted: false, ok: null, reason: 'THROTTLED', id: null };
-    }
-  }
   const alert = await sendSupportEmail({ env, fetchImpl, subject, text, idempotencyKey });
   if (alert.ok === true && persistOnSuccess != null && stateName) {
     try { await writePendingAlertFailure(pg, stateName, persistOnSuccess); } catch { /* best effort */ }
@@ -185,8 +177,6 @@ export async function checkDeadLetterRetryWatchdog({
     subject: 'ACTION REQUIRED: PayPal webhook dead letter retry job is not running',
     text,
     idempotencyKey,
-    cooldownMs: 0,
-    lastSuccessAt: null,
     persistOnSuccess: { last_alert_at: at.toISOString() },
     notSentFinding: 'PAYPAL_WEBHOOK_DEAD_LETTER_RETRY_ALERT_NOT_SENT',
     notSentMessage: 'Support was not emailed that the dead letter retry job is not running'

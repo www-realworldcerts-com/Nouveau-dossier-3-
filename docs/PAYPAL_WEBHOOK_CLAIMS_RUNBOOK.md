@@ -198,9 +198,8 @@ missing or stale. Run it by hand with
 `npm run webhooks:retry-dead-letters:watchdog`. The alert repeats at most once
 per `PAYPAL_WEBHOOK_DEAD_LETTER_RETRY_WATCHDOG_COOLDOWN_MS` (default 24 hours).
 Each scheduled watchdog run cleans the dead-letter table, even when no retry
-command runs. If cleanup fails, the watchdog emails support (at most once per
-`PAYPAL_WEBHOOK_DEAD_LETTER_CLEANUP_ALERT_COOLDOWN_MS`, default 24 hours) and
-exits non-zero. A failed email send is retried on the next run.
+command runs. If cleanup fails, the watchdog emails support and exits
+non-zero.
 
 After a manual repair, clear a stuck row with the owner command:
 

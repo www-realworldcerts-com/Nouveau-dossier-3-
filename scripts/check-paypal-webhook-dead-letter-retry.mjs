@@ -26,8 +26,6 @@ Env:
     Alert cooldown in milliseconds (default 24 hours)
   PAYPAL_WEBHOOK_DEAD_LETTER_RETENTION_DAYS
     Days to keep RESOLVED rows; cleanup runs on every check (default 90)
-  PAYPAL_WEBHOOK_DEAD_LETTER_CLEANUP_ALERT_COOLDOWN_MS
-    Cleanup alert cooldown in milliseconds (default 24 hours)
 
 Exit codes: 0 fresh or no rows, 2 stale with alert sent or throttled,
 1 error, the support alert failed, or dead letter cleanup failed.`;

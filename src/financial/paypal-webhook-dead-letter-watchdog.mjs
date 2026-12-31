@@ -12,9 +12,7 @@ import {
   DEAD_LETTER_RETENTION_DAYS,
   DEAD_LETTER_RETRY_STALE_MINUTES,
   DEAD_LETTER_RETRY_WATCHDOG_COOLDOWN_MS,
-  DEAD_LETTER_CLEANUP_ALERT_COOLDOWN_MS,
   WATCHDOG_STATE_NAME,
-  CLEANUP_ALERT_NAME,
   positiveNumber,
   nonNegativeNumber,
   sendSupportEmail
@@ -50,8 +48,6 @@ export async function checkDeadLetterRetryWatchdog({
   };
   try {
     cleanup = await store.cleanup({ retentionDays });
-    // Cleanup succeeded again: drop any saved cleanup-alert failure.
-    try { await writePendingAlertFailure(pool, CLEANUP_ALERT_NAME, null); } catch { /* best effort */ }
   } catch (error) {
     cleanup = {
       deleted: 0,
@@ -64,44 +60,31 @@ export async function checkDeadLetterRetryWatchdog({
       `${error?.message ?? error}\\n`
     );
     const supportEmail = String(env.FULFILLMENT_SUPPORT_EMAIL || DEFAULT_SUPPORT_EMAIL).trim();
-    const savedCleanupFailure = await readPendingAlertFailure(pool, CLEANUP_ALERT_NAME).catch(() => null);
-    const cleanupCooldownMs = nonNegativeNumber(
-      env.PAYPAL_WEBHOOK_DEAD_LETTER_CLEANUP_ALERT_COOLDOWN_MS,
-      DEAD_LETTER_CLEANUP_ALERT_COOLDOWN_MS
-    );
-    const lastCleanupAlertMs = Date.parse(savedCleanupFailure?.last_alert_at ?? '');
-    if (Number.isFinite(lastCleanupAlertMs) && cleanupCooldownMs > 0 && at.getTime() - lastCleanupAlertMs < cleanupCooldownMs) {
-      cleanupAlert = { ...cleanupAlert, to: supportEmail, reason: 'THROTTLED' };
-    } else {
-      const text = [
-        'PayPal webhook dead letter cleanup failed.',
-        `Error: ${error?.message ?? error}`,
-        'Run: npm run webhooks:retry-dead-letters:watchdog'
-      ].join('\\n\\n');
-      const idempotencyKey = crypto
-        .createHash('sha256')
-        .update(JSON.stringify(['cleanup', String(error?.message ?? error)]))
-        .digest('hex');
-      cleanupAlert = {
-        ...cleanupAlert,
-        to: supportEmail,
-        ...(await sendSupportEmail({
-          env,
-          fetchImpl,
-          subject: 'ACTION REQUIRED: PayPal webhook dead letter cleanup failed',
-          text,
-          idempotencyKey
-        }))
-      };
-      if (cleanupAlert.ok === true) {
-        try { await writePendingAlertFailure(pool, CLEANUP_ALERT_NAME, { last_alert_at: at.toISOString() }); } catch { /* best effort */ }
-      } else {
-        process.stderr.write(
-          `FINDING PAYPAL_WEBHOOK_DEAD_LETTER_CLEANUP_ALERT_NOT_SENT [critical] ` +
-          `Support was not emailed about the failed cleanup (${cleanupAlert.reason ?? 'unknown'}).\\n`
-        );
-        // Leave no saved state so the next run retries the alert.
-      }
+    const text = [
+      'PayPal webhook dead letter cleanup failed.',
+      `Error: ${error?.message ?? error}`,
+      'Run: npm run webhooks:retry-dead-letters:watchdog'
+    ].join('\\n\\n');
+    const idempotencyKey = crypto
+      .createHash('sha256')
+      .update(JSON.stringify(['cleanup', String(error?.message ?? error)]))
+      .digest('hex');
+    cleanupAlert = {
+      ...cleanupAlert,
+      to: supportEmail,
+      ...(await sendSupportEmail({
+        env,
+        fetchImpl,
+        subject: 'ACTION REQUIRED: PayPal webhook dead letter cleanup failed',
+        text,
+        idempotencyKey
+      }))
+    };
+    if (cleanupAlert.ok !== true) {
+      process.stderr.write(
+        `FINDING PAYPAL_WEBHOOK_DEAD_LETTER_CLEANUP_ALERT_NOT_SENT [critical] ` +
+        `Support was not emailed about the failed cleanup (${cleanupAlert.reason ?? 'unknown'}).\\n`
+      );
     }
   }
   const staleAfterMin = positiveNumber(

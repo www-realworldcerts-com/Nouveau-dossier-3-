@@ -38,7 +38,6 @@ export const DEAD_LETTER_ALERT_COOLDOWN_MS = 24 * 3600000;
 export const BACKLOG_ALERT_NAME = 'paypal_webhook_dead_letter_backlog_alert';
 export const DEAD_LETTER_RETRY_STALE_MINUTES = 30;
 export const DEAD_LETTER_RETRY_WATCHDOG_COOLDOWN_MS = 24 * 3600000;
-export const DEAD_LETTER_CLEANUP_ALERT_COOLDOWN_MS = 24 * 3600000;
 export const ADVISORY_LOCK_APP_NAME = 'realworldcerts:paypal-webhook-dead-letter-retry';
 const MIGRATE_HINT = 'Run npm run db:migrate first.';
 

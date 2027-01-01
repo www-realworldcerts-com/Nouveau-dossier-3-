@@ -73,17 +73,22 @@ export async function escalateStuckDeadLetters({ pg, env, fetchImpl, now, stuckR
     to: webhookUrl || escalationEmail
   };
   if (escalated.length === 0) return baseAlert;
+  const escalatedItems = escalated.map((row) => ({
+    dead_letter_key: row.dead_letter_key,
+    stuck_reason: row.stuck_reason ?? row.failure_reason ?? 'STUCK',
+    stuck_at: row.stuck_at ?? row.created_at ?? null
+  }));
   const text = [
     'PayPal webhook dead letters have been stuck beyond the SLA and need on-call attention.',
-    `Stuck beyond ${slaHours} hours: ${escalated
-      .map((row) => `${row.dead_letter_key} (${row.stuck_reason ?? row.failure_reason ?? 'STUCK'})`)
+    `Stuck beyond ${slaHours} hours: ${escalatedItems
+      .map((item) => `${item.dead_letter_key} (${item.stuck_reason})`)
       .join(', ')}`,
     `Total stuck: ${stuckRows.length}`,
     'Run: npm run webhooks:retry-dead-letters -- --requeue <key> --owner <name> --reason "<why>"'
   ].join('\n\n');
   const idempotencyKey = crypto
     .createHash('sha256')
-    .update(JSON.stringify(['escalation', escalated.map((row) => row.dead_letter_key)]))
+    .update(JSON.stringify(['escalation', escalatedItems.map((item) => item.dead_letter_key)]))
     .digest('hex');
   // Send through the webhook when configured, otherwise email. One channel keeps
   // cooldown, persistence and failure handling in one place.
@@ -97,11 +102,7 @@ export async function escalateStuckDeadLetters({ pg, env, fetchImpl, now, stuckR
             body: JSON.stringify({
               source: 'paypal-webhook-dead-letters',
               sla_hours: slaHours,
-              escalated: escalated.map((row) => ({
-                dead_letter_key: row.dead_letter_key,
-                stuck_reason: row.stuck_reason ?? row.failure_reason ?? 'STUCK',
-                stuck_at: row.stuck_at ?? row.created_at ?? null
-              })),
+              escalated: escalatedItems,
               total_stuck: stuckRows.length
             })
           });

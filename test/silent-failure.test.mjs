@@ -1157,6 +1157,57 @@ test('a failed escalation or near-SLA send raises its own finding', () => {
     assert.equal(saved.findings.some(item => item.code === 'PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_NOT_SENT'), false, 'no saved failure means no finding');
 });
 
+test('failed cleanup and audit-gap alert sends raise their own findings', () => {
+    const deadLetters = {
+        available: true,
+        pending: 0,
+        stuck: 0,
+        last_retry_at: new Date(NOW.getTime() - 60000).toISOString(),
+        oldest_age_hours: null,
+        error: null,
+        stuck_alert_failed_states: ['paypal_webhook_dead_letter_stuck_alert'],
+        backlog_alert_failed_states: ['paypal_webhook_dead_letter_backlog_alert'],
+        cleanup_alert_failed_states: ['paypal_webhook_dead_letter_cleanup_alert'],
+        audit_gap_alert_failed_states: ['paypal_webhook_dead_letter_audit_gap_alert']
+    };
+    const { findings } = detectSilentFailures({
+        now: NOW,
+        ...cleanOptions({ deadLetters })
+    });
+    const alertNotSent = findings.find(item => item.code === 'PAYPAL_WEBHOOK_DEAD_LETTER_ALERT_NOT_SENT');
+    assert.ok(alertNotSent, 'failed stuck or backlog alert sends get their own finding');
+    assert.equal(alertNotSent.severity, 'critical');
+    assert.deepEqual(alertNotSent.evidence.failed_states, [
+        'paypal_webhook_dead_letter_stuck_alert',
+        'paypal_webhook_dead_letter_backlog_alert'
+    ]);
+    assert.deepEqual(alertNotSent.evidence.stuck_alert_failed_states, deadLetters.stuck_alert_failed_states);
+    assert.deepEqual(alertNotSent.evidence.backlog_alert_failed_states, deadLetters.backlog_alert_failed_states);
+    const cleanup = findings.find(item => item.code === 'PAYPAL_WEBHOOK_DEAD_LETTER_CLEANUP_ALERT_NOT_SENT');
+    const auditGap = findings.find(item => item.code === 'PAYPAL_WEBHOOK_DEAD_LETTER_AUDIT_GAP_ALERT_NOT_SENT');
+    assert.ok(cleanup, 'a failed cleanup alert send gets its own finding');
+    assert.equal(cleanup.severity, 'critical');
+    assert.deepEqual(cleanup.evidence.failed_states, deadLetters.cleanup_alert_failed_states);
+    assert.ok(auditGap, 'a failed audit-gap alert send gets its own finding');
+    assert.equal(auditGap.severity, 'critical');
+    assert.deepEqual(auditGap.evidence.failed_states, deadLetters.audit_gap_alert_failed_states);
+    const saved = detectSilentFailures({
+        now: NOW,
+        ...cleanOptions({
+            deadLetters: {
+                ...deadLetters,
+                stuck_alert_failed_states: [],
+                backlog_alert_failed_states: [],
+                cleanup_alert_failed_states: [],
+                audit_gap_alert_failed_states: []
+            }
+        })
+    });
+    assert.equal(saved.findings.some(item => item.code === 'PAYPAL_WEBHOOK_DEAD_LETTER_ALERT_NOT_SENT'), false);
+    assert.equal(saved.findings.some(item => item.code === 'PAYPAL_WEBHOOK_DEAD_LETTER_CLEANUP_ALERT_NOT_SENT'), false);
+    assert.equal(saved.findings.some(item => item.code === 'PAYPAL_WEBHOOK_DEAD_LETTER_AUDIT_GAP_ALERT_NOT_SENT'), false);
+});
+
 test('invalid escalation settings raise their own finding', () => {
     const deadLetters = {
         available: true,

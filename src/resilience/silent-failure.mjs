@@ -824,6 +824,45 @@ export const FINDING_CATALOG = {
         owner_action: 'Fix the on-call alert transport, run `npm run webhooks:retry-dead-letters:watchdog`, and confirm the alert was delivered.',
         sla_hours: 4
     },
+    PAYPAL_WEBHOOK_DEAD_LETTER_ALERT_NOT_SENT: {
+        domain: 'revenue',
+        severity: 'critical',
+        title: 'PayPal webhook dead letter backlog or stuck alert was not delivered',
+        impact: 'Pending or stuck PayPal webhook dead letters need support repair, but the backlog or stuck email send failed and is saved for retry. The rows stay open while support does not know.',
+        containment: 'Do not wait for the alert. List the pending and stuck rows with `npm run webhooks:retry-dead-letters -- --json` and repair them by hand if needed.',
+        obligation: 'Restore the email alert channel and confirm support received the backlog or stuck alert.',
+        remedy: 'Check RESEND_API_KEY, FULFILLMENT_FROM_EMAIL and the Resend status, fix the send failure, then run `npm run webhooks:retry-dead-letters`.',
+        mitigation: 'A failed backlog or stuck alert send is saved in silent_failure_baseline, the next retry run tries again, and the audit raises this finding while the failure is saved.',
+        verification: 'The next retry run sends the alert, clears the saved failure, and the next audit reports no PAYPAL_WEBHOOK_DEAD_LETTER_ALERT_NOT_SENT finding.',
+        owner_action: 'Fix the email transport, run `npm run webhooks:retry-dead-letters`, and confirm the alert was delivered.',
+        sla_hours: 4
+    },
+    PAYPAL_WEBHOOK_DEAD_LETTER_CLEANUP_ALERT_NOT_SENT: {
+        domain: 'revenue',
+        severity: 'critical',
+        title: 'PayPal webhook dead letter cleanup alert was not delivered',
+        impact: 'Dead-letter cleanup failed, but the support alert about that failure did not send and is saved for retry. Old resolved rows and sensitive payloads stay in the table while support does not know.',
+        containment: 'Do not wait for the alert. Check the dead-letter table for old resolved rows and unredacted payloads, and run cleanup by hand if needed.',
+        obligation: 'Restore the email alert channel and confirm support received the cleanup failure alert and cleanup runs again.',
+        remedy: 'Check RESEND_API_KEY, FULFILLMENT_FROM_EMAIL and the Resend status, fix the send failure and the cleanup failure, then run `npm run webhooks:retry-dead-letters:watchdog`.',
+        mitigation: 'A failed cleanup alert send is saved in silent_failure_baseline, the next watchdog run retries it, and the audit raises this finding while the failure is saved.',
+        verification: 'The next watchdog run sends the cleanup alert, clears the saved failure, and cleanup finishes without error.',
+        owner_action: 'Fix the email transport and cleanup failure, run `npm run webhooks:retry-dead-letters:watchdog`, and confirm the alert was delivered and cleanup succeeded.',
+        sla_hours: 4
+    },
+    PAYPAL_WEBHOOK_DEAD_LETTER_AUDIT_GAP_ALERT_NOT_SENT: {
+        domain: 'revenue',
+        severity: 'critical',
+        title: 'PayPal webhook dead letter audit-gap alert was not delivered',
+        impact: 'A resolved dead letter is missing its replay audit row, and the support alert about that gap did not send and is saved for retry. A replay happened outside the tracked paths while support does not know.',
+        containment: 'Do not wait for the alert. Check the resolved dead letters without a replay audit and confirm the outcome of each one by hand.',
+        obligation: 'Restore the email alert channel and confirm support received the audit-gap alert and each gap is explained.',
+        remedy: 'Check RESEND_API_KEY, FULFILLMENT_FROM_EMAIL and the Resend status, fix the send failure, then run `npm run webhooks:retry-dead-letters:watchdog`.',
+        mitigation: 'A failed audit-gap alert send is saved in silent_failure_baseline, the next watchdog run retries it, and the audit raises this finding while the failure is saved.',
+        verification: 'The next watchdog run sends the audit-gap alert, clears the saved failure, and every resolved row has a replay audit row.',
+        owner_action: 'Fix the email transport, run `npm run webhooks:retry-dead-letters:watchdog`, and confirm the alert was delivered and the audit gaps are resolved.',
+        sla_hours: 4
+    },
     PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_CONFIG_INVALID: {
         domain: 'revenue',
         severity: 'critical',
@@ -2707,6 +2746,32 @@ export function detectSilentFailures({
             : [];
         if (failedAlertStates.length > 0) {
             add('PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_NOT_SENT', 'The last PayPal webhook dead-letter escalation or near-SLA warning send failed, so on-call may not know about the stuck rows. The next retry or watchdog run tries again.', { failed_states: failedAlertStates });
+        }
+        const stuckFailedStates = Array.isArray(deadLetterInput?.stuck_alert_failed_states)
+            ? deadLetterInput.stuck_alert_failed_states
+            : [];
+        const backlogFailedStates = Array.isArray(deadLetterInput?.backlog_alert_failed_states)
+            ? deadLetterInput.backlog_alert_failed_states
+            : [];
+        const deadLetterAlertFailedStates = [...stuckFailedStates, ...backlogFailedStates];
+        if (deadLetterAlertFailedStates.length > 0) {
+            add('PAYPAL_WEBHOOK_DEAD_LETTER_ALERT_NOT_SENT', 'The last PayPal webhook dead-letter backlog or stuck alert send failed, so support may not know pending or stuck rows need repair. The next retry run tries again.', {
+                failed_states: deadLetterAlertFailedStates,
+                stuck_alert_failed_states: stuckFailedStates,
+                backlog_alert_failed_states: backlogFailedStates
+            });
+        }
+        const cleanupFailedStates = Array.isArray(deadLetterInput?.cleanup_alert_failed_states)
+            ? deadLetterInput.cleanup_alert_failed_states
+            : [];
+        if (cleanupFailedStates.length > 0) {
+            add('PAYPAL_WEBHOOK_DEAD_LETTER_CLEANUP_ALERT_NOT_SENT', 'The last PayPal webhook dead-letter cleanup failure alert could not be sent, so support may not know old rows and payloads were not removed. The next watchdog run tries again.', { failed_states: cleanupFailedStates });
+        }
+        const auditGapFailedStates = Array.isArray(deadLetterInput?.audit_gap_alert_failed_states)
+            ? deadLetterInput.audit_gap_alert_failed_states
+            : [];
+        if (auditGapFailedStates.length > 0) {
+            add('PAYPAL_WEBHOOK_DEAD_LETTER_AUDIT_GAP_ALERT_NOT_SENT', 'The last PayPal webhook dead-letter audit-gap alert could not be sent, so support may not know a resolved row is missing its replay audit. The next watchdog run tries again.', { failed_states: auditGapFailedStates });
         }
         const configIssues = Array.isArray(deadLetterInput?.escalation_config_issues)
             ? deadLetterInput.escalation_config_issues

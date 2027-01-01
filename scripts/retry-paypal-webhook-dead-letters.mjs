@@ -166,8 +166,9 @@ async function main() {
   } else {
     console.log(`PayPal webhook dead letter retry — ${report.at}`);
     console.log(`  pending ${report.pending}; resolved ${report.resolved.length}; pending after ${report.remaining_pending}; stuck ${report.stuck_total}`);
-    if (report.waiting_on_backoff > 0) {
-      console.log(`  waiting on backoff: ${report.waiting_on_backoff}; next retry ${report.next_retry_at || 'unknown'}`);
+    console.log(`  waiting on backoff: ${report.waiting_on_backoff}; next retry ${report.next_retry_at || 'none'}`);
+    if (report.skipped_due_to_limit > 0) {
+      console.log(`  skipped (batch limit): ${report.skipped_due_to_limit}`);
     }
     console.log(`  limits: max attempts ${report.limits.max_attempts}, max age hours ${report.limits.max_age_hours}`);
     if (report.alert?.attempted) {
@@ -222,6 +223,9 @@ async function main() {
   }
   // The escalation finding is already written by the alert code on failure.
   if (report.escalation_alert?.attempted && report.escalation_alert.ok !== true) {
+    process.exitCode = 1;
+  }
+  if (Array.isArray(report.escalation_config_issues) && report.escalation_config_issues.length > 0) {
     process.exitCode = 1;
   }
 }

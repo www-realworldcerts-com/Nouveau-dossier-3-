@@ -54,6 +54,16 @@ export function escalationConfigIssues(env = process.env) {
   if (slaHours > 0 && warningHours > 0 && warningHours >= slaHours) {
     issues.push({ key: 'warning_hours', message: `PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_WARNING_HOURS (${warningHours}) must be below PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_AGE_HOURS (${slaHours}).` });
   }
+  const escalationEmailSet = String(env.PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_EMAIL || '').trim();
+  const supportEmailSet = String(env.FULFILLMENT_SUPPORT_EMAIL || '').trim();
+  if (!escalationEmailSet && !supportEmailSet) {
+    issues.push({ key: 'alert_address', message: 'No alert address is configured: set PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_EMAIL or FULFILLMENT_SUPPORT_EMAIL (otherwise the hard-coded default is used).' });
+  }
+  for (const [key, value] of [['PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_EMAIL', escalationEmailSet], ['FULFILLMENT_SUPPORT_EMAIL', supportEmailSet]]) {
+    if (value && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value)) {
+      issues.push({ key: 'alert_address', message: `${key} is not a valid email address.` });
+    }
+  }
   return issues;
 }
 
@@ -584,9 +594,9 @@ export async function pendingPaypalWebhookDeadLetterCount(env = process.env) {
     try {
         const { getPostgresClient } = await import('../data/postgres-store.mjs');
         const pg = await getPostgresClient(env);
-        if (!pg) return { available: false, pending: null, stuck: null, last_retry_at: null, oldest_age_hours: null, last_run_resolved: null, last_run_stuck: null, last_run_pending: null, error: null };
+        if (!pg) return { available: false, pending: null, stuck: null, waiting_on_backoff: null, next_retry_at: null, last_retry_at: null, oldest_age_hours: null, last_run_resolved: null, last_run_stuck: null, last_run_pending: null, error: null };
         const store = postgresWebhookDeadLetterStore(pg);
-        const [{ pending, stuck, oldestPending }, lastRun, alertRows] = await Promise.all([
+        const [{ pending, stuck, oldestPending, waitingOnBackoff, nextRetryAt }, lastRun, alertRows] = await Promise.all([
             store.counts(),
             readDeadLetterRetryRun(pg),
             pg.query(
@@ -603,6 +613,8 @@ export async function pendingPaypalWebhookDeadLetterCount(env = process.env) {
             available: true,
             pending,
             stuck,
+            waiting_on_backoff: waitingOnBackoff,
+            next_retry_at: nextRetryAt,
             last_retry_at: lastRun?.at ?? null,
             oldest_age_hours: oldestAgeHours,
             last_run_resolved: lastRun?.resolved ?? null,
@@ -617,7 +629,7 @@ export async function pendingPaypalWebhookDeadLetterCount(env = process.env) {
             error: null
         };
     } catch (error) {
-        return { available: false, pending: null, stuck: null, last_retry_at: null, oldest_age_hours: null, last_run_resolved: null, last_run_stuck: null, last_run_pending: null, error: String(error?.message ?? error).slice(0, 200) };
+        return { available: false, pending: null, stuck: null, waiting_on_backoff: null, next_retry_at: null, last_retry_at: null, oldest_age_hours: null, last_run_resolved: null, last_run_stuck: null, last_run_pending: null, error: String(error?.message ?? error).slice(0, 200) };
     }
 }
 

@@ -73,6 +73,12 @@ function readDeadLetters(body) {
             for (const key of Object.keys(failedStates)) {
                 if (failedStates[key] == null) delete failedStates[key];
             }
+            const backoffFields = {};
+            if (candidate.waiting_on_backoff != null) {
+                const w = Number(candidate.waiting_on_backoff);
+                if (Number.isFinite(w)) backoffFields.waiting_on_backoff = Math.max(0, Math.floor(w));
+            }
+            if (typeof candidate.next_retry_at === 'string') backoffFields.next_retry_at = candidate.next_retry_at;
             return {
                 available: true,
                 pending: Math.max(0, Math.floor(pending)),
@@ -80,6 +86,7 @@ function readDeadLetters(body) {
                 last_retry_at: typeof candidate.last_retry_at === 'string' ? candidate.last_retry_at : null,
                 oldest_age_hours: oldestAge,
                 ...failedStates,
+                ...backoffFields,
                 error: null
             };
         }

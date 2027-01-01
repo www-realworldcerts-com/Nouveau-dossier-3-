@@ -2531,6 +2531,106 @@ test('watchdog sends the first escalation again after the cooldown ends', async 
   await db.query("DELETE FROM silent_failure_baseline WHERE name IN ('paypal_webhook_dead_letter_stuck_escalation_alert')");
 });
 
+test('watchdog retries a failed near-SLA warning send on the next run and clears the failure', async () => {
+  const now = new Date();
+  await db.query('DELETE FROM paypal_webhook_dead_letters');
+  await db.query("DELETE FROM silent_failure_baseline WHERE name IN ('paypal_webhook_dead_letter_retry','paypal_webhook_dead_letter_stuck_escalation_alert','paypal_webhook_dead_letter_stuck_escalation_warning')");
+  await db.query(
+    `INSERT INTO paypal_webhook_dead_letters
+       (dead_letter_key, event_id, event_type, payload, failure_reason, attempts, status, stuck_reason, stuck_at, created_at)
+     VALUES ('refund:WARN-RETRY', 'WH-WARNRETRY', 'PAYMENT.CAPTURE.REFUNDED', '{}'::jsonb, 'QUEUE_WRITE_FAILED', 2, 'STUCK', 'MAX_ATTEMPTS', now() - interval '19 hours', now() - interval '19 hours')`
+  );
+  await recordDeadLetterRetryRun(db, now);
+  let fail = true;
+  const received = [];
+  const server = http.createServer((req, res) => {
+    let raw = '';
+    req.on('data', (c) => { raw += c; });
+    req.on('end', () => {
+      if (fail) { res.writeHead(500); res.end('down'); return; }
+      received.push(JSON.parse(raw || '{}'));
+      res.writeHead(204);
+      res.end();
+    });
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const testEnv = { ...env, PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_WEBHOOK_URL: `http://127.0.0.1:${server.address().port}/hook` };
+  const fetchImpl = async (url, init = {}) => globalThis.fetch(url, init);
+  let first;
+  let second;
+  const originalWrite = process.stderr.write;
+  process.stderr.write = () => true;
+  try {
+    first = await checkDeadLetterRetryWatchdog({ env: testEnv, client: db, now, fetchImpl });
+    fail = false;
+    const later = new Date(now.getTime() + 15 * 60000);
+    await recordDeadLetterRetryRun(db, later);
+    second = await checkDeadLetterRetryWatchdog({ env: testEnv, client: db, now: later, fetchImpl });
+  } finally {
+    process.stderr.write = originalWrite;
+    server.close();
+  }
+  assert.equal(first.escalation_warning?.ok, false);
+  assert.equal(first.escalation_warning?.retrying, false);
+  assert.equal(second.escalation_warning?.attempted, true);
+  assert.equal(second.escalation_warning?.ok, true);
+  assert.equal(second.escalation_warning?.retrying, true);
+  assert.equal(received.length, 1);
+  assert.equal(received[0].kind, 'warning');
+  const saved = await db.query(
+    "SELECT value FROM silent_failure_baseline WHERE name = 'paypal_webhook_dead_letter_stuck_escalation_warning'"
+  );
+  const state = typeof saved.rows[0]?.value === 'string' ? JSON.parse(saved.rows[0].value) : saved.rows[0]?.value;
+  assert.ok(state?.last_alert_at, 'the successful retry is saved as the alert time');
+  assert.notEqual(state.ok, false);
+  await db.query('DELETE FROM paypal_webhook_dead_letters WHERE dead_letter_key = $1', ['refund:WARN-RETRY']);
+  await db.query("DELETE FROM silent_failure_baseline WHERE name IN ('paypal_webhook_dead_letter_stuck_escalation_warning')");
+});
+
+test('watchdog sends the first near-SLA warning again after the cooldown ends', async () => {
+  const now = new Date();
+  await db.query('DELETE FROM paypal_webhook_dead_letters');
+  await db.query("DELETE FROM silent_failure_baseline WHERE name IN ('paypal_webhook_dead_letter_retry','paypal_webhook_dead_letter_stuck_escalation_alert','paypal_webhook_dead_letter_stuck_escalation_warning')");
+  await db.query(
+    `INSERT INTO paypal_webhook_dead_letters
+       (dead_letter_key, event_id, event_type, payload, failure_reason, attempts, status, stuck_reason, stuck_at, created_at)
+     VALUES ('refund:WARN-COOLDOWN', 'WH-WARNCOOLDOWN', 'PAYMENT.CAPTURE.REFUNDED', '{}'::jsonb, 'QUEUE_WRITE_FAILED', 2, 'STUCK', 'MAX_ATTEMPTS', now() - interval '19 hours', now() - interval '19 hours')`
+  );
+  const lastAlertAt = new Date(now.getTime() - 25 * 3600000).toISOString();
+  await db.query(
+    `INSERT INTO silent_failure_baseline (name, value, updated_at) VALUES ('paypal_webhook_dead_letter_stuck_escalation_warning', $1::jsonb, now())`,
+    [JSON.stringify({ last_alert_at: lastAlertAt })]
+  );
+  await recordDeadLetterRetryRun(db, now);
+  const received = [];
+  const server = http.createServer((req, res) => {
+    let raw = '';
+    req.on('data', (c) => { raw += c; });
+    req.on('end', () => { received.push(JSON.parse(raw || '{}')); res.writeHead(204); res.end(); });
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const fetchImpl = async (url, init = {}) => globalThis.fetch(url, init);
+  const report = await checkDeadLetterRetryWatchdog({
+    env: { ...env, PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_WEBHOOK_URL: `http://127.0.0.1:${server.address().port}/hook` },
+    client: db,
+    now,
+    fetchImpl
+  });
+  server.close();
+  assert.equal(report.escalation_warning?.attempted, true, 'the warning is not throttled after the cooldown');
+  assert.equal(report.escalation_warning?.ok, true);
+  assert.equal(report.escalation_warning?.retrying, false);
+  assert.equal(received.length, 1);
+  assert.equal(received[0].kind, 'warning');
+  const saved = await db.query(
+    "SELECT value FROM silent_failure_baseline WHERE name = 'paypal_webhook_dead_letter_stuck_escalation_warning'"
+  );
+  const state = typeof saved.rows[0]?.value === 'string' ? JSON.parse(saved.rows[0].value) : saved.rows[0]?.value;
+  assert.ok(Date.parse(state?.last_alert_at) > Date.parse(lastAlertAt), 'the successful send refreshes the cooldown time');
+  await db.query('DELETE FROM paypal_webhook_dead_letters WHERE dead_letter_key = $1', ['refund:WARN-COOLDOWN']);
+  await db.query("DELETE FROM silent_failure_baseline WHERE name IN ('paypal_webhook_dead_letter_stuck_escalation_warning')");
+});
+
 test('watchdog escalation and warning use the real stuck count and oldest rows beyond the list cap', async () => {
   const now = new Date();
   await db.query('DELETE FROM paypal_webhook_dead_letters');

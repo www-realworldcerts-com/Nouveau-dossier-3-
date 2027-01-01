@@ -495,6 +495,7 @@ export async function retryPaypalWebhookDeadLetters({
       remaining_pending: 0,
       waiting_on_backoff: 0,
       next_retry_at: null,
+      skipped_due_to_limit: 0,
       stuck: [],
       stuck_total: 0,
       limits: { max_attempts: maxAttempts, max_age_hours: maxAgeHours },
@@ -516,6 +517,7 @@ export async function retryPaypalWebhookDeadLetters({
   const resolved = [];
   const stillPending = [];
   const newlyStuck = [];
+  let skippedDueToLimit = 0;
   async function markStuck(key, reason) {
     await store.markStuck(key, reason);
     newlyStuck.push({ dead_letter_key: key, reason });
@@ -544,6 +546,7 @@ export async function retryPaypalWebhookDeadLetters({
     }
     if (retried >= retryLimit) {
       // The retry batch is full; leave this row pending for the next run.
+      skippedDueToLimit += 1;
       continue;
     }
     retried += 1;
@@ -742,6 +745,7 @@ export async function retryPaypalWebhookDeadLetters({
     stuck,
     stuck_total: after.stuck,
     newly_stuck: newlyStuck,
+    skipped_due_to_limit: skippedDueToLimit,
     limits: {
       max_attempts: maxAttempts,
       max_age_hours: maxAgeHours

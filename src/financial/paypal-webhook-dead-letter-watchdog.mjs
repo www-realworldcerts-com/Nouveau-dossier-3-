@@ -34,7 +34,7 @@ export async function checkDeadLetterRetryWatchdog({
   const pool = client || await getPostgresClient(env);
   if (!pool) throw new Error('Dead letter retry watchdog needs Postgres: set DATABASE_URL.');
   const store = postgresWebhookDeadLetterStore(pool);
-  const [{ pending, stuck }, lastRun] = await Promise.all([
+  const [{ pending, stuck, waitingOnBackoff, nextRetryAt }, lastRun] = await Promise.all([
     store.counts(),
     readDeadLetterRetryRun(pool)
   ]);
@@ -186,6 +186,8 @@ export async function checkDeadLetterRetryWatchdog({
     at: at.toISOString(),
     pending,
     stuck,
+    waiting_on_backoff: waitingOnBackoff,
+    next_retry_at: nextRetryAt,
     last_retry_at: lastRetryAt,
     stale,
     cleanup,

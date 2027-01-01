@@ -3,7 +3,7 @@ import crypto from 'node:crypto';
 import { getPostgresClient } from '../data/postgres-store.mjs';
 import { processPayPalRevocationEvent } from './access-revocation.mjs';
 import { DEFAULT_SUPPORT_EMAIL, sendResendEmail } from './fulfillment-service.mjs';
-import { postgresWebhookDeadLetterStore, recordDeadLetterRetryRun, readDeadLetterRetryRun, readPendingAlertFailure, writePendingAlertFailure, STUCK_ALERT_NAME, STUCK_ESCALATION_ALERT_NAME, STUCK_ESCALATION_WARNING_ALERT_NAME, DEAD_LETTER_ESCALATION_AGE_HOURS, DEAD_LETTER_ESCALATION_WARNING_FRACTION, isHttpUrl, escalationEmail, escalationConfigIssues, nonNegativeNumber, deadLetterAgeHours, recordDeadLetterReplay } from './paypal-webhook-dead-letter.mjs';
+import { postgresWebhookDeadLetterStore, recordDeadLetterRetryRun, readDeadLetterRetryRun, readPendingAlertFailure, writePendingAlertFailure, STUCK_ALERT_NAME, BACKLOG_ALERT_NAME, STUCK_ESCALATION_ALERT_NAME, STUCK_ESCALATION_WARNING_ALERT_NAME, DEAD_LETTER_ESCALATION_AGE_HOURS, DEAD_LETTER_ESCALATION_WARNING_FRACTION, isHttpUrl, escalationEmail, escalationConfigIssues, nonNegativeNumber, deadLetterAgeHours, recordDeadLetterReplay } from './paypal-webhook-dead-letter.mjs';
 
 /**
  * Outcomes that mean a dead-lettered revocation no longer needs a retry: the
@@ -35,7 +35,7 @@ export const DEAD_LETTER_RETENTION_DAYS = 90;
 export const DEAD_LETTER_ALERT_PENDING_LIMIT = 5;
 export const DEAD_LETTER_ALERT_AGE_HOURS = 1;
 export const DEAD_LETTER_ALERT_COOLDOWN_MS = 24 * 3600000;
-export const BACKLOG_ALERT_NAME = 'paypal_webhook_dead_letter_backlog_alert';
+export { BACKLOG_ALERT_NAME };
 export const DEAD_LETTER_RETRY_STALE_MINUTES = 30;
 export const DEAD_LETTER_RETRY_WATCHDOG_COOLDOWN_MS = 24 * 3600000;
 export const DEAD_LETTER_ESCALATION_COOLDOWN_MS = 24 * 3600000;
@@ -664,7 +664,8 @@ export async function retryPaypalWebhookDeadLetters({
     idempotencyKey: backlogIdempotencyKey,
     notSentMessage: 'Support was not emailed about the dead letter backlog',
     cooldownMs,
-    persistOnSuccess: { last_alert_at: new Date(now).toISOString() }
+    persistOnSuccess: { last_alert_at: new Date(now).toISOString() },
+    persistFailure: true
   });
 
   // Alert support when rows turn STUCK during this run, so a row that reached

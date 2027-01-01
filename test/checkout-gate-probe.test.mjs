@@ -137,6 +137,25 @@ test('the dead-letter counts are null only when they are unknown', async (t) => 
     assert.equal((await gate({})).deadLetters, null);
 });
 
+test('the dead-letter probe keeps saved alert failure states', async (t) => {
+    const gate = await probeCheckoutGate(await withGate({
+        config: { checkout_attempts: { blocks_checkout: false } },
+        paypal_webhook_dead_letters: {
+            available: true,
+            pending: 1,
+            stuck: 1,
+            stuck_alert_failed_states: ['paypal_webhook_dead_letter_stuck_alert'],
+            backlog_alert_failed_states: ['paypal_webhook_dead_letter_backlog_alert'],
+            cleanup_alert_failed_states: ['paypal_webhook_dead_letter_cleanup_alert'],
+            audit_gap_alert_failed_states: ['paypal_webhook_dead_letter_audit_gap_alert']
+        }
+    }, t));
+    assert.deepEqual(gate.deadLetters.stuck_alert_failed_states, ['paypal_webhook_dead_letter_stuck_alert']);
+    assert.deepEqual(gate.deadLetters.backlog_alert_failed_states, ['paypal_webhook_dead_letter_backlog_alert']);
+    assert.deepEqual(gate.deadLetters.cleanup_alert_failed_states, ['paypal_webhook_dead_letter_cleanup_alert']);
+    assert.deepEqual(gate.deadLetters.audit_gap_alert_failed_states, ['paypal_webhook_dead_letter_audit_gap_alert']);
+});
+
 test('a failed fetch leaves the dead-letter count unknown', async () => {
     const gate = await probeCheckoutGate('https://checkout.example/health', {
         fetchImpl: async () => { throw new Error('getaddrinfo ENOTFOUND'); }

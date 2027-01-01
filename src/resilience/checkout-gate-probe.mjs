@@ -60,12 +60,26 @@ function readDeadLetters(body) {
         const stuck = Number(candidate.stuck ?? 0);
         const oldestAge = normalizeDeadLetterOldestAgeHours(candidate.oldest_age_hours);
         if (candidate.pending != null && Number.isFinite(pending) && Number.isFinite(stuck)) {
+            const states = (value) => Array.isArray(value)
+                ? value.filter((name) => typeof name === 'string')
+                : null;
+            const failedStates = {
+                escalation_alert_failed_states: states(candidate.escalation_alert_failed_states),
+                stuck_alert_failed_states: states(candidate.stuck_alert_failed_states),
+                backlog_alert_failed_states: states(candidate.backlog_alert_failed_states),
+                cleanup_alert_failed_states: states(candidate.cleanup_alert_failed_states),
+                audit_gap_alert_failed_states: states(candidate.audit_gap_alert_failed_states)
+            };
+            for (const key of Object.keys(failedStates)) {
+                if (failedStates[key] == null) delete failedStates[key];
+            }
             return {
                 available: true,
                 pending: Math.max(0, Math.floor(pending)),
                 stuck: Math.max(0, Math.floor(stuck)),
                 last_retry_at: typeof candidate.last_retry_at === 'string' ? candidate.last_retry_at : null,
                 oldest_age_hours: oldestAge,
+                ...failedStates,
                 error: null
             };
         }

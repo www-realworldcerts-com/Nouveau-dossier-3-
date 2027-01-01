@@ -2624,6 +2624,32 @@ test('watchdog reports a bad escalation webhook URL and falls back to email', as
   await db.query("DELETE FROM silent_failure_baseline WHERE name IN ('paypal_webhook_dead_letter_stuck_escalation_alert')");
 });
 
+test('the dead-letter health check reports failed cleanup and audit-gap alert states', { skip: useRealPostgres ? false : 'health check test needs a real Postgres server' }, async () => {
+  await db.query("DELETE FROM silent_failure_baseline WHERE name IN ('paypal_webhook_dead_letter_cleanup_alert','paypal_webhook_dead_letter_audit_gap_alert','paypal_webhook_dead_letter_stuck_alert','paypal_webhook_dead_letter_backlog_alert','paypal_webhook_dead_letter_stuck_escalation_alert','paypal_webhook_dead_letter_stuck_escalation_warning')");
+  await db.query(
+    `INSERT INTO silent_failure_baseline (name, value, updated_at) VALUES
+       ('paypal_webhook_dead_letter_cleanup_alert', $1::jsonb, now()),
+       ('paypal_webhook_dead_letter_audit_gap_alert', $1::jsonb, now()),
+       ('paypal_webhook_dead_letter_stuck_alert', $1::jsonb, now()),
+       ('paypal_webhook_dead_letter_backlog_alert', $1::jsonb, now()),
+       ('paypal_webhook_dead_letter_stuck_escalation_alert', $2::jsonb, now())`,
+    [
+      JSON.stringify({ ok: false, at: new Date().toISOString() }),
+      JSON.stringify({ last_alert_at: new Date().toISOString() })
+    ]
+  );
+  try {
+    const status = await pendingPaypalWebhookDeadLetterCount(env);
+    assert.deepEqual(status.cleanup_alert_failed_states, ['paypal_webhook_dead_letter_cleanup_alert']);
+    assert.deepEqual(status.audit_gap_alert_failed_states, ['paypal_webhook_dead_letter_audit_gap_alert']);
+    assert.deepEqual(status.stuck_alert_failed_states, ['paypal_webhook_dead_letter_stuck_alert']);
+    assert.deepEqual(status.backlog_alert_failed_states, ['paypal_webhook_dead_letter_backlog_alert']);
+    assert.deepEqual(status.escalation_alert_failed_states, [], 'a sent escalation is not reported as failed');
+  } finally {
+    await db.query("DELETE FROM silent_failure_baseline WHERE name IN ('paypal_webhook_dead_letter_cleanup_alert','paypal_webhook_dead_letter_audit_gap_alert','paypal_webhook_dead_letter_stuck_alert','paypal_webhook_dead_letter_backlog_alert','paypal_webhook_dead_letter_stuck_escalation_alert')");
+  }
+});
+
 test('watchdog reports warning hours at or above the SLA', async () => {
   const now = new Date();
   await db.query('DELETE FROM paypal_webhook_dead_letters');

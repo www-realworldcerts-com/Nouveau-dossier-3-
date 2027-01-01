@@ -516,6 +516,7 @@ export async function recordDeadLetterRetryRun(pg, summary = {}) {
 }
 
 export const STUCK_ALERT_NAME = 'paypal_webhook_dead_letter_stuck_alert';
+export const BACKLOG_ALERT_NAME = 'paypal_webhook_dead_letter_backlog_alert';
 export const CLEANUP_ALERT_NAME = 'paypal_webhook_dead_letter_cleanup_alert';
 export const AUDIT_GAP_ALERT_NAME = 'paypal_webhook_dead_letter_audit_gap_alert';
 export const STUCK_ESCALATION_ALERT_NAME = 'paypal_webhook_dead_letter_stuck_escalation_alert';
@@ -590,12 +591,13 @@ export async function pendingPaypalWebhookDeadLetterCount(env = process.env) {
             readDeadLetterRetryRun(pg),
             pg.query(
                 'SELECT name, value FROM silent_failure_baseline WHERE name = ANY($1::text[])',
-                [[STUCK_ESCALATION_ALERT_NAME, STUCK_ESCALATION_WARNING_ALERT_NAME]]
+                [[STUCK_ESCALATION_ALERT_NAME, STUCK_ESCALATION_WARNING_ALERT_NAME, STUCK_ALERT_NAME, BACKLOG_ALERT_NAME, CLEANUP_ALERT_NAME, AUDIT_GAP_ALERT_NAME]]
             )
         ]);
         const failedAlertStates = (alertRows?.rows ?? [])
             .filter((row) => row?.value && typeof row.value === 'object' && row.value.ok === false)
             .map((row) => row.name);
+        const escalationNames = [STUCK_ESCALATION_ALERT_NAME, STUCK_ESCALATION_WARNING_ALERT_NAME];
         const oldestAgeHours = deadLetterAgeHours(oldestPending?.created_at, Date.now());
         return {
             available: true,
@@ -606,7 +608,11 @@ export async function pendingPaypalWebhookDeadLetterCount(env = process.env) {
             last_run_resolved: lastRun?.resolved ?? null,
             last_run_stuck: lastRun?.stuck ?? null,
             last_run_pending: lastRun?.pending ?? null,
-            escalation_alert_failed_states: failedAlertStates,
+            escalation_alert_failed_states: failedAlertStates.filter((name) => escalationNames.includes(name)),
+            stuck_alert_failed_states: failedAlertStates.filter((name) => name === STUCK_ALERT_NAME),
+            backlog_alert_failed_states: failedAlertStates.filter((name) => name === BACKLOG_ALERT_NAME),
+            cleanup_alert_failed_states: failedAlertStates.filter((name) => name === CLEANUP_ALERT_NAME),
+            audit_gap_alert_failed_states: failedAlertStates.filter((name) => name === AUDIT_GAP_ALERT_NAME),
             escalation_config_issues: escalationConfigIssues(env),
             error: null
         };

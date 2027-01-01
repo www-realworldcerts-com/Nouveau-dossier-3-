@@ -173,6 +173,53 @@ export function postgresWebhookDeadLetterStore(pg) {
       return result?.rows ?? [];
     },
 
+    /**
+     * Stuck-row counts and the oldest rows for the near-SLA warning and the
+     * escalation, so a large backlog is not hidden by a row cap.
+     */
+    async stuckNoticeSummary({ escalationCutoff = null, warningCutoff = null, previewLimit = 5 } = {}) {
+      const limit = Number.isFinite(Number(previewLimit)) && Number(previewLimit) > 0
+        ? Math.floor(Number(previewLimit))
+        : 5;
+      const result = await pg.query(
+        `SELECT
+           COUNT(*)::int AS stuck_total,
+           COUNT(*) FILTER (WHERE COALESCE(stuck_at, created_at) <= $1::timestamptz)::int AS escalation_count,
+           COUNT(*) FILTER (WHERE COALESCE(stuck_at, created_at) <= $2::timestamptz
+                              AND ($1::timestamptz IS NULL OR COALESCE(stuck_at, created_at) > $1::timestamptz))::int AS warning_count,
+           (SELECT jsonb_agg(x) FROM (
+              SELECT dead_letter_key,
+                     COALESCE(stuck_reason, failure_reason, 'STUCK') AS stuck_reason,
+                     COALESCE(stuck_at, created_at) AS stuck_at
+                FROM paypal_webhook_dead_letters
+               WHERE status = 'STUCK'
+                 AND $1::timestamptz IS NOT NULL
+                 AND COALESCE(stuck_at, created_at) <= $1::timestamptz
+               ORDER BY COALESCE(stuck_at, created_at) ASC, dead_letter_key ASC
+               LIMIT $3) x) AS escalation_rows,
+           (SELECT jsonb_agg(x) FROM (
+              SELECT dead_letter_key,
+                     COALESCE(stuck_reason, failure_reason, 'STUCK') AS stuck_reason,
+                     COALESCE(stuck_at, created_at) AS stuck_at
+                FROM paypal_webhook_dead_letters
+               WHERE status = 'STUCK'
+                 AND $2::timestamptz IS NOT NULL
+                 AND COALESCE(stuck_at, created_at) <= $2::timestamptz
+                 AND COALESCE(stuck_at, created_at) > $1::timestamptz
+               ORDER BY COALESCE(stuck_at, created_at) ASC, dead_letter_key ASC
+               LIMIT $3) x) AS warning_rows
+         FROM paypal_webhook_dead_letters
+        WHERE status = 'STUCK'`,
+        [escalationCutoff, warningCutoff, limit]
+      );
+      const row = result?.rows?.[0] ?? {};
+      return {
+        stuckTotal: Number(row.stuck_total ?? 0),
+        escalation: { count: Number(row.escalation_count ?? 0), rows: row.escalation_rows ?? [] },
+        warning: { count: Number(row.warning_count ?? 0), rows: row.warning_rows ?? [] }
+      };
+    },
+
     async listStuck({ limit = 50 } = {}) {
       const max = Number.isFinite(Number(limit)) && Number(limit) > 0 ? Math.floor(Number(limit)) : 50;
       const result = await pg.query(

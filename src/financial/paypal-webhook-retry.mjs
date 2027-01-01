@@ -5,6 +5,9 @@ import { processPayPalRevocationEvent } from './access-revocation.mjs';
 import { DEFAULT_SUPPORT_EMAIL, sendResendEmail } from './fulfillment-service.mjs';
 import { postgresWebhookDeadLetterStore, recordDeadLetterRetryRun, readDeadLetterRetryRun, readPendingAlertFailure, writePendingAlertFailure, STUCK_ALERT_NAME, STUCK_ESCALATION_ALERT_NAME, STUCK_ESCALATION_WARNING_ALERT_NAME, deadLetterAgeHours, recordDeadLetterReplay } from './paypal-webhook-dead-letter.mjs';
 
+export const DEAD_LETTER_ESCALATION_AGE_HOURS = 24;
+export const DEAD_LETTER_ESCALATION_WARNING_FRACTION = 0.75;
+
 /**
  * Outcomes that mean a dead-lettered revocation no longer needs a retry: the
  * revocation worked, the support alert was sent, or another request already
@@ -38,16 +41,9 @@ export const DEAD_LETTER_ALERT_COOLDOWN_MS = 24 * 3600000;
 export const BACKLOG_ALERT_NAME = 'paypal_webhook_dead_letter_backlog_alert';
 export const DEAD_LETTER_RETRY_STALE_MINUTES = 30;
 export const DEAD_LETTER_RETRY_WATCHDOG_COOLDOWN_MS = 24 * 3600000;
-export const DEAD_LETTER_ESCALATION_AGE_HOURS = 24;
 export const DEAD_LETTER_ESCALATION_COOLDOWN_MS = 24 * 3600000;
 export const DEAD_LETTER_ESCALATION_LIST_LIMIT = 5;
 export const DEAD_LETTER_LIST_COMMAND = 'npm run webhooks:retry-dead-letters -- --json';
-export const DEAD_LETTER_ESCALATION_WARNING_FRACTION = 0.75;
-
-function deadLetterAgeMs(row, nowMs) {
-  const baseMs = Date.parse(row.stuck_at ?? row.created_at);
-  return Number.isFinite(baseMs) ? nowMs - baseMs : NaN;
-}
 
 /**
  * Send a stuck-row notice (escalation or early warning). One code path keeps
@@ -59,8 +55,8 @@ async function runStuckDeadLetterNotice({
   env,
   fetchImpl,
   now,
-  stuckRows,
-  rows,
+  stuckTotal,
+  selection,
   thresholdHours,
   slaHours
 }) {
@@ -102,36 +98,32 @@ async function runStuckDeadLetterNotice({
     to: webhookUrl || escalationEmail,
     retrying: saved?.ok === false
   };
-  if (rows.length === 0) {
+  const count = Number(selection?.count ?? 0);
+  if (count === 0) {
     // Nothing is due any more; clear a saved failure so it does not retry.
     if (saved != null) {
       try { await writePendingAlertFailure(pg, notice.stateName, null); } catch { /* best effort */ }
     }
     return baseAlert;
   }
-  const items = rows.map((row) => ({
-    dead_letter_key: row.dead_letter_key,
-    stuck_reason: row.stuck_reason ?? row.failure_reason ?? 'STUCK',
-    stuck_at: row.stuck_at ?? row.created_at ?? null
-  }));
-  // Keep the email and webhook small when the backlog is large: send a count
-  // and the first few keys, then point to the CLI for the full list.
-  const previewItems = items.slice(0, DEAD_LETTER_ESCALATION_LIST_LIMIT);
-  const omittedCount = items.length - previewItems.length;
+  // The store gives the real count and the oldest rows, so a cap on listed
+  // rows never hides rows from the alert.
+  const previewItems = selection?.rows ?? [];
+  const omittedCount = count - previewItems.length;
   const previewKeys = previewItems
     .map((item) => `${item.dead_letter_key} (${item.stuck_reason})`)
     .join(', ');
-  const list = `${items.length} (${previewKeys}${omittedCount > 0 ? `, +${omittedCount} more` : ''})`;
+  const list = `${count} (${previewKeys}${omittedCount > 0 ? `, +${omittedCount} more` : ''})`;
   const text = [
     notice.lead,
     `${notice.group}: ${list}`,
-    `Total stuck: ${stuckRows.length}`,
+    `Total stuck: ${stuckTotal}`,
     `List all stuck rows: ${DEAD_LETTER_LIST_COMMAND}`,
     'Run: npm run webhooks:retry-dead-letters -- --requeue <key> --owner <name> --reason "<why>"'
   ].join('\n\n');
   const idempotencyKey = crypto
     .createHash('sha256')
-    .update(JSON.stringify([kind, items.map((item) => item.dead_letter_key)]))
+    .update(JSON.stringify([kind, count, previewItems.map((item) => item.dead_letter_key)]))
     .digest('hex');
   // Send through the webhook when configured, otherwise email. One channel keeps
   // cooldown, persistence and failure handling in one place.
@@ -147,11 +139,11 @@ async function runStuckDeadLetterNotice({
               kind,
               sla_hours: slaHours,
               threshold_hours: thresholdHours,
-              [notice.countField]: items.length,
+              [notice.countField]: count,
               [notice.itemsField]: previewItems,
               omitted_count: omittedCount,
               list_command: DEAD_LETTER_LIST_COMMAND,
-              total_stuck: stuckRows.length
+              total_stuck: stuckTotal
             })
           });
           alert.ok = res?.ok === true;
@@ -191,7 +183,7 @@ async function runStuckDeadLetterNotice({
  * Warn about stuck rows near the SLA and escalate rows past it. Returns the
  * alert result for each, so a large backlog warns before it escalates.
  */
-export async function runStuckDeadLetterNotices({ pg, env, fetchImpl, now, stuckRows = [] } = {}) {
+export async function runStuckDeadLetterNotices({ pg, env, fetchImpl, now } = {}) {
   const at = new Date(now);
   const slaHours = nonNegativeNumber(
     env.PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_AGE_HOURS,
@@ -203,29 +195,25 @@ export async function runStuckDeadLetterNotices({ pg, env, fetchImpl, now, stuck
   );
   const warningActive = slaHours > 0 && warnHours > 0 && warnHours < slaHours;
   const nowMs = at.getTime();
-  const aged = stuckRows
-    .map((row) => ({ row, age: deadLetterAgeMs(row, nowMs) }))
-    .filter(({ age }) => Number.isFinite(age));
-  const escalationRows = slaHours > 0
-    ? aged.filter(({ age }) => age >= slaHours * 3600000).map(({ row }) => row)
-    : [];
-  const warningRows = warningActive
-    ? aged
-        .filter(({ age }) => age >= warnHours * 3600000 && age < slaHours * 3600000)
-        .map(({ row }) => row)
-    : [];
-  const common = { pg, env, fetchImpl, now: at, stuckRows, slaHours };
+  const escalationCutoff = slaHours > 0 ? new Date(nowMs - slaHours * 3600000).toISOString() : null;
+  const warningCutoff = warningActive ? new Date(nowMs - warnHours * 3600000).toISOString() : null;
+  const snapshot = await postgresWebhookDeadLetterStore(pg).stuckNoticeSummary({
+    escalationCutoff,
+    warningCutoff,
+    previewLimit: DEAD_LETTER_ESCALATION_LIST_LIMIT
+  });
+  const common = { pg, env, fetchImpl, now: at, stuckTotal: snapshot.stuckTotal, slaHours };
   return {
     warning: await runStuckDeadLetterNotice({
       ...common,
       kind: 'warning',
-      rows: warningRows,
+      selection: snapshot.warning,
       thresholdHours: warnHours
     }),
     escalation: await runStuckDeadLetterNotice({
       ...common,
       kind: 'escalation',
-      rows: escalationRows,
+      selection: snapshot.escalation,
       thresholdHours: slaHours
     })
   };
@@ -731,8 +719,7 @@ export async function retryPaypalWebhookDeadLetters({
     pg,
     env,
     fetchImpl,
-    now,
-    stuckRows: stuck
+    now
   });
 
   return {

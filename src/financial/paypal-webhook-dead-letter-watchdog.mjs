@@ -163,13 +163,11 @@ export async function checkDeadLetterRetryWatchdog({
     });
   }
 
-  const stuckRows = await store.listStuck().catch(() => []);
   const { warning: escalationWarning, escalation: escalationAlert } = await runStuckDeadLetterNotices({
     pg: pool,
     env,
     fetchImpl,
-    now: at,
-    stuckRows
+    now: at
   });
 
   const base = {

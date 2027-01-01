@@ -213,7 +213,8 @@ missing or stale. Run it by hand with
 per `PAYPAL_WEBHOOK_DEAD_LETTER_RETRY_WATCHDOG_COOLDOWN_MS` (default 24 hours).
 Each scheduled watchdog run cleans the dead-letter table, even when no retry
 command runs. If cleanup fails, the watchdog emails support and exits
-non-zero.
+non-zero. A sent cleanup alert waits 24 hours before it sends again, and a
+failed send is saved for retry. The next section has the details.
 
 After a manual repair, clear a stuck row with the owner command:
 
@@ -265,6 +266,42 @@ deleted. Set
 payloads keep only the fields the retry needs. Buyer details and other unused
 fields are removed when a row is saved, and old rows are redacted on the next
 cleanup. RESOLVED rows keep an empty payload because they are never retried.
+
+## Cleanup and audit-gap alerts
+
+The watchdog sends two more alerts. Each alert uses its own saved state in
+`silent_failure_baseline`, and each one keeps a 24-hour cooldown.
+
+- **Cleanup failed alert.** When the watchdog cleanup throws, it prints
+  `FINDING PAYPAL_WEBHOOK_DEAD_LETTER_CLEANUP_FAILED [critical]`, emails
+  support, and exits 1. A successful send saves `last_alert_at` under
+  `paypal_webhook_dead_letter_cleanup_alert`. The alert then waits 24 hours
+  before it sends again. When cleanup works again, the watchdog clears that
+  saved state.
+- **Audit-gap alert.** When a `RESOLVED` dead letter has no `replayed_by`
+  value, the watchdog prints `FINDING
+  PAYPAL_WEBHOOK_DEAD_LETTER_AUDIT_GAP_ALERT_NOT_SENT [critical]` when the email
+  fails, emails support, and reports `audit_gaps` and `audit_gap_alert`. A
+  successful send saves `last_alert_at` under
+  `paypal_webhook_dead_letter_audit_gap_alert`. The alert then waits 24 hours
+  before it sends again. When no audit gaps remain, the watchdog clears that
+  saved state.
+
+If either alert email fails, the watchdog saves the failure with `ok: false`.
+A failed send starts no cooldown. The next watchdog run tries the send again
+before the cooldown applies, and the run report marks the alert with
+`retrying: true`. The run also prints
+`PAYPAL_WEBHOOK_DEAD_LETTER_CLEANUP_ALERT_NOT_SENT` or
+`PAYPAL_WEBHOOK_DEAD_LETTER_AUDIT_GAP_ALERT_NOT_SENT` as a critical finding.
+The health check reports the saved failure in `cleanup_alert_failed_states` or
+`audit_gap_alert_failed_states`. The silent-failure audit raises the same
+finding while the failure is saved.
+
+To retry a failed alert by hand, run:
+
+```bash
+npm run webhooks:retry-dead-letters:watchdog
+```
 
 ## Dead letter backlog alert
 

@@ -138,6 +138,8 @@ export function postgresWebhookDeadLetterStore(pg) {
         `SELECT
            COUNT(*) FILTER (WHERE status = 'PENDING')::int AS pending,
            COUNT(*) FILTER (WHERE status = 'STUCK')::int AS stuck,
+           COUNT(*) FILTER (WHERE status = 'PENDING' AND next_retry_at > now())::int AS waiting_on_backoff,
+           MIN(next_retry_at) FILTER (WHERE status = 'PENDING' AND next_retry_at > now()) AS next_retry_at,
            (SELECT jsonb_build_object('dead_letter_key', dead_letter_key, 'created_at', created_at)
               FROM paypal_webhook_dead_letters
              WHERE status = 'PENDING'
@@ -147,9 +149,12 @@ export function postgresWebhookDeadLetterStore(pg) {
         WHERE status IN ('PENDING', 'STUCK')`
       );
       const row = result?.rows?.[0] ?? {};
+      const nextMs = row.next_retry_at ? new Date(row.next_retry_at).getTime() : NaN;
       return {
         pending: Number(row.pending ?? 0),
         stuck: Number(row.stuck ?? 0),
+        waitingOnBackoff: Number(row.waiting_on_backoff ?? 0),
+        nextRetryAt: Number.isFinite(nextMs) ? new Date(nextMs).toISOString() : null,
         oldestPending: row.oldest_pending ?? null
       };
     },

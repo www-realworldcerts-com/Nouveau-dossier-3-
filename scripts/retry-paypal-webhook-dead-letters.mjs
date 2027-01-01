@@ -159,6 +159,9 @@ async function main() {
   } else {
     console.log(`PayPal webhook dead letter retry — ${report.at}`);
     console.log(`  pending ${report.pending}; resolved ${report.resolved.length}; pending after ${report.remaining_pending}; stuck ${report.stuck_total}`);
+    if (report.waiting_on_backoff > 0) {
+      console.log(`  waiting on backoff: ${report.waiting_on_backoff}; next retry ${report.next_retry_at || 'unknown'}`);
+    }
     console.log(`  limits: max attempts ${report.limits.max_attempts}, max age hours ${report.limits.max_age_hours}`);
     if (report.alert?.attempted) {
       console.log(

@@ -2080,6 +2080,36 @@ test('watchdog escalation uses a webhook when configured', async () => {
   await db.query('DELETE FROM paypal_webhook_dead_letters WHERE dead_letter_key = $1', ['refund:ESC-WH']);
 });
 
+test('the retry report shows pending rows waiting on backoff and the nearest next retry time', async () => {
+  const now = new Date();
+  await db.query('DELETE FROM paypal_webhook_dead_letters');
+  await db.query(
+    `INSERT INTO paypal_webhook_dead_letters
+       (dead_letter_key, event_id, event_type, payload, failure_reason, attempts, status, next_retry_at)
+     VALUES ('refund:WAIT-1', 'WH-WAIT-1', 'PAYMENT.CAPTURE.REFUNDED', '{}'::jsonb, 'QUEUE_WRITE_FAILED', 1, 'PENDING', now() + interval '45 minutes')`
+  );
+  const report = await retryPaypalWebhookDeadLetters({
+    env,
+    client: db,
+    limit: 50,
+    now,
+    fetchImpl: emailFetch(200)
+  });
+  assert.equal(report.remaining_pending, 1);
+  assert.equal(report.waiting_on_backoff, 1);
+  const nextMs = Date.parse(report.next_retry_at ?? '');
+  assert.ok(Number.isFinite(nextMs), 'the nearest next retry time is reported');
+  const expectedMs = now.getTime() + 45 * 60000;
+  assert.ok(Math.abs(nextMs - expectedMs) < 60000, 'the next retry time is about 45 minutes from now');
+  assert.equal(report.resolved.length, 0, 'a row waiting on backoff is not retried early');
+  const row = (await db.query(
+    "SELECT status, attempts FROM paypal_webhook_dead_letters WHERE dead_letter_key = 'refund:WAIT-1'"
+  )).rows[0];
+  assert.equal(row.status, 'PENDING');
+  assert.equal(row.attempts, 1);
+  await db.query('DELETE FROM paypal_webhook_dead_letters');
+});
+
 test('watchdog reports a failed escalation webhook and does not persist a successful alert', async () => {
   const now = new Date();
   await db.query('DELETE FROM paypal_webhook_dead_letters');

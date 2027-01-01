@@ -6,17 +6,16 @@ import {
   postgresWebhookDeadLetterStore,
   readDeadLetterRetryRun,
   readPendingAlertFailure,
-  STUCK_ESCALATION_ALERT_NAME
+  STUCK_ESCALATION_ALERT_NAME,
+  nonNegativeNumber
 } from './paypal-webhook-dead-letter.mjs';
 import {
   DEAD_LETTER_RETENTION_DAYS,
   DEAD_LETTER_RETRY_STALE_MINUTES,
   DEAD_LETTER_RETRY_WATCHDOG_COOLDOWN_MS,
-  DEAD_LETTER_ESCALATION_AGE_HOURS,
   DEAD_LETTER_ESCALATION_COOLDOWN_MS,
   WATCHDOG_STATE_NAME,
   positiveNumber,
-  nonNegativeNumber,
   runDeadLetterAlert,
   runStuckDeadLetterNotices
 } from './paypal-webhook-retry.mjs';

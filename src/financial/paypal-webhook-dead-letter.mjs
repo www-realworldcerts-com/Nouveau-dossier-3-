@@ -33,15 +33,10 @@ export function nonNegativeNumber(value, fallback) {
 
 /** On-call email address. Blank values fall through to the default address. */
 export function escalationEmail(env = process.env) {
-  for (const value of [
-    env.PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_EMAIL,
-    env.FULFILLMENT_SUPPORT_EMAIL,
-    DEFAULT_SUPPORT_EMAIL
-  ]) {
-    const text = String(value ?? '').trim();
-    if (text) return text;
-  }
-  return DEFAULT_SUPPORT_EMAIL;
+  const clean = (value) => String(value ?? '').trim();
+  return clean(env.PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_EMAIL) ||
+    clean(env.FULFILLMENT_SUPPORT_EMAIL) ||
+    DEFAULT_SUPPORT_EMAIL;
 }
 
 /**
@@ -325,7 +320,7 @@ export function postgresWebhookDeadLetterStore(pg) {
       return (result?.rows?.length ?? 0) > 0;
     },
 
-    async recordReplay(deadLetterKey, { by = 'unknown', at = new Date(), result = null } = {}) {
+    async recordReplay(deadLetterKey, { by = 'unknown', at = new Date(), result = null, log = true } = {}) {
       const key = String(deadLetterKey ?? '').trim();
       if (!key) return false;
       const actor = String(by ?? '').trim() || 'unknown';
@@ -341,9 +336,11 @@ export function postgresWebhookDeadLetterStore(pg) {
         [key, actor, iso, outcome]
       );
       // Full replay history is logged instead of stored in a separate table.
-      process.stdout.write(
-        `PAYPAL_WEBHOOK_DEAD_LETTER_REPLAY [info] key=${key} by=${actor} at=${iso} result=${outcome}\n`
-      );
+      if (log) {
+        process.stdout.write(
+          `PAYPAL_WEBHOOK_DEAD_LETTER_REPLAY [info] key=${key} by=${actor} at=${iso} result=${outcome}\n`
+        );
+      }
       return true;
     },
 
@@ -590,7 +587,7 @@ export async function pendingPaypalWebhookDeadLetterCount(env = process.env) {
     }
 }
 
-export async function recordDeadLetterReplay(pg, deadLetterKey, { by = 'unknown', at = new Date(), result = null } = {}) {
+export async function recordDeadLetterReplay(pg, deadLetterKey, { by = 'unknown', at = new Date(), result = null, log = true } = {}) {
     const store = postgresWebhookDeadLetterStore(pg);
-    return store.recordReplay(deadLetterKey, { by, at, result });
+    return store.recordReplay(deadLetterKey, { by, at, result, log });
 }

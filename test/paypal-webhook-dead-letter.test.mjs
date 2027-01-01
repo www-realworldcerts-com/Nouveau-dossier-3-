@@ -723,11 +723,13 @@ for (const mode of useRealPostgres ? ['real-postgres'] : ['pglite']) {
       'RESOLVED refund:REF-CLI-2 by alice (outcome MANUAL_REPAIR). Reason: checked the queue'
     );
     const resolvedRow = (await db.query(
-      "SELECT status, resolved_outcome, resolved_by, resolved_reason FROM paypal_webhook_dead_letters WHERE dead_letter_key = 'refund:REF-CLI-2'"
+      "SELECT status, resolved_outcome, resolved_by, resolved_reason, replayed_by, replay_result FROM paypal_webhook_dead_letters WHERE dead_letter_key = 'refund:REF-CLI-2'"
     )).rows[0];
     assert.equal(resolvedRow.status, 'RESOLVED');
     assert.equal(resolvedRow.resolved_by, 'alice');
     assert.equal(resolvedRow.resolved_reason, 'checked the queue');
+    assert.equal(resolvedRow.replayed_by, 'alice', 'a manual resolve records the replay');
+    assert.equal(resolvedRow.replay_result, 'MANUAL_REPAIR');
 
     const requeueJson = runRetryCli(['--requeue', 'refund:REF-CLI-3', '--json', ...auditArgs]);
     assert.equal(requeueJson.status, 0, requeueJson.stderr);
@@ -1572,6 +1574,65 @@ test('a failed stuck alert send is saved and retried while stuck rows remain', a
   assert.equal(clearedWithRows, undefined, 'the saved failure is cleared when stuck rows are gone');
 });
 
+test('a manual resolve records the replay so the watchdog reports no audit gap', async () => {
+  const key = 'refund:REF-MANUAL-AUDIT-1';
+  await db.query('DELETE FROM paypal_webhook_dead_letters WHERE dead_letter_key = $1', [key]);
+  await db.query(
+    `INSERT INTO paypal_webhook_dead_letters
+       (dead_letter_key, event_id, event_type, payload, failure_reason, attempts, status, stuck_reason, stuck_at)
+     VALUES ($1, 'WH-MANUAL-AUDIT-1', 'PAYMENT.CAPTURE.REFUNDED', '{}'::jsonb, 'QUEUE_WRITE_FAILED', 10, 'STUCK', 'MAX_ATTEMPTS', now())`,
+    [key]
+  );
+  const run = runRetryCli(['--resolve', key, '--outcome', 'REVOKED', '--owner', 'alice', '--reason', 'checked the queue']);
+  assert.equal(run.status, 0, run.stderr);
+  const report = await checkDeadLetterRetryWatchdog({ env, client: db, now: new Date(), fetchImpl: emailFetch(200) });
+  assert.ok(!report.audit_gaps.includes(key), 'a manual resolve is not reported as an audit gap');
+});
+
+test('the stuck alert uses the real stuck count and the oldest rows beyond the list cap', async () => {
+  await db.query('DELETE FROM paypal_webhook_dead_letters');
+  await db.query("DELETE FROM silent_failure_baseline WHERE name = 'paypal_webhook_dead_letter_stuck_alert'");
+  for (let i = 1; i <= 55; i += 1) {
+    await db.query(
+      `INSERT INTO paypal_webhook_dead_letters
+         (dead_letter_key, event_id, event_type, payload, failure_reason, attempts, status, stuck_reason, stuck_at, created_at)
+       VALUES ($1, $2, 'UNKNOWN', '{}'::jsonb, 'QUEUE_WRITE_FAILED', 10, 'STUCK', 'MAX_ATTEMPTS', now() - interval '2 hours', now() - interval '2 hours')`,
+      [`refund:STUCK-CAP-${String(i).padStart(2, '0')}`, `WH-STUCK-CAP-${i}`]
+    );
+  }
+  await db.query(
+    `INSERT INTO silent_failure_baseline (name, value, updated_at)
+     VALUES ('paypal_webhook_dead_letter_stuck_alert', '{"ok":false}'::jsonb, now())`
+  );
+  const { fetchImpl, calls } = capturingFetch(200);
+  const report = await retryPaypalWebhookDeadLetters({
+    env: {
+      ...env,
+      PAYPAL_WEBHOOK_DEAD_LETTER_MAX_ATTEMPTS: '10',
+      PAYPAL_WEBHOOK_DEAD_LETTER_ALERT_PENDING_LIMIT: '0',
+      PAYPAL_WEBHOOK_DEAD_LETTER_ALERT_AGE_HOURS: '0'
+    },
+    client: db,
+    fetchImpl,
+    limit: 50,
+    now: new Date()
+  });
+  assert.equal(report.stuck_alert.attempted, true);
+  assert.equal(report.stuck_alert.ok, true);
+  assert.equal(report.stuck_alert.count, 55, 'the real stuck count is not capped at 50');
+  assert.equal(report.stuck_alert.omitted_count, 50);
+  assert.deepEqual(report.stuck_alert.keys, [
+    'refund:STUCK-CAP-01',
+    'refund:STUCK-CAP-02',
+    'refund:STUCK-CAP-03',
+    'refund:STUCK-CAP-04',
+    'refund:STUCK-CAP-05'
+  ], 'the oldest stuck rows come first');
+  const stuckEmails = calls.filter((call) => /dead letters are stuck/i.test(call.body?.subject ?? ''));
+  assert.equal(stuckEmails.length, 1, 'the stuck alert email is sent once');
+  assert.match(stuckEmails[0].body.text, /Stuck rows: 55 \(refund:STUCK-CAP-01 \(MAX_ATTEMPTS\), .*\+50 more\)/);
+});
+
 test('the advisory lock key is derived from the fixed app and database name', () => {
   const a = advisoryLockKeyForDatabase('webhook_test');
   const b = advisoryLockKeyForDatabase('other_db');
@@ -2107,7 +2168,6 @@ test('the retry report shows pending rows waiting on backoff and the nearest nex
   )).rows[0];
   assert.equal(row.status, 'PENDING');
   assert.equal(row.attempts, 1);
-  await db.query('DELETE FROM paypal_webhook_dead_letters');
 });
 
 test('watchdog reports a failed escalation webhook and does not persist a successful alert', async () => {

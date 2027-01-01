@@ -2,7 +2,7 @@
 import '../src/load-env.mjs';
 
 import { getPostgresClient } from '../src/data/postgres-store.mjs';
-import { postgresWebhookDeadLetterStore } from '../src/financial/paypal-webhook-dead-letter.mjs';
+import { postgresWebhookDeadLetterStore, recordDeadLetterReplay } from '../src/financial/paypal-webhook-dead-letter.mjs';
 import { assertDeadLetterSchema, requeuePolicy, retryPaypalWebhookDeadLetters } from '../src/financial/paypal-webhook-retry.mjs';
 
 /**
@@ -113,6 +113,13 @@ async function ownerAction(flags) {
       : (String(flags.outcome).trim() || 'MANUAL_REPAIR');
     if (!(await store.resolve(key, outcome, { owner, reason }))) {
       throw new Error(`No PENDING or STUCK dead letter found for ${key}.`);
+    }
+    // Record the replay so the watchdog does not report this repair as an
+    // audit gap. Keep stdout free for the JSON and text results.
+    try {
+      await recordDeadLetterReplay(pg, key, { by: owner, at: new Date(), result: outcome, log: false });
+    } catch {
+      // Audit is best effort; the row already carries its outcome.
     }
     return { action: 'RESOLVED', dead_letter_key: key, status: 'RESOLVED', outcome, owner, reason };
   } finally {

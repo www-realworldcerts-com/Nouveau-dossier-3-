@@ -5,8 +5,6 @@ import { processPayPalRevocationEvent } from './access-revocation.mjs';
 import { DEFAULT_SUPPORT_EMAIL, sendResendEmail } from './fulfillment-service.mjs';
 import { postgresWebhookDeadLetterStore, recordDeadLetterRetryRun, readDeadLetterRetryRun, readPendingAlertFailure, writePendingAlertFailure, STUCK_ALERT_NAME, STUCK_ESCALATION_ALERT_NAME, STUCK_ESCALATION_WARNING_ALERT_NAME, DEAD_LETTER_ESCALATION_AGE_HOURS, DEAD_LETTER_ESCALATION_WARNING_FRACTION, isHttpUrl, escalationEmail, escalationConfigIssues, nonNegativeNumber, deadLetterAgeHours, recordDeadLetterReplay } from './paypal-webhook-dead-letter.mjs';
 
-export { DEAD_LETTER_ESCALATION_AGE_HOURS, DEAD_LETTER_ESCALATION_WARNING_FRACTION, nonNegativeNumber };
-
 /**
  * Outcomes that mean a dead-lettered revocation no longer needs a retry: the
  * revocation worked, the support alert was sent, or another request already
@@ -673,21 +671,24 @@ export async function retryPaypalWebhookDeadLetters({
   const savedStuckAlertFailure = await readPendingAlertFailure(pg, STUCK_ALERT_NAME).catch(() => null);
   const retryingStuckAlert = after.stuck > 0 && savedStuckAlertFailure != null;
   const stuckAlertNeeded = newlyStuck.length > 0 || retryingStuckAlert;
-  const stuckAlertItems = retryingStuckAlert
-    ? stuck.map((row) => ({
-        dead_letter_key: row.dead_letter_key,
-        reason: row.stuck_reason ?? row.failure_reason ?? 'STUCK'
-      }))
-    : newlyStuck;
+  // Use the real stuck count and the oldest rows, so a backlog over the list
+  // cap cannot hide rows from the stuck alert.
+  const oldestStuckRows = stuckAlertNeeded
+    ? await store.listStuck({ limit: DEAD_LETTER_ESCALATION_LIST_LIMIT }).catch(() => [])
+    : [];
+  const stuckAlertItems = oldestStuckRows.map((row) => ({
+    dead_letter_key: row.dead_letter_key,
+    reason: row.stuck_reason ?? row.failure_reason ?? 'STUCK'
+  }));
+  const stuckOmitted = Math.max(0, after.stuck - stuckAlertItems.length);
   const stuckKeys = stuckAlertItems.map((item) => `${item.dead_letter_key} (${item.reason})`);
   const stuckText = [
     'PayPal webhook dead letters reached the retry limit and need manual repair.',
-    `${retryingStuckAlert ? 'Stuck rows' : 'Stuck this run'}: ${stuckKeys.join(', ')}`,
-    `Total stuck: ${after.stuck}`,
+    `Stuck rows: ${after.stuck} (${stuckKeys.join(', ')}${stuckOmitted > 0 ? `, +${stuckOmitted} more` : ''})`,
     'Run: npm run webhooks:retry-dead-letters -- --requeue <key> --owner <name> --reason "<why>"',
     'Or resolve with --resolve <key> --outcome <text>.'
   ].filter(Boolean).join('\n\n');
-  const stuckIdempotencyKey = crypto.createHash('sha256').update(JSON.stringify(['stuck', stuckKeys])).digest('hex');
+  const stuckIdempotencyKey = crypto.createHash('sha256').update(JSON.stringify(['stuck', after.stuck, stuckKeys])).digest('hex');
   const stuckAlert = await runDeadLetterAlert({
     pg,
     env,
@@ -703,6 +704,8 @@ export async function retryPaypalWebhookDeadLetters({
       id: null,
       to: supportEmail,
       keys: stuckAlertItems.map((item) => item.dead_letter_key),
+      count: after.stuck,
+      omitted_count: stuckOmitted,
       conditions: stuckAlertNeeded ? ['stuck'] : []
     },
     subject: 'ACTION REQUIRED: PayPal webhook dead letters are stuck',

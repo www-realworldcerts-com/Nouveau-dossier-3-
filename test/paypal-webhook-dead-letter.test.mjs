@@ -2438,4 +2438,73 @@ test('watchdog escalation and warning use the real stuck count and oldest rows b
   await db.query("DELETE FROM silent_failure_baseline WHERE name IN ('paypal_webhook_dead_letter_retry','paypal_webhook_dead_letter_stuck_escalation_alert','paypal_webhook_dead_letter_stuck_escalation_warning')");
 });
 
+test('watchdog reports a bad escalation webhook URL and falls back to email', async () => {
+  const now = new Date();
+  await db.query('DELETE FROM paypal_webhook_dead_letters');
+  await db.query("DELETE FROM silent_failure_baseline WHERE name IN ('paypal_webhook_dead_letter_retry','paypal_webhook_dead_letter_stuck_escalation_alert','paypal_webhook_dead_letter_stuck_escalation_warning')");
+  await db.query(
+    `INSERT INTO paypal_webhook_dead_letters
+       (dead_letter_key, event_id, event_type, payload, failure_reason, attempts, status, stuck_reason, stuck_at, created_at)
+     VALUES ('refund:ESC-BAD-URL', 'WH-ESCBADURL', 'PAYMENT.CAPTURE.REFUNDED', '{}'::jsonb, 'QUEUE_WRITE_FAILED', 2, 'STUCK', 'MAX_ATTEMPTS', now() - interval '25 hours', now() - interval '25 hours')`
+  );
+  await recordDeadLetterRetryRun(db, now);
+  const originalWrite = process.stderr.write;
+  let stderr = '';
+  process.stderr.write = (chunk, ...rest) => {
+    stderr += String(chunk);
+    return originalWrite.call(process.stderr, chunk, ...rest);
+  };
+  let report;
+  try {
+    report = await checkDeadLetterRetryWatchdog({
+      env: { ...env, PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_WEBHOOK_URL: 'not-a-url' },
+      client: db,
+      now,
+      fetchImpl: emailFetch(200)
+    });
+  } finally {
+    process.stderr.write = originalWrite;
+  }
+  assert.ok(report.escalation_config_issues.some((issue) => issue.key === 'webhook_url'));
+  assert.equal(report.escalation_alert?.attempted, true);
+  assert.equal(report.escalation_alert?.ok, true, 'email is used when the webhook URL is invalid');
+  assert.equal(report.escalation_alert?.to, 'support@realworldcerts.com');
+  assert.match(stderr, /FINDING PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_CONFIG_INVALID/);
+  await db.query('DELETE FROM paypal_webhook_dead_letters WHERE dead_letter_key = $1', ['refund:ESC-BAD-URL']);
+  await db.query("DELETE FROM silent_failure_baseline WHERE name IN ('paypal_webhook_dead_letter_stuck_escalation_alert')");
+});
+
+test('watchdog reports warning hours at or above the SLA', async () => {
+  const now = new Date();
+  await db.query('DELETE FROM paypal_webhook_dead_letters');
+  await db.query("DELETE FROM silent_failure_baseline WHERE name IN ('paypal_webhook_dead_letter_retry','paypal_webhook_dead_letter_stuck_escalation_alert','paypal_webhook_dead_letter_stuck_escalation_warning')");
+  await db.query(
+    `INSERT INTO paypal_webhook_dead_letters
+       (dead_letter_key, event_id, event_type, payload, failure_reason, attempts, status, stuck_reason, stuck_at, created_at)
+     VALUES ('refund:ESC-BAD-WARN', 'WH-ESCBADWARN', 'PAYMENT.CAPTURE.REFUNDED', '{}'::jsonb, 'QUEUE_WRITE_FAILED', 2, 'STUCK', 'MAX_ATTEMPTS', now() - interval '19 hours', now() - interval '19 hours')`
+  );
+  await recordDeadLetterRetryRun(db, now);
+  const originalWrite = process.stderr.write;
+  let stderr = '';
+  process.stderr.write = (chunk, ...rest) => {
+    stderr += String(chunk);
+    return originalWrite.call(process.stderr, chunk, ...rest);
+  };
+  let report;
+  try {
+    report = await checkDeadLetterRetryWatchdog({
+      env: { ...env, PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_WARNING_HOURS: '24' },
+      client: db,
+      now,
+      fetchImpl: emailFetch(200)
+    });
+  } finally {
+    process.stderr.write = originalWrite;
+  }
+  assert.ok(report.escalation_config_issues.some((issue) => issue.key === 'warning_hours'));
+  assert.equal(report.escalation_warning?.attempted, false);
+  assert.equal(report.escalation_alert?.attempted, false);
+  assert.match(stderr, /FINDING PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_CONFIG_INVALID/);
+  await db.query('DELETE FROM paypal_webhook_dead_letters WHERE dead_letter_key = $1', ['refund:ESC-BAD-WARN']);
+});
 

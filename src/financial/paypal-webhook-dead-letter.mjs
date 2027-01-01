@@ -9,6 +9,59 @@
  */
 import { isDeepStrictEqual } from 'node:util';
 
+import { DEFAULT_SUPPORT_EMAIL } from './fulfillment-service.mjs';
+
+export const DEAD_LETTER_ESCALATION_AGE_HOURS = 24;
+export const DEAD_LETTER_ESCALATION_WARNING_FRACTION = 0.75;
+
+export function isHttpUrl(value) {
+  const text = String(value ?? '').trim();
+  if (!text) return false;
+  try {
+    const url = new URL(text);
+    return url.protocol === 'http:' || url.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+export function nonNegativeNumber(value, fallback) {
+  if (value == null || (typeof value === 'string' && value.trim() === '')) return fallback;
+  const n = Number(value);
+  return Number.isFinite(n) && n >= 0 ? n : fallback;
+}
+
+/** On-call email address. Blank values fall through to the default address. */
+export function escalationEmail(env = process.env) {
+  for (const value of [
+    env.PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_EMAIL,
+    env.FULFILLMENT_SUPPORT_EMAIL,
+    DEFAULT_SUPPORT_EMAIL
+  ]) {
+    const text = String(value ?? '').trim();
+    if (text) return text;
+  }
+  return DEFAULT_SUPPORT_EMAIL;
+}
+
+/**
+ * Report bad escalation settings, so a typo or a warning point at or above
+ * the SLA cannot quietly turn every escalation into a silent miss.
+ */
+export function escalationConfigIssues(env = process.env) {
+  const issues = [];
+  const rawWebhookUrl = String(env.PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_WEBHOOK_URL || '').trim();
+  if (rawWebhookUrl && !isHttpUrl(rawWebhookUrl)) {
+    issues.push({ key: 'webhook_url', message: 'PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_WEBHOOK_URL is not a valid http(s) URL; alerts fall back to email.' });
+  }
+  const slaHours = nonNegativeNumber(env.PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_AGE_HOURS, DEAD_LETTER_ESCALATION_AGE_HOURS);
+  const warningHours = nonNegativeNumber(env.PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_WARNING_HOURS, slaHours * DEAD_LETTER_ESCALATION_WARNING_FRACTION);
+  if (slaHours > 0 && warningHours > 0 && warningHours >= slaHours) {
+    issues.push({ key: 'warning_hours', message: `PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_WARNING_HOURS (${warningHours}) must be below PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_AGE_HOURS (${slaHours}).` });
+  }
+  return issues;
+}
+
 function shortError(value) {
   if (value == null) return null;
   const text = String(value?.message ?? value).trim();
@@ -529,6 +582,7 @@ export async function pendingPaypalWebhookDeadLetterCount(env = process.env) {
             last_run_stuck: lastRun?.stuck ?? null,
             last_run_pending: lastRun?.pending ?? null,
             escalation_alert_failed_states: failedAlertStates,
+            escalation_config_issues: escalationConfigIssues(env),
             error: null
         };
     } catch (error) {

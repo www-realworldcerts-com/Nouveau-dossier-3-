@@ -163,7 +163,11 @@ export async function checkDeadLetterRetryWatchdog({
     });
   }
 
-  const { warning: escalationWarning, escalation: escalationAlert } = await runStuckDeadLetterNotices({
+  const {
+    warning: escalationWarning,
+    escalation: escalationAlert,
+    configIssues: escalationConfig
+  } = await runStuckDeadLetterNotices({
     pg: pool,
     env,
     fetchImpl,
@@ -183,6 +187,7 @@ export async function checkDeadLetterRetryWatchdog({
     audit_gap_alert: auditGapAlert,
     escalation_warning: escalationWarning,
     escalation_alert: escalationAlert,
+    escalation_config_issues: escalationConfig,
     alert: null
   };
   if (!stale) return base;

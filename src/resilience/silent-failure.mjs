@@ -824,6 +824,19 @@ export const FINDING_CATALOG = {
         owner_action: 'Fix the on-call alert transport, run `npm run webhooks:retry-dead-letters:watchdog`, and confirm the alert was delivered.',
         sla_hours: 4
     },
+    PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_CONFIG_INVALID: {
+        domain: 'revenue',
+        severity: 'critical',
+        title: 'PayPal webhook dead letter escalation settings are invalid',
+        impact: 'A bad webhook URL, a near-SLA warning point at or above the SLA, or a missing alert address breaks dead-letter escalation. On-call may never hear about stuck rows, so a buyer could keep or lose access while the queue looks handled.',
+        containment: 'Do not rely on the configured escalation path. Check the stuck rows with `npm run webhooks:retry-dead-letters -- --json` and alert or repair by hand.',
+        obligation: 'Fix the escalation settings and confirm on-call receives the escalation and warning alerts.',
+        remedy: 'Set PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_WEBHOOK_URL to a valid http(s) URL or set PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_EMAIL or FULFILLMENT_SUPPORT_EMAIL, and keep PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_WARNING_HOURS below PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_AGE_HOURS, then rerun the watchdog.',
+        mitigation: 'The retry job and the watchdog validate the escalation settings on every run and print this finding instead of failing silently.',
+        verification: 'The next run prints no PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_CONFIG_INVALID finding and a test escalation reaches the webhook or mailbox.',
+        owner_action: 'Fix the escalation environment settings, run `npm run webhooks:retry-dead-letters:watchdog`, and confirm the alert was delivered.',
+        sla_hours: 4
+    },
     PAYPAL_WEBHOOK_DEAD_LETTER_UNAVAILABLE: {
         domain: 'revenue',
         severity: 'high',
@@ -2694,6 +2707,12 @@ export function detectSilentFailures({
             : [];
         if (failedAlertStates.length > 0) {
             add('PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_NOT_SENT', 'The last PayPal webhook dead-letter escalation or near-SLA warning send failed, so on-call may not know about the stuck rows. The next retry or watchdog run tries again.', { failed_states: failedAlertStates });
+        }
+        const configIssues = Array.isArray(deadLetterInput?.escalation_config_issues)
+            ? deadLetterInput.escalation_config_issues
+            : [];
+        if (configIssues.length > 0) {
+            add('PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_CONFIG_INVALID', `Dead-letter escalation settings are invalid: ${configIssues.map((issue) => issue.message).join(' ')}`, { issues: configIssues });
         }
         if (deadLetterData.stuck > 0) {
             add('PAYPAL_WEBHOOK_DEAD_LETTER_STUCK', `${deadLetterData.stuck} PayPal webhook revocation(s) reached the retry limit and are stuck in paypal_webhook_dead_letters.`, { ...deadLetterData });

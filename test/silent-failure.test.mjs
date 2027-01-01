@@ -1157,6 +1157,28 @@ test('a failed escalation or near-SLA send raises its own finding', () => {
     assert.equal(saved.findings.some(item => item.code === 'PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_NOT_SENT'), false, 'no saved failure means no finding');
 });
 
+test('invalid escalation settings raise their own finding', () => {
+    const deadLetters = {
+        available: true,
+        pending: 0,
+        stuck: 0,
+        last_retry_at: new Date(NOW.getTime() - 60000).toISOString(),
+        oldest_age_hours: null,
+        error: null,
+        escalation_config_issues: [
+            { key: 'warning_hours', message: 'PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_WARNING_HOURS (24) must be below PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_AGE_HOURS (24).' }
+        ]
+    };
+    const { findings } = detectSilentFailures({
+        now: NOW,
+        ...cleanOptions({ deadLetters })
+    });
+    const invalid = findings.find(item => item.code === 'PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_CONFIG_INVALID');
+    assert.ok(invalid, 'bad escalation settings get their own finding');
+    assert.equal(invalid.severity, 'critical');
+    assert.deepEqual(invalid.evidence.issues, deadLetters.escalation_config_issues);
+});
+
 test('pending dead letters with an old or missing retry run raise a stale-retry finding', () => {
     const stale = (deadLetters, env = {}) => detectSilentFailures({
         now: NOW,

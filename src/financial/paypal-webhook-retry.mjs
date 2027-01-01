@@ -3,10 +3,9 @@ import crypto from 'node:crypto';
 import { getPostgresClient } from '../data/postgres-store.mjs';
 import { processPayPalRevocationEvent } from './access-revocation.mjs';
 import { DEFAULT_SUPPORT_EMAIL, sendResendEmail } from './fulfillment-service.mjs';
-import { postgresWebhookDeadLetterStore, recordDeadLetterRetryRun, readDeadLetterRetryRun, readPendingAlertFailure, writePendingAlertFailure, STUCK_ALERT_NAME, STUCK_ESCALATION_ALERT_NAME, STUCK_ESCALATION_WARNING_ALERT_NAME, deadLetterAgeHours, recordDeadLetterReplay } from './paypal-webhook-dead-letter.mjs';
+import { postgresWebhookDeadLetterStore, recordDeadLetterRetryRun, readDeadLetterRetryRun, readPendingAlertFailure, writePendingAlertFailure, STUCK_ALERT_NAME, STUCK_ESCALATION_ALERT_NAME, STUCK_ESCALATION_WARNING_ALERT_NAME, DEAD_LETTER_ESCALATION_AGE_HOURS, DEAD_LETTER_ESCALATION_WARNING_FRACTION, isHttpUrl, escalationEmail, escalationConfigIssues, nonNegativeNumber, deadLetterAgeHours, recordDeadLetterReplay } from './paypal-webhook-dead-letter.mjs';
 
-export const DEAD_LETTER_ESCALATION_AGE_HOURS = 24;
-export const DEAD_LETTER_ESCALATION_WARNING_FRACTION = 0.75;
+export { DEAD_LETTER_ESCALATION_AGE_HOURS, DEAD_LETTER_ESCALATION_WARNING_FRACTION, nonNegativeNumber };
 
 /**
  * Outcomes that mean a dead-lettered revocation no longer needs a retry: the
@@ -61,12 +60,10 @@ async function runStuckDeadLetterNotice({
   slaHours
 }) {
   const at = new Date(now);
-  const escalationEmail = String(
-    env.PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_EMAIL ||
-      env.FULFILLMENT_SUPPORT_EMAIL ||
-      DEFAULT_SUPPORT_EMAIL
-  ).trim();
-  const webhookUrl = String(env.PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_WEBHOOK_URL || '').trim();
+  const alertEmail = escalationEmail(env);
+  const rawWebhookUrl = String(env.PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_WEBHOOK_URL || '').trim();
+  // A bad URL falls back to email; escalationConfigIssues reports it.
+  const webhookUrl = isHttpUrl(rawWebhookUrl) ? rawWebhookUrl : '';
   const isWarning = kind === 'warning';
   const notice = isWarning
     ? {
@@ -95,7 +92,7 @@ async function runStuckDeadLetterNotice({
     ok: null,
     reason: 'NOT_NEEDED',
     id: null,
-    to: webhookUrl || escalationEmail,
+    to: webhookUrl || alertEmail,
     retrying: saved?.ok === false
   };
   const count = Number(selection?.count ?? 0);
@@ -155,7 +152,7 @@ async function runStuckDeadLetterNotice({
         return alert;
       }
     : async ({ env, fetchImpl, subject, text, idempotencyKey }) =>
-        sendSupportEmail({ env, fetchImpl, subject, text, idempotencyKey, to: escalationEmail });
+        sendSupportEmail({ env, fetchImpl, subject, text, idempotencyKey, to: alertEmail });
   return runDeadLetterAlert({
     pg,
     env,
@@ -202,8 +199,16 @@ export async function runStuckDeadLetterNotices({ pg, env, fetchImpl, now } = {}
     warningCutoff,
     previewLimit: DEAD_LETTER_ESCALATION_LIST_LIMIT
   });
+  const configIssues = escalationConfigIssues(env);
+  if (configIssues.length > 0) {
+    process.stderr.write(
+      `FINDING PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_CONFIG_INVALID [critical] ` +
+      `${configIssues.map((issue) => issue.message).join(' ')}\n`
+    );
+  }
   const common = { pg, env, fetchImpl, now: at, stuckTotal: snapshot.stuckTotal, slaHours };
   return {
+    configIssues,
     warning: await runStuckDeadLetterNotice({
       ...common,
       kind: 'warning',
@@ -273,12 +278,6 @@ export function positiveInt(value, fallback) {
 export function positiveNumber(value, fallback) {
   const n = Number(value);
   return Number.isFinite(n) && n > 0 ? n : fallback;
-}
-
-export function nonNegativeNumber(value, fallback) {
-  if (value == null || (typeof value === 'string' && value.trim() === '')) return fallback;
-  const n = Number(value);
-  return Number.isFinite(n) && n >= 0 ? n : fallback;
 }
 
 export function nonNegativeInt(value, fallback) {
@@ -715,7 +714,11 @@ export async function retryPaypalWebhookDeadLetters({
     persistFailure: true
   });
 
-  const { warning: escalationWarning, escalation: escalationAlert } = await runStuckDeadLetterNotices({
+  const {
+    warning: escalationWarning,
+    escalation: escalationAlert,
+    configIssues: escalationConfig
+  } = await runStuckDeadLetterNotices({
     pg,
     env,
     fetchImpl,
@@ -740,7 +743,8 @@ export async function retryPaypalWebhookDeadLetters({
     alert,
     stuck_alert: stuckAlert,
     escalation_warning: escalationWarning,
-    escalation_alert: escalationAlert
+    escalation_alert: escalationAlert,
+    escalation_config_issues: escalationConfig
   };
   } finally {
     await lockHandle.release();

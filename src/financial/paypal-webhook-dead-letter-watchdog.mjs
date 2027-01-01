@@ -7,6 +7,8 @@ import {
   readDeadLetterRetryRun,
   readPendingAlertFailure,
   STUCK_ESCALATION_ALERT_NAME,
+  CLEANUP_ALERT_NAME,
+  AUDIT_GAP_ALERT_NAME,
   nonNegativeNumber
 } from './paypal-webhook-dead-letter.mjs';
 import {
@@ -14,6 +16,8 @@ import {
   DEAD_LETTER_RETRY_STALE_MINUTES,
   DEAD_LETTER_RETRY_WATCHDOG_COOLDOWN_MS,
   DEAD_LETTER_ESCALATION_COOLDOWN_MS,
+  DEAD_LETTER_CLEANUP_ALERT_COOLDOWN_MS,
+  DEAD_LETTER_AUDIT_GAP_ALERT_COOLDOWN_MS,
   WATCHDOG_STATE_NAME,
   positiveNumber,
   runDeadLetterAlert,
@@ -42,15 +46,35 @@ export async function checkDeadLetterRetryWatchdog({
     DEAD_LETTER_RETENTION_DAYS
   );
   let cleanup = null;
+  const supportEmail = String(env.FULFILLMENT_SUPPORT_EMAIL || DEFAULT_SUPPORT_EMAIL).trim();
+  const savedCleanupAlert = await readPendingAlertFailure(pool, CLEANUP_ALERT_NAME).catch(() => null);
   let cleanupAlert = {
     attempted: false,
     ok: null,
     reason: 'NOT_NEEDED',
     id: null,
-    to: String(env.FULFILLMENT_SUPPORT_EMAIL || DEFAULT_SUPPORT_EMAIL).trim()
+    to: supportEmail,
+    retrying: false
   };
   try {
     cleanup = await store.cleanup({ retentionDays });
+    if (savedCleanupAlert != null) {
+      // Cleanup works again; clear a saved failure so it does not retry.
+      cleanupAlert = await runDeadLetterAlert({
+        pg: pool,
+        env,
+        fetchImpl,
+        now: at,
+        stateName: CLEANUP_ALERT_NAME,
+        savedState: savedCleanupAlert,
+        needed: false,
+        baseAlert: cleanupAlert,
+        subject: 'ACTION REQUIRED: PayPal webhook dead letter cleanup failed',
+        text: '',
+        idempotencyKey: '',
+        cooldownMs: DEAD_LETTER_CLEANUP_ALERT_COOLDOWN_MS
+      });
+    }
   } catch (error) {
     cleanup = {
       deleted: 0,
@@ -62,7 +86,6 @@ export async function checkDeadLetterRetryWatchdog({
       `FINDING PAYPAL_WEBHOOK_DEAD_LETTER_CLEANUP_FAILED [critical] Dead letter cleanup failed: ` +
       `${error?.message ?? error}\\n`
     );
-    const supportEmail = String(env.FULFILLMENT_SUPPORT_EMAIL || DEFAULT_SUPPORT_EMAIL).trim();
     const text = [
       'PayPal webhook dead letter cleanup failed.',
       `Error: ${error?.message ?? error}`,
@@ -77,22 +100,16 @@ export async function checkDeadLetterRetryWatchdog({
       env,
       fetchImpl,
       now: at,
-      stateName: null,
-      savedState: null,
+      stateName: CLEANUP_ALERT_NAME,
+      savedState: savedCleanupAlert,
       needed: true,
-      baseAlert: {
-        attempted: false,
-        ok: null,
-        reason: 'NOT_NEEDED',
-        id: null,
-        to: supportEmail
-      },
+      baseAlert: { ...cleanupAlert, retrying: savedCleanupAlert?.ok === false },
       subject: 'ACTION REQUIRED: PayPal webhook dead letter cleanup failed',
       text,
       idempotencyKey,
-      cooldownMs: 0,
-      persistOnSuccess: null,
-      persistFailure: false,
+      cooldownMs: DEAD_LETTER_CLEANUP_ALERT_COOLDOWN_MS,
+      persistOnSuccess: { last_alert_at: at.toISOString() },
+      persistFailure: true,
       notSentFinding: 'PAYPAL_WEBHOOK_DEAD_LETTER_CLEANUP_ALERT_NOT_SENT',
       notSentMessage: 'Support was not emailed about the failed cleanup'
     });
@@ -118,49 +135,41 @@ export async function checkDeadLetterRetryWatchdog({
   } catch (error) {
     auditGaps = [];
   }
-  let auditGapAlert = {
-    attempted: false,
-    ok: null,
-    reason: 'NOT_NEEDED',
-    id: null,
-    to: String(env.FULFILLMENT_SUPPORT_EMAIL || DEFAULT_SUPPORT_EMAIL).trim()
-  };
-  if (auditGaps.length > 0) {
-    const supportEmail = String(env.FULFILLMENT_SUPPORT_EMAIL || DEFAULT_SUPPORT_EMAIL).trim();
-    const text = [
-      'Resolved PayPal webhook dead letters are missing replay audit rows.',
-      `Missing audit for: ${auditGaps.join(', ')}`,
-      'Run: npm run webhooks:retry-dead-letters'
-    ].join('\\n\\n');
-    const idempotencyKey = crypto
-      .createHash('sha256')
-      .update(JSON.stringify(['audit-gap', auditGaps]))
-      .digest('hex');
-    auditGapAlert = await runDeadLetterAlert({
-      pg: pool,
-      env,
-      fetchImpl,
-      now: at,
-      stateName: null,
-      savedState: null,
-      needed: true,
-      baseAlert: {
-        attempted: false,
-        ok: null,
-        reason: 'NOT_NEEDED',
-        id: null,
-        to: supportEmail
-      },
-      subject: 'ACTION REQUIRED: PayPal webhook dead letter replay audit gap',
-      text,
-      idempotencyKey,
-      cooldownMs: 0,
-      persistOnSuccess: null,
-      persistFailure: false,
-      notSentFinding: 'PAYPAL_WEBHOOK_DEAD_LETTER_AUDIT_GAP_ALERT_NOT_SENT',
-      notSentMessage: 'Support was not emailed about the missing replay audit rows'
-    });
-  }
+  const savedAuditGapAlert = await readPendingAlertFailure(pool, AUDIT_GAP_ALERT_NAME).catch(() => null);
+  const auditGapText = [
+    'Resolved PayPal webhook dead letters are missing replay audit rows.',
+    `Missing audit for: ${auditGaps.join(', ')}`,
+    'Run: npm run webhooks:retry-dead-letters'
+  ].join('\\n\\n');
+  const auditGapKey = crypto
+    .createHash('sha256')
+    .update(JSON.stringify(['audit-gap', auditGaps]))
+    .digest('hex');
+  const auditGapAlert = await runDeadLetterAlert({
+    pg: pool,
+    env,
+    fetchImpl,
+    now: at,
+    stateName: AUDIT_GAP_ALERT_NAME,
+    savedState: savedAuditGapAlert,
+    needed: auditGaps.length > 0,
+    baseAlert: {
+      attempted: false,
+      ok: null,
+      reason: 'NOT_NEEDED',
+      id: null,
+      to: supportEmail,
+      retrying: savedAuditGapAlert?.ok === false
+    },
+    subject: 'ACTION REQUIRED: PayPal webhook dead letter replay audit gap',
+    text: auditGapText,
+    idempotencyKey: auditGapKey,
+    cooldownMs: DEAD_LETTER_AUDIT_GAP_ALERT_COOLDOWN_MS,
+    persistOnSuccess: { last_alert_at: at.toISOString() },
+    persistFailure: true,
+    notSentFinding: 'PAYPAL_WEBHOOK_DEAD_LETTER_AUDIT_GAP_ALERT_NOT_SENT',
+    notSentMessage: 'Support was not emailed about the missing replay audit rows'
+  });
 
   const {
     warning: escalationWarning,
@@ -191,7 +200,6 @@ export async function checkDeadLetterRetryWatchdog({
   };
   if (!stale) return base;
 
-  const supportEmail = String(env.FULFILLMENT_SUPPORT_EMAIL || DEFAULT_SUPPORT_EMAIL).trim();
   const cooldownMs = nonNegativeNumber(
     env.PAYPAL_WEBHOOK_DEAD_LETTER_RETRY_WATCHDOG_COOLDOWN_MS,
     DEAD_LETTER_RETRY_WATCHDOG_COOLDOWN_MS

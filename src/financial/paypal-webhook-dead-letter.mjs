@@ -268,6 +268,32 @@ export function postgresWebhookDeadLetterStore(pg) {
       };
     },
 
+    /**
+     * Real stuck count and the oldest rows for the stuck alert, so a large
+     * backlog is not hidden by a row cap.
+     */
+    async stuckAlertSummary({ limit = 5 } = {}) {
+      const max = Number.isFinite(Number(limit)) && Number(limit) > 0 ? Math.floor(Number(limit)) : 5;
+      const result = await pg.query(
+        `SELECT COUNT(*) OVER()::int AS stuck_total,
+                dead_letter_key,
+                COALESCE(stuck_reason, failure_reason, 'STUCK') AS stuck_reason
+           FROM paypal_webhook_dead_letters
+          WHERE status = 'STUCK'
+          ORDER BY stuck_at ASC NULLS FIRST, created_at ASC, dead_letter_key ASC
+          LIMIT $1`,
+        [max]
+      );
+      const rows = result?.rows ?? [];
+      return {
+        count: Number(rows[0]?.stuck_total ?? 0),
+        rows: rows.map((row) => ({
+          dead_letter_key: row.dead_letter_key,
+          stuck_reason: row.stuck_reason
+        }))
+      };
+    },
+
     async listStuck({ limit = 50 } = {}) {
       const max = Number.isFinite(Number(limit)) && Number(limit) > 0 ? Math.floor(Number(limit)) : 50;
       const result = await pg.query(
@@ -490,6 +516,8 @@ export async function recordDeadLetterRetryRun(pg, summary = {}) {
 }
 
 export const STUCK_ALERT_NAME = 'paypal_webhook_dead_letter_stuck_alert';
+export const CLEANUP_ALERT_NAME = 'paypal_webhook_dead_letter_cleanup_alert';
+export const AUDIT_GAP_ALERT_NAME = 'paypal_webhook_dead_letter_audit_gap_alert';
 export const STUCK_ESCALATION_ALERT_NAME = 'paypal_webhook_dead_letter_stuck_escalation_alert';
 export const STUCK_ESCALATION_WARNING_ALERT_NAME = 'paypal_webhook_dead_letter_stuck_escalation_warning';
 

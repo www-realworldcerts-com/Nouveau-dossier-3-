@@ -1134,6 +1134,7 @@ test('the watchdog runs cleanup and payload redaction with the retention limit',
 
 test('the watchdog reports a failed cleanup, emails support, and marks cleanup_failed', async () => {
   const now = new Date();
+  await db.query("DELETE FROM silent_failure_baseline WHERE name = 'paypal_webhook_dead_letter_cleanup_alert'");
   await recordDeadLetterRetryRun(db, now);
   const failingClient = {
     query: async (text, params = []) => {
@@ -1163,6 +1164,54 @@ test('the watchdog reports a failed cleanup, emails support, and marks cleanup_f
   assert.equal(report.cleanup_alert?.attempted, true, 'a failed cleanup emails support');
   assert.equal(report.cleanup_alert?.ok, true, 'the cleanup alert email is sent');
   assert.equal(requests.length, 1, 'one support email is sent');
+  const second = await checkDeadLetterRetryWatchdog({
+    env: { ...env, PAYPAL_WEBHOOK_DEAD_LETTER_RETENTION_DAYS: '30' },
+    client: failingClient,
+    now: new Date(now.getTime() + 5 * 60000),
+    fetchImpl
+  });
+  assert.equal(second.cleanup_alert?.reason, 'THROTTLED', 'a sent cleanup alert waits for the cooldown');
+  assert.equal(requests.length, 1, 'no second cleanup email during the cooldown');
+  await db.query("DELETE FROM silent_failure_baseline WHERE name = 'paypal_webhook_dead_letter_retry'");
+  await db.query("DELETE FROM silent_failure_baseline WHERE name = 'paypal_webhook_dead_letter_cleanup_alert'");
+});
+
+test('a failed cleanup alert send is saved and retried on the next run', async () => {
+  const now = new Date();
+  await db.query("DELETE FROM silent_failure_baseline WHERE name = 'paypal_webhook_dead_letter_cleanup_alert'");
+  await recordDeadLetterRetryRun(db, now);
+  const failingClient = {
+    query: async (text, params = []) => {
+      if (/paypal_webhook_dead_letters/i.test(text) && (/\bDELETE\b/i.test(text) || /\bpayload\b/i.test(text))) {
+        throw new Error('cleanup boom');
+      }
+      return db.query(text, params);
+    }
+  };
+  const first = capturingFetch(500);
+  const firstReport = await checkDeadLetterRetryWatchdog({
+    env: { ...env, PAYPAL_WEBHOOK_DEAD_LETTER_RETENTION_DAYS: '30' },
+    client: failingClient,
+    now,
+    fetchImpl: first.fetchImpl
+  });
+  assert.equal(firstReport.cleanup_alert?.attempted, true);
+  assert.equal(firstReport.cleanup_alert?.ok, false);
+  const saved = await db.query(
+    "SELECT value FROM silent_failure_baseline WHERE name = 'paypal_webhook_dead_letter_cleanup_alert'"
+  );
+  const savedValue = typeof saved.rows[0]?.value === 'string' ? JSON.parse(saved.rows[0].value) : saved.rows[0]?.value;
+  assert.equal(savedValue?.ok, false, 'a failed cleanup alert send is saved');
+  const second = capturingFetch(200);
+  const secondReport = await checkDeadLetterRetryWatchdog({
+    env: { ...env, PAYPAL_WEBHOOK_DEAD_LETTER_RETENTION_DAYS: '30' },
+    client: failingClient,
+    now: new Date(now.getTime() + 5 * 60000),
+    fetchImpl: second.fetchImpl
+  });
+  assert.equal(secondReport.cleanup_alert?.attempted, true, 'the saved failure is retried on the next run');
+  assert.equal(secondReport.cleanup_alert?.ok, true);
+  assert.equal(secondReport.cleanup_alert?.retrying, true);
   await db.query("DELETE FROM silent_failure_baseline WHERE name = 'paypal_webhook_dead_letter_retry'");
   await db.query("DELETE FROM silent_failure_baseline WHERE name = 'paypal_webhook_dead_letter_cleanup_alert'");
 });
@@ -1990,7 +2039,7 @@ test('redactWebhookPayload strips buyer details, secrets and other personal data
 test('watchdog alerts support when a resolved dead letter has no replay audit', async () => {
   const now = new Date();
   await db.query('DELETE FROM paypal_webhook_dead_letters');
-  await db.query("DELETE FROM silent_failure_baseline WHERE name = 'paypal_webhook_dead_letter_retry'");
+  await db.query("DELETE FROM silent_failure_baseline WHERE name IN ('paypal_webhook_dead_letter_retry','paypal_webhook_dead_letter_audit_gap_alert')");
   await db.query(
     `INSERT INTO paypal_webhook_dead_letters
        (dead_letter_key, event_id, event_type, payload, failure_reason, attempts, status, resolved_outcome, resolved_at)
@@ -2014,7 +2063,48 @@ test('watchdog alerts support when a resolved dead letter has no replay audit', 
   assert.equal(report.audit_gap_alert?.attempted, true);
   assert.equal(report.audit_gap_alert?.ok, true);
   assert.equal(requests.length, 1);
+  const second = await checkDeadLetterRetryWatchdog({
+    env,
+    client: db,
+    now: new Date(now.getTime() + 5 * 60000),
+    fetchImpl
+  });
+  assert.equal(second.audit_gap_alert?.reason, 'THROTTLED', 'a sent audit gap alert waits for the cooldown');
+  assert.equal(requests.length, 1, 'no second audit gap email during the cooldown');
   await db.query('DELETE FROM paypal_webhook_dead_letters WHERE dead_letter_key = $1', ['refund:AUDIT-GAP-1']);
+  await db.query("DELETE FROM silent_failure_baseline WHERE name IN ('paypal_webhook_dead_letter_audit_gap_alert')");
+});
+
+test('a failed audit gap alert send is saved and retried on the next run', async () => {
+  const now = new Date();
+  await db.query('DELETE FROM paypal_webhook_dead_letters');
+  await db.query("DELETE FROM silent_failure_baseline WHERE name IN ('paypal_webhook_dead_letter_retry','paypal_webhook_dead_letter_audit_gap_alert')");
+  await db.query(
+    `INSERT INTO paypal_webhook_dead_letters
+       (dead_letter_key, event_id, event_type, payload, failure_reason, attempts, status, resolved_outcome, resolved_at)
+     VALUES ('refund:AUDIT-GAP-FAIL-1', 'WH-GAP-FAIL', 'PAYMENT.CAPTURE.REFUNDED', '{}'::jsonb, 'REVOKED', 1, 'RESOLVED', 'REVOKED', now())`
+  );
+  const first = capturingFetch(500);
+  const firstReport = await checkDeadLetterRetryWatchdog({ env, client: db, now, fetchImpl: first.fetchImpl });
+  assert.equal(firstReport.audit_gap_alert?.attempted, true);
+  assert.equal(firstReport.audit_gap_alert?.ok, false);
+  const saved = await db.query(
+    "SELECT value FROM silent_failure_baseline WHERE name = 'paypal_webhook_dead_letter_audit_gap_alert'"
+  );
+  const savedValue = typeof saved.rows[0]?.value === 'string' ? JSON.parse(saved.rows[0].value) : saved.rows[0]?.value;
+  assert.equal(savedValue?.ok, false, 'a failed audit gap alert send is saved');
+  const second = capturingFetch(200);
+  const secondReport = await checkDeadLetterRetryWatchdog({
+    env,
+    client: db,
+    now: new Date(now.getTime() + 5 * 60000),
+    fetchImpl: second.fetchImpl
+  });
+  assert.equal(secondReport.audit_gap_alert?.attempted, true, 'the saved failure is retried on the next run');
+  assert.equal(secondReport.audit_gap_alert?.ok, true);
+  assert.equal(secondReport.audit_gap_alert?.retrying, true);
+  await db.query('DELETE FROM paypal_webhook_dead_letters');
+  await db.query("DELETE FROM silent_failure_baseline WHERE name IN ('paypal_webhook_dead_letter_audit_gap_alert')");
 });
 
 test('watchdog reports no audit gaps when every resolved row has a replay', async () => {

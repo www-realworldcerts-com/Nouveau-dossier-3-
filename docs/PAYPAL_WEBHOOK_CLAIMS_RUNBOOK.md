@@ -67,6 +67,9 @@ SELECT metric, label, value FROM paypal_webhook_metrics ORDER BY metric, label;
 - `FINDING PAYPAL_WEBHOOK_DEAD_LETTER_WRITE_FAILED [critical]`: the failed
   revocation could not be saved to the dead letter queue. A repeat webhook can
   still act.
+- `FINDING PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_CONFIG_INVALID [critical]`:
+  the dead-letter escalation settings are invalid. See the dead letter
+  escalation section.
 
 ## Inspect dedupe rows
 
@@ -174,6 +177,17 @@ Each retry runs through the normal webhook handler, so the claim, dedupe, queue
 write and alert rules are the same as a PayPal replay. A retry that revokes
 access or sends the support alert marks the row `RESOLVED`. A retry that fails
 again keeps the row `PENDING` and increments `attempts`.
+
+A failed retry sets `next_retry_at` so the row waits before the next try. The
+delay doubles with each attempt, from 5 minutes up to 1 hour. A row that waits
+is not listed as due and is not retried early. The report has
+`waiting_on_backoff` (the number of pending rows that wait) and
+`next_retry_at` (the earliest next try among them, or null). The CLI prints a
+`waiting on backoff` line when `waiting_on_backoff` is above 0:
+
+```bash
+npm run webhooks:retry-dead-letters -- --json
+```
 
 A pending row is marked `STUCK` when it reaches the attempts cap (default 10)
 or the age limit (default 24 hours). A stuck row is no longer retried. The
@@ -287,21 +301,42 @@ point. The warning only covers rows still below the SLA.
 24 hours). Set it to 0 to turn off escalation.
 
 Both alerts use the same channel. When
-`PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_WEBHOOK_URL` is set, the alert is a JSON
-POST to that URL. The POST body has `kind` (`warning` or `escalation`),
-`sla_hours`, `threshold_hours`, `escalated_count` or `near_sla_count`,
-`escalated` or `near_sla` (first 5 rows), `omitted_count`, `total_stuck`, and
-`list_command`. When no webhook URL is set, the alert is an email sent through
-Resend to `PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_EMAIL`, then
-`FULFILLMENT_SUPPORT_EMAIL`, then the default support address.
+`PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_WEBHOOK_URL` is set and is a valid
+http(s) URL, the alert is a JSON POST to that URL. The POST body has `kind`
+(`warning` or `escalation`), `sla_hours`, `threshold_hours`, `escalated_count`
+or `near_sla_count`, `escalated` or `near_sla` (up to 5 rows), `omitted_count`,
+`total_stuck`, and `list_command`. When no webhook URL is set, the alert is an
+email sent through Resend to `PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_EMAIL`,
+then `FULFILLMENT_SUPPORT_EMAIL`, then the default support address. A blank
+value skips to the next address.
 
-The email and webhook list only a count and the first 5 stuck keys so a large
-backlog does not make a huge payload. The alert names the CLI for the full
-list:
+Each alert reads the real stuck count and the oldest rows from the database.
+It does not use the 50-row cap of the retry list. So a backlog of more than 50
+stuck rows cannot hide rows from the warning or the escalation. The warning
+still counts near-SLA rows when older rows are already past the SLA.
+
+The email and webhook list only a count and the oldest 5 keys so a large
+backlog does not make a huge payload. `omitted_count` is the count minus the
+rows listed. `total_stuck` is all stuck rows, including those past the SLA.
+The alert names the CLI for the full list:
 
 ```bash
 npm run webhooks:retry-dead-letters -- --json
 ```
+
+The retry job and the watchdog check the escalation settings on every run. A
+bad setting prints `FINDING
+PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_CONFIG_INVALID [critical]`, the audit
+raises the same finding, and the run report has an `escalation_config_issues`
+list. Each issue has a `key` and a `message`:
+
+- `webhook_url`: `PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_WEBHOOK_URL` is set
+  but is not a valid http(s) URL. The alert falls back to email.
+- `warning_hours`: `PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_WARNING_HOURS` is at
+  or above the SLA. The near-SLA warning does not fire until the value is
+  below the SLA.
+
+Fix the value, then run the watchdog or the retry command to check again.
 
 A successful send starts a 24-hour cooldown for that alert. A failed email or
 webhook send starts no cooldown and is saved in `silent_failure_baseline`. The

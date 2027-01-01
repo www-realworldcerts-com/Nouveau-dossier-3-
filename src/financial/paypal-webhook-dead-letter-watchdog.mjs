@@ -18,7 +18,7 @@ import {
   positiveNumber,
   nonNegativeNumber,
   runDeadLetterAlert,
-  escalateStuckDeadLetters
+  runStuckDeadLetterNotices
 } from './paypal-webhook-retry.mjs';
 
 export async function checkDeadLetterRetryWatchdog({
@@ -164,7 +164,7 @@ export async function checkDeadLetterRetryWatchdog({
   }
 
   const stuckRows = await store.listStuck().catch(() => []);
-  const escalationAlert = await escalateStuckDeadLetters({
+  const { warning: escalationWarning, escalation: escalationAlert } = await runStuckDeadLetterNotices({
     pg: pool,
     env,
     fetchImpl,
@@ -183,6 +183,7 @@ export async function checkDeadLetterRetryWatchdog({
     cleanup_alert: cleanupAlert,
     audit_gaps: auditGaps,
     audit_gap_alert: auditGapAlert,
+    escalation_warning: escalationWarning,
     escalation_alert: escalationAlert,
     alert: null
   };

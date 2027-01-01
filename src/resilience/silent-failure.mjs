@@ -811,6 +811,19 @@ export const FINDING_CATALOG = {
         owner_action: 'Revoke or restore the listed orders by hand, then run `npm run webhooks:retry-dead-letters -- --resolve <dead_letter_key>` (or `--requeue`).',
         sla_hours: 4
     },
+    PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_NOT_SENT: {
+        domain: 'revenue',
+        severity: 'critical',
+        title: 'PayPal webhook dead letter escalation was not delivered',
+        impact: 'Stuck PayPal webhook dead letters passed the escalation SLA or came close to it, but the on-call email or webhook send failed and is saved for retry. The stuck rows stay hidden from on-call until a retry or watchdog run delivers the alert.',
+        containment: 'Do not wait for the alert. List the stuck rows with `npm run webhooks:retry-dead-letters -- --json` and repair them by hand if needed.',
+        obligation: 'Restore the alert channel and confirm on-call received the stuck-row alert.',
+        remedy: 'Check PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_WEBHOOK_URL or the support email settings, fix the transport, then run `npm run webhooks:retry-dead-letters:watchdog` or wait for the next retry run to resend the alert.',
+        mitigation: 'A failed escalation or warning send is saved in silent_failure_baseline and the next retry or watchdog run retries it before the cooldown applies.',
+        verification: 'The next retry or watchdog run sends the alert, the saved failure is replaced by a last_alert_at time, and the next audit reports no PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_NOT_SENT finding.',
+        owner_action: 'Fix the on-call alert transport, run `npm run webhooks:retry-dead-letters:watchdog`, and confirm the alert was delivered.',
+        sla_hours: 4
+    },
     PAYPAL_WEBHOOK_DEAD_LETTER_UNAVAILABLE: {
         domain: 'revenue',
         severity: 'high',
@@ -2676,6 +2689,12 @@ export function detectSilentFailures({
     if (deadLetterData && deadLetterData.available === false) {
         add('PAYPAL_WEBHOOK_DEAD_LETTER_UNAVAILABLE', `The PayPal webhook dead letter count is unavailable${deadLetterData.error ? `: ${deadLetterData.error}` : '.'}`, { ...deadLetterData });
     } else if (deadLetterData) {
+        const failedAlertStates = Array.isArray(deadLetterInput?.escalation_alert_failed_states)
+            ? deadLetterInput.escalation_alert_failed_states
+            : [];
+        if (failedAlertStates.length > 0) {
+            add('PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_NOT_SENT', 'The last PayPal webhook dead-letter escalation or near-SLA warning send failed, so on-call may not know about the stuck rows. The next retry or watchdog run tries again.', { failed_states: failedAlertStates });
+        }
         if (deadLetterData.stuck > 0) {
             add('PAYPAL_WEBHOOK_DEAD_LETTER_STUCK', `${deadLetterData.stuck} PayPal webhook revocation(s) reached the retry limit and are stuck in paypal_webhook_dead_letters.`, { ...deadLetterData });
         }

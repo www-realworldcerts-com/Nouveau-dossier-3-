@@ -389,6 +389,7 @@ export async function recordDeadLetterRetryRun(pg, summary = {}) {
 
 export const STUCK_ALERT_NAME = 'paypal_webhook_dead_letter_stuck_alert';
 export const STUCK_ESCALATION_ALERT_NAME = 'paypal_webhook_dead_letter_stuck_escalation_alert';
+export const STUCK_ESCALATION_WARNING_ALERT_NAME = 'paypal_webhook_dead_letter_stuck_escalation_warning';
 
 /** Read a saved pending alert failure, if the last email did not go out. */
 export async function readPendingAlertFailure(pg, name) {
@@ -454,10 +455,17 @@ export async function pendingPaypalWebhookDeadLetterCount(env = process.env) {
         const pg = await getPostgresClient(env);
         if (!pg) return { available: false, pending: null, stuck: null, last_retry_at: null, oldest_age_hours: null, last_run_resolved: null, last_run_stuck: null, last_run_pending: null, error: null };
         const store = postgresWebhookDeadLetterStore(pg);
-        const [{ pending, stuck, oldestPending }, lastRun] = await Promise.all([
+        const [{ pending, stuck, oldestPending }, lastRun, alertRows] = await Promise.all([
             store.counts(),
-            readDeadLetterRetryRun(pg)
+            readDeadLetterRetryRun(pg),
+            pg.query(
+                'SELECT name, value FROM silent_failure_baseline WHERE name = ANY($1::text[])',
+                [[STUCK_ESCALATION_ALERT_NAME, STUCK_ESCALATION_WARNING_ALERT_NAME]]
+            )
         ]);
+        const failedAlertStates = (alertRows?.rows ?? [])
+            .filter((row) => row?.value && typeof row.value === 'object' && row.value.ok === false)
+            .map((row) => row.name);
         const oldestAgeHours = deadLetterAgeHours(oldestPending?.created_at, Date.now());
         return {
             available: true,
@@ -468,6 +476,7 @@ export async function pendingPaypalWebhookDeadLetterCount(env = process.env) {
             last_run_resolved: lastRun?.resolved ?? null,
             last_run_stuck: lastRun?.stuck ?? null,
             last_run_pending: lastRun?.pending ?? null,
+            escalation_alert_failed_states: failedAlertStates,
             error: null
         };
     } catch (error) {

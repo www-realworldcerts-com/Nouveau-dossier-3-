@@ -65,6 +65,10 @@ async function main() {
   if (report.cleanup?.error || (report.cleanup_alert?.attempted && report.cleanup_alert?.ok !== true)) {
     process.exitCode = 1;
   }
+  // The escalation finding is already written by the alert code on failure.
+  if (report.escalation_alert?.attempted && report.escalation_alert.ok !== true) {
+    process.exitCode = 1;
+  }
   await closePostgresClients();
 }
 

@@ -271,6 +271,51 @@ count check. Set `PAYPAL_WEBHOOK_DEAD_LETTER_ALERT_AGE_HOURS` to 0 to turn off
 the age check. Set `PAYPAL_WEBHOOK_DEAD_LETTER_ALERT_COOLDOWN_MS` to 0 to turn
 off the cooldown.
 
+## Dead letter escalation and near-SLA warning
+
+The retry job and the watchdog also alert on-call about stuck rows. There are
+two alerts:
+
+- The **near-SLA warning** fires when a stuck row is at least 75% of the way to
+the escalation SLA, so on-call has time to act before the limit. With the
+default 24-hour SLA, the warning fires at 18 hours. Set
+`PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_WARNING_HOURS` to change the warning
+point. The warning only covers rows still below the SLA.
+- The **escalation** fires when a stuck row is at or past the SLA, measured from
+`stuck_at` (or `created_at` when `stuck_at` is empty). Set
+`PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_AGE_HOURS` to change the SLA (default
+24 hours). Set it to 0 to turn off escalation.
+
+Both alerts use the same channel. When
+`PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_WEBHOOK_URL` is set, the alert is a JSON
+POST to that URL. The POST body has `kind` (`warning` or `escalation`),
+`sla_hours`, `threshold_hours`, `escalated_count` or `near_sla_count`,
+`escalated` or `near_sla` (first 5 rows), `omitted_count`, `total_stuck`, and
+`list_command`. When no webhook URL is set, the alert is an email sent through
+Resend to `PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_EMAIL`, then
+`FULFILLMENT_SUPPORT_EMAIL`, then the default support address.
+
+The email and webhook list only a count and the first 5 stuck keys so a large
+backlog does not make a huge payload. The alert names the CLI for the full
+list:
+
+```bash
+npm run webhooks:retry-dead-letters -- --json
+```
+
+A successful send starts a 24-hour cooldown for that alert. A failed email or
+webhook send starts no cooldown and is saved in `silent_failure_baseline`. The
+next retry or watchdog run tries the failed send again before the cooldown
+applies. On failure the process prints `FINDING
+PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_NOT_SENT` (or
+`PAYPAL_WEBHOOK_DEAD_LETTER_NEAR_SLA_NOT_SENT` for the warning), the audit
+raises `PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_NOT_SENT` as its own finding,
+and the CLI exits 1. The run report has `escalation_warning` and
+`escalation_alert` objects with `attempted`, `ok`, `reason`, `to`, and
+`retrying` (true while a saved failure is retried). To retry a failed send by
+hand, run `npm run webhooks:retry-dead-letters:watchdog` or
+`npm run webhooks:retry-dead-letters`.
+
 ## Scheduled reconciliation fallback
 
 Run the reconciliation job to find refunded or disputed orders that still have

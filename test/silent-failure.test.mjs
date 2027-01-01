@@ -1127,6 +1127,36 @@ test('stuck PayPal webhook dead letters raise their own critical finding', () =>
     assert.deepEqual(evidence.webhook_dead_letters, deadLetters);
 });
 
+test('a failed escalation or near-SLA send raises its own finding', () => {
+    const last_retry_at = new Date(NOW.getTime() - 60000).toISOString();
+    const deadLetters = {
+        available: true,
+        pending: 1,
+        stuck: 1,
+        last_retry_at,
+        oldest_age_hours: null,
+        error: null,
+        escalation_alert_failed_states: [
+            'paypal_webhook_dead_letter_stuck_escalation_alert',
+            'paypal_webhook_dead_letter_stuck_escalation_warning'
+        ]
+    };
+    const { findings } = detectSilentFailures({
+        now: NOW,
+        ...cleanOptions({ deadLetters })
+    });
+    const failed = findings.find(item => item.code === 'PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_NOT_SENT');
+    assert.ok(failed, 'a failed escalation send gets its own finding');
+    assert.equal(failed.severity, 'critical');
+    assert.deepEqual(failed.evidence.failed_states, deadLetters.escalation_alert_failed_states);
+    assert.ok(findings.some(item => item.code === 'PAYPAL_WEBHOOK_DEAD_LETTER_STUCK'), 'the stuck rows are still reported');
+    const saved = detectSilentFailures({
+        now: NOW,
+        ...cleanOptions({ deadLetters: { ...deadLetters, escalation_alert_failed_states: [] } })
+    });
+    assert.equal(saved.findings.some(item => item.code === 'PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_NOT_SENT'), false, 'no saved failure means no finding');
+});
+
 test('pending dead letters with an old or missing retry run raise a stale-retry finding', () => {
     const stale = (deadLetters, env = {}) => detectSilentFailures({
         now: NOW,

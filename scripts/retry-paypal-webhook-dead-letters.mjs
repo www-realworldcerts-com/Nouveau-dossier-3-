@@ -172,6 +172,18 @@ async function main() {
         `(${report.stuck_alert.conditions.join(', ')})`
       );
     }
+    if (report.escalation_warning?.attempted) {
+      console.log(
+        `  escalation warning: ${report.escalation_warning.ok ? 'sent' : 'failed'} to ${report.escalation_warning.to}` +
+        `${report.escalation_warning.retrying ? ' (retry)' : ''}`
+      );
+    }
+    if (report.escalation_alert?.attempted) {
+      console.log(
+        `  escalation alert: ${report.escalation_alert.ok ? 'sent' : 'failed'} to ${report.escalation_alert.to}` +
+        `${report.escalation_alert.retrying ? ' (retry)' : ''}`
+      );
+    }
     for (const item of report.resolved) {
       console.log(`    RESOLVED ${item.dead_letter_key} (${item.reason})`);
     }
@@ -196,6 +208,10 @@ async function main() {
       'PayPal webhook revocation(s) reached the retry limit and need manual repair: ' +
       'run this command with --resolve <key> or --requeue <key>.\n'
     );
+    process.exitCode = 1;
+  }
+  // The escalation finding is already written by the alert code on failure.
+  if (report.escalation_alert?.attempted && report.escalation_alert.ok !== true) {
     process.exitCode = 1;
   }
 }

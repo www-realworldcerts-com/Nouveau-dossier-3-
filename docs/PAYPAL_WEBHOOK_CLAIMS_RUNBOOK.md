@@ -194,6 +194,11 @@ or the age limit (default 24 hours). A stuck row is no longer retried. The
 audit and `/health` count it separately from pending rows, the audit raises
 `PAYPAL_WEBHOOK_DEAD_LETTER_STUCK`, and the retry command prints the same
 finding and exits 1.
+
+The `/health` endpoint also reports `waiting_on_backoff` and
+`next_retry_at` for pending dead letters, so operators can see how many rows
+wait on backoff and when the earliest next try is, without running the retry
+command.
 Set `PAYPAL_WEBHOOK_DEAD_LETTER_MAX_ATTEMPTS` or
 `PAYPAL_WEBHOOK_DEAD_LETTER_MAX_AGE_HOURS` to change the limits.
 
@@ -215,6 +220,10 @@ Each scheduled watchdog run cleans the dead-letter table, even when no retry
 command runs. If cleanup fails, the watchdog emails support and exits
 non-zero. A sent cleanup alert waits 24 hours before it sends again, and a
 failed send is saved for retry. The next section has the details.
+
+The watchdog report also includes `waiting_on_backoff` and `next_retry_at`
+for pending rows that wait on backoff, so operators can tell a row that is
+waiting from a broken retry job.
 
 After a manual repair, clear a stuck row with the owner command:
 
@@ -372,6 +381,9 @@ list. Each issue has a `key` and a `message`:
 - `warning_hours`: `PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_WARNING_HOURS` is at
   or above the SLA. The near-SLA warning does not fire until the value is
   below the SLA.
+- `alert_email`: `PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_EMAIL` or
+  `FULFILLMENT_SUPPORT_EMAIL` is set but is not a valid email address. The
+  alert falls back to the next address or the default support address.
 
 Fix the value, then run the watchdog or the retry command to check again.
 

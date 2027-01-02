@@ -54,14 +54,10 @@ export function escalationConfigIssues(env = process.env) {
   if (slaHours > 0 && warningHours > 0 && warningHours >= slaHours) {
     issues.push({ key: 'warning_hours', message: `PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_WARNING_HOURS (${warningHours}) must be below PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_AGE_HOURS (${slaHours}).` });
   }
-  const escalationEmailSet = String(env.PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_EMAIL || '').trim();
-  const supportEmailSet = String(env.FULFILLMENT_SUPPORT_EMAIL || '').trim();
-  if (!escalationEmailSet && !supportEmailSet) {
-    issues.push({ key: 'alert_address', message: 'No alert address is configured: set PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_EMAIL or FULFILLMENT_SUPPORT_EMAIL (otherwise the hard-coded default is used).' });
-  }
-  for (const [key, value] of [['PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_EMAIL', escalationEmailSet], ['FULFILLMENT_SUPPORT_EMAIL', supportEmailSet]]) {
+  for (const name of ['PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_EMAIL', 'FULFILLMENT_SUPPORT_EMAIL']) {
+    const value = String(env[name] || '').trim();
     if (value && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value)) {
-      issues.push({ key: 'alert_address', message: `${key} is not a valid email address.` });
+      issues.push({ key: 'alert_email', message: `${name} is not a valid email address.` });
     }
   }
   return issues;

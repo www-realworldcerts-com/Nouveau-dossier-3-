@@ -83,6 +83,86 @@ test('an older deployment without money readiness is unreported, not unready', a
     assert.equal(gate.money.can_take_paid_order, false);
 });
 
+test('webhook metric totals are read from the same response', async (t) => {
+    const url = await withGate({
+        config: { checkout_attempts: { blocks_checkout: false } },
+        paypal_webhook_metrics: {
+            available: true,
+            claim: { claimed: 3, deduped: 1 },
+            revoke: { REVOKED: 3 },
+            revoke_failed: { QUEUE_WRITE_FAILED: 2 },
+            alert: { sent: 1, failed: 4 },
+            save_outcome: { saved: 3 }
+        }
+    }, t);
+    const gate = await probeCheckoutGate(url);
+    assert.equal(gate.webhookMetrics.reported, true);
+    assert.deepEqual(gate.webhookMetrics.revoke_failed, { QUEUE_WRITE_FAILED: 2 });
+    assert.equal(gate.webhookMetrics.alert_failed, 4);
+
+    const missing = await probeCheckoutGate(await withGate({ config: { checkout_attempts: { blocks_checkout: false } } }, t));
+    assert.equal(missing.webhookMetrics.reported, false);
+    assert.equal(missing.webhookMetrics.alert_failed, 0);
+
+    const unavailable = await probeCheckoutGate(await withGate({
+        config: { checkout_attempts: { blocks_checkout: false } },
+        paypal_webhook_metrics: { available: false, error: 'no table' }
+    }, t));
+    assert.equal(unavailable.webhookMetrics.reported, false);
+    assert.deepEqual(unavailable.webhookMetrics.revoke_failed, {});
+});
+
+test('the dead-letter counts are null only when they are unknown', async (t) => {
+    const gate = async (payload) => probeCheckoutGate(await withGate({
+        config: { checkout_attempts: { blocks_checkout: false } },
+        ...payload
+    }, t));
+
+    assert.deepEqual(
+        (await gate({ paypal_webhook_dead_letters: 0 })).deadLetters,
+        { available: true, pending: 0, stuck: 0, last_retry_at: null, oldest_age_hours: null, error: null }
+    );
+    assert.deepEqual(
+        (await gate({
+            paypal_webhook_dead_letters: {
+                available: true,
+                pending: 4,
+                stuck: 1,
+                last_retry_at: '2026-12-30T10:00:00.000Z'
+            }
+        })).deadLetters,
+        { available: true, pending: 4, stuck: 1, last_retry_at: '2026-12-30T10:00:00.000Z', oldest_age_hours: null, error: null }
+    );
+    assert.equal((await gate({ paypal_webhook_dead_letters: { available: false, error: 'no table' } })).deadLetters, null);
+    assert.equal((await gate({})).deadLetters, null);
+});
+
+test('the dead-letter probe keeps saved alert failure states', async (t) => {
+    const gate = await probeCheckoutGate(await withGate({
+        config: { checkout_attempts: { blocks_checkout: false } },
+        paypal_webhook_dead_letters: {
+            available: true,
+            pending: 1,
+            stuck: 1,
+            stuck_alert_failed_states: ['paypal_webhook_dead_letter_stuck_alert'],
+            backlog_alert_failed_states: ['paypal_webhook_dead_letter_backlog_alert'],
+            cleanup_alert_failed_states: ['paypal_webhook_dead_letter_cleanup_alert'],
+            audit_gap_alert_failed_states: ['paypal_webhook_dead_letter_audit_gap_alert']
+        }
+    }, t));
+    assert.deepEqual(gate.deadLetters.stuck_alert_failed_states, ['paypal_webhook_dead_letter_stuck_alert']);
+    assert.deepEqual(gate.deadLetters.backlog_alert_failed_states, ['paypal_webhook_dead_letter_backlog_alert']);
+    assert.deepEqual(gate.deadLetters.cleanup_alert_failed_states, ['paypal_webhook_dead_letter_cleanup_alert']);
+    assert.deepEqual(gate.deadLetters.audit_gap_alert_failed_states, ['paypal_webhook_dead_letter_audit_gap_alert']);
+});
+
+test('a failed fetch leaves the dead-letter count unknown', async () => {
+    const gate = await probeCheckoutGate('https://checkout.example/health', {
+        fetchImpl: async () => { throw new Error('getaddrinfo ENOTFOUND'); }
+    });
+    assert.equal(gate.deadLetters, null);
+});
+
 test('a response without a gate verdict is unreported, never open', async (t) => {
     const staticPage = await withGate({ status: 'ok' }, t);
     const gate = await probeCheckoutGate(staticPage);

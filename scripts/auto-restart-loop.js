@@ -17,7 +17,7 @@ import { runFulfillmentDrain, runTickAudit } from '../src/swarm/tick-audit.mjs';
  */
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const ROOT_DIR = path.resolve(__dirname, '..');
+const ROOT_DIR = path.resolve(process.env.SWARM_LOOP_ROOT || path.join(__dirname, '..'));
 const TICK_SCRIPT = path.join(ROOT_DIR, 'scripts', 'swarm-tick.mjs');
 const LOCK_FILE = path.join(ROOT_DIR, 'data', 'swarm-loop.lock');
 

@@ -59,12 +59,22 @@ export async function getPostgresClient(env = process.env) {
   return pending;
 }
 
+/**
+ * True when the client hands out connections (a pool), not a single
+ * connection. A `pg` PoolClient also has `connect()`, so asking for a
+ * connection from it throws "Client has already been connected". A pool has
+ * no `release()`, while a checked-out connection does.
+ */
+export function isConnectionPool(client) {
+  return Boolean(client && typeof client.connect === 'function' && typeof client.release !== 'function');
+}
+
 /** Run work in one transaction on a pooled or injected client. */
 export async function withPostgresTransaction(client, work) {
   if (!client || typeof client.query !== 'function') {
     throw new Error('withPostgresTransaction requires a client with query()');
   }
-  const ownsConnection = typeof client.connect === 'function';
+  const ownsConnection = isConnectionPool(client);
   const connection = ownsConnection ? await client.connect() : client;
   try {
     await connection.query('BEGIN');
@@ -77,6 +87,20 @@ export async function withPostgresTransaction(client, work) {
   } finally {
     if (ownsConnection) connection.release?.();
   }
+}
+
+/** Close every cached pool and clear the cache. */
+export async function closePostgresClients() {
+  const pending = [...sharedClients.values()];
+  sharedClients.clear();
+  await Promise.all(pending.map(async (clientPromise) => {
+    try {
+      const client = await clientPromise;
+      await client?.end?.();
+    } catch {
+      // A client that failed to open has nothing to close.
+    }
+  }));
 }
 
 /** Test helper: clear cached clients after replacing the pool factory. */

@@ -119,3 +119,4 @@ test('runFulfillmentDrain applies the drain and surfaces its exit code', async (
     const failing = fixtureScript(root, 'process.exit(1);\n');
     assert.equal((await runFulfillmentDrain({ root, script: failing, env: process.env })).code, 1);
 });
+

@@ -3,21 +3,19 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
-import { getPostgresClient } from '../data/postgres-store.mjs';
+import { getPostgresClient, isConnectionPool } from '../data/postgres-store.mjs';
 import {
   appendFulfillmentQueueEntry,
   createPostgresFulfillmentQueue,
   fulfillmentQueueFile,
   isRefundedStatus,
-  usesPostgresFulfillmentQueue
+  usesPostgresFulfillmentQueue,
+  withLocalOrderLock
 } from '../real/fulfillment/PostgresFulfillmentQueue.mjs';
 import { readFulfillmentQueue } from '../real/fulfillment/paypal-reconciliation.mjs';
 import { DEFAULT_SUPPORT_EMAIL, sendResendEmail } from './fulfillment-service.mjs';
-import {
-  isRevokedRecord,
-  isSellerFavourOutcome,
-  listStuckPayPalWebhookEvents
-} from './access-revocation.mjs';
+import { isRevokedRecord, isSellerFavourOutcome } from './access-revocation.mjs';
+import { getSavedWebhookEventOutcome } from './paypal-webhook-claim-store.mjs';
 
 /**
  * Compare PayPal refunds and disputes with the fulfillment queue. A refunded
@@ -193,6 +191,9 @@ function fileFulfillmentQueue(file) {
       const timestamp = entry?.timestamp ? new Date(entry.timestamp).toISOString() : new Date().toISOString();
       appendFulfillmentQueueEntry(file, { ...entry, timestamp });
       return { status: String(entry?.status || 'PENDING_DELIVERY'), timestamp };
+    },
+    withOrderLock(orderId, work) {
+      return withLocalOrderLock(orderId, () => work(this));
     }
   };
 }
@@ -263,6 +264,7 @@ function fileAlertStateStore(file) {
             last_event_at: value.last_event_at || null,
             updated_at: value.updated_at || value.last_event_at || null,
             resolved_at: value.resolved_at || null,
+            resolved_reason: value.resolved_reason || null,
             ...findingDetails(value)
           };
         }
@@ -365,7 +367,7 @@ function fileAlertStateStore(file) {
       }
       write(raw);
     },
-    async markResolved(fingerprint, at = new Date()) {
+    async markResolved(fingerprint, at = new Date(), reason = null) {
       const raw = read();
       if (!(fingerprint in raw)) {
         throw new Error(`No refund reconciliation state row found for ${fingerprint}.`);
@@ -374,10 +376,20 @@ function fileAlertStateStore(file) {
       const entry = typeof existing === 'string'
         ? { last_event_at: existing, updated_at: existing, resolved_at: null }
         : { ...existing };
-      entry.resolved_at = at.toISOString();
+      entry.resolved_at = new Date(at).toISOString();
+      entry.resolved_reason = reason;
       raw[fingerprint] = entry;
       write(raw);
       return { fingerprint, resolved_at: entry.resolved_at };
+    },
+    async reopen(fingerprint, at = new Date()) {
+      const raw = read();
+      if (!(fingerprint in raw) || typeof raw[fingerprint] !== 'object') return null;
+      raw[fingerprint].resolved_at = null;
+      raw[fingerprint].resolved_reason = null;
+      raw[fingerprint].updated_at = new Date(at).toISOString();
+      write(raw);
+      return { fingerprint, reopened_at: raw[fingerprint].updated_at };
     }
   };
 }
@@ -400,7 +412,8 @@ const ADD_ALERT_STATE_FINDING_COLUMNS = `ALTER TABLE refund_reconciliation_state
   ADD COLUMN IF NOT EXISTS dispute_outcome text,
   ADD COLUMN IF NOT EXISTS refund_amount text,
   ADD COLUMN IF NOT EXISTS refund_currency text,
-  ADD COLUMN IF NOT EXISTS refund_items jsonb`;
+  ADD COLUMN IF NOT EXISTS refund_items jsonb,
+  ADD COLUMN IF NOT EXISTS resolved_reason text`;
 const CREATE_RUN_STATE_TABLE = `CREATE TABLE IF NOT EXISTS refund_reconciliation_runs (
   job text PRIMARY KEY,
   last_success_at timestamptz NOT NULL,
@@ -471,7 +484,7 @@ function postgresAlertStateStore(pg) {
     async load(at = new Date()) {
       await ensureTable();
       const result = await query(
-        'SELECT fingerprint, last_event_at, updated_at, resolved_at, order_id, reference_id, capture_id, status, kind, refund_id, dispute_id, dispute_status, dispute_outcome, refund_amount, refund_currency, refund_items, now() AS state_now FROM refund_reconciliation_state'
+        'SELECT fingerprint, last_event_at, updated_at, resolved_at, resolved_reason, order_id, reference_id, capture_id, status, kind, refund_id, dispute_id, dispute_status, dispute_outcome, refund_amount, refund_currency, refund_items, now() AS state_now FROM refund_reconciliation_state'
       );
       const entries = {};
       let stateNow = null;
@@ -480,6 +493,7 @@ function postgresAlertStateStore(pg) {
           last_event_at: new Date(row.last_event_at).toISOString(),
           updated_at: row.updated_at ? new Date(row.updated_at).toISOString() : null,
           resolved_at: row.resolved_at ? new Date(row.resolved_at).toISOString() : null,
+          resolved_reason: row.resolved_reason || null,
           ...findingDetails(row)
         };
         if (row.state_now) stateNow = new Date(row.state_now).toISOString();
@@ -655,14 +669,15 @@ function postgresAlertStateStore(pg) {
         await saveAlertTime(`${RUN_SCAN_FAILURE_ANCHOR_JOB_PREFIX}${source}`);
       }
     },
-    async markResolved(fingerprint) {
+    async markResolved(fingerprint, at = new Date(), reason = null) {
       await ensureTable();
       const result = await query(
         `UPDATE refund_reconciliation_state
-         SET resolved_at = now()
+         SET resolved_at = now(),
+             resolved_reason = $2
          WHERE fingerprint = $1
          RETURNING fingerprint, resolved_at`,
-        [fingerprint]
+        [fingerprint, reason]
       );
       const row = result?.rows?.[0];
       if (!row) throw new Error(`No refund reconciliation state row found for ${fingerprint}.`);
@@ -670,6 +685,20 @@ function postgresAlertStateStore(pg) {
         fingerprint: row.fingerprint,
         resolved_at: new Date(row.resolved_at).toISOString()
       };
+    },
+    async reopen(fingerprint, at = new Date()) {
+      await ensureTable();
+      const result = await query(
+        `UPDATE refund_reconciliation_state
+         SET resolved_at = NULL,
+             resolved_reason = NULL,
+             updated_at = now()
+         WHERE fingerprint = $1
+         RETURNING fingerprint, updated_at`,
+        [fingerprint]
+      );
+      const row = result?.rows?.[0];
+      return row ? { fingerprint: row.fingerprint, reopened_at: new Date(row.updated_at).toISOString() } : null;
     },
     /** True when a reconciliation scan holds the scan run lock. */
     async scanLockActive() {
@@ -684,7 +713,7 @@ function postgresAlertStateStore(pg) {
     },
     /** Hold a session advisory lock on one connection for one scan or watchdog check. */
     async withRunLock(work, key = RUN_LOCK_KEY) {
-      const connection = typeof pg.connect === 'function' ? await pg.connect() : pg;
+      const connection = isConnectionPool(pg) ? await pg.connect() : pg;
       try {
         const result = await connection.query(
           'SELECT pg_try_advisory_lock(hashtext($1)) AS locked',
@@ -941,42 +970,48 @@ function canAutoRevoke(order, openDisputeReferences) {
 async function revokeConfirmedOrder(order, { queue, at }) {
   const orderId = order.order_id;
   const isDispute = order.kind === 'dispute';
-  let lastError = null;
-  for (let attempt = 1; attempt <= 2; attempt += 1) {
-    try {
-      const existing = await queue.latest(orderId);
-      const alreadyRefunded = isRevokedRecord(existing);
-      const revokedAt = existing?.revoked_at || at.toISOString();
-      if (!alreadyRefunded) {
-        await queue.append({
-          ...(existing ?? {}),
-          order_id: orderId,
-          capture_id: existing?.capture_id ?? order.capture_id ?? null,
-          status: 'REFUNDED',
-          access_revoked: true,
-          revoked_at: revokedAt,
-          revoked_by: 'refund_reconciliation',
-          reason: isDispute ? 'paypal_dispute' : 'paypal_refund',
-          refund_id: isDispute ? null : (order.refund_id || null),
-          dispute_id: isDispute ? (order.dispute_id || null) : null,
-          timestamp: revokedAt
-        });
+  const run = async (lockedQueue) => {
+    let lastError = null;
+    for (let attempt = 1; attempt <= 2; attempt += 1) {
+      try {
+        const existing = await lockedQueue.latest(orderId);
+        const alreadyRefunded = isRevokedRecord(existing);
+        const revokedAt = existing?.revoked_at || at.toISOString();
+        if (!alreadyRefunded) {
+          await lockedQueue.append({
+            ...(existing ?? {}),
+            order_id: orderId,
+            capture_id: existing?.capture_id ?? order.capture_id ?? null,
+            status: 'REFUNDED',
+            access_revoked: true,
+            revoked_at: revokedAt,
+            revoked_by: 'refund_reconciliation',
+            reason: isDispute ? 'paypal_dispute' : 'paypal_refund',
+            refund_id: isDispute ? null : (order.refund_id || null),
+            dispute_id: isDispute ? (order.dispute_id || null) : null,
+            timestamp: revokedAt
+          });
+        }
+        const confirmed = await lockedQueue.latest(orderId);
+        if (!isRevokedRecord(confirmed)) {
+          throw new Error(`queue row status after revoke is ${confirmed?.status || 'missing'}, expected REFUNDED`);
+        }
+        return {
+          revoked: true,
+          changed: !alreadyRefunded,
+          access_blocked: true,
+          revoked_at: confirmed?.revoked_at || revokedAt
+        };
+      } catch (error) {
+        lastError = error;
       }
-      const confirmed = await queue.latest(orderId);
-      if (!isRevokedRecord(confirmed)) {
-        throw new Error(`queue row status after revoke is ${confirmed?.status || 'missing'}, expected REFUNDED`);
-      }
-      return {
-        revoked: true,
-        changed: !alreadyRefunded,
-        access_blocked: true,
-        revoked_at: confirmed?.revoked_at || revokedAt
-      };
-    } catch (error) {
-      lastError = error;
     }
+    return { revoked: false, reason: lastError?.message ?? String(lastError) };
+  };
+  if (typeof queue?.withOrderLock === 'function') {
+    return queue.withOrderLock(orderId, run);
   }
-  return { revoked: false, reason: lastError?.message ?? String(lastError) };
+  return run(queue);
 }
 
 /** Revoke one finding by hand with the same read-back check as auto-revoke. */
@@ -1196,20 +1231,6 @@ async function maybeSendScanFailureAlert(errors, { env, fetchImpl, store, at, lo
   return result;
 }
 
-async function sendStuckWebhookAlert(events, { env = process.env, fetchImpl = globalThis.fetch } = {}) {
-  const count = events.length;
-  const subject = `ACTION REQUIRED: ${count} PayPal webhook event${count === 1 ? '' : 's'} stuck in PROCESSING`;
-  const lines = events.map((item) => `- ${item.event_id} (claimed at ${item.recorded_at})`);
-  const text = [
-    `The scheduled PayPal reconciliation found ${count} webhook claim${count === 1 ? '' : 's'} that stayed in PROCESSING longer than the stuck threshold.`,
-    ...lines,
-    'A PROCESSING row blocks PayPal retries for that event. Check the webhook logs for the event IDs above. If no live request owns a row, delete or release it so a retry can act, then replay the PayPal webhook. See docs/PAYPAL_WEBHOOK_CLAIMS_RUNBOOK.md.'
-  ].join('\n\n');
-  const to = supportAddress(env);
-  const result = await sendRefundAlertEmail({ to, subject, text }, { env, fetchImpl });
-  return { to, ...result };
-}
-
 async function sendLiveAccessAlert(orders, { env = process.env, fetchImpl = globalThis.fetch, reminder = false, anchor = null } = {}) {
   const count = orders.length;
   const prefix = reminder ? 'ACTION REQUIRED (REMINDER)' : 'ACTION REQUIRED';
@@ -1356,7 +1377,7 @@ async function maybeSendLiveAccessAlert(orders, { env, fetchImpl, store, at, loa
  * lookback window. A stored finding is auto-resolved when its fulfillment queue
  * row is REFUNDED; a resolved finding keeps its state row but stops reminding.
  */
-function persistedLiveAccessFindings({ state = {}, entries = [], current = [], fixed = new Set() }) {
+function persistedLiveAccessFindings({ state = {}, entries = [], current = [], fixed = new Set(), settledDisputeIds = new Set() }) {
   const byOrder = new Map();
   const byCapture = new Map();
   for (const entry of entries) {
@@ -1368,6 +1389,7 @@ function persistedLiveAccessFindings({ state = {}, entries = [], current = [], f
   const currentFingerprints = new Set(current.map(alertFingerprint));
   const kept = [];
   const autoResolve = [];
+  const autoResolveSettled = [];
   for (const [fingerprint, stored] of Object.entries(state)) {
     if (!stored) continue;
     let finding = null;
@@ -1400,15 +1422,22 @@ function persistedLiveAccessFindings({ state = {}, entries = [], current = [], f
     if (!finding) continue;
     const queueRefunded = queueRow && isRefundedStatus(queueRow.status);
     const queueRestored = queueRow && isRestoredSellerWonDispute(queueRow, finding);
+    const settledBeforeRevocation = finding.kind === 'dispute'
+      && isSellerFavourOutcome(finding.dispute_outcome)
+      && settledDisputeIds.has(String(finding.dispute_id ?? '').trim());
     if (queueRefunded || queueRestored || fixed.has(fingerprint)) {
       if (!stored.resolved_at) autoResolve.push(fingerprint);
+      continue;
+    }
+    if (settledBeforeRevocation) {
+      if (!stored.resolved_at) autoResolveSettled.push(fingerprint);
       continue;
     }
     finding.event_at = stored.last_event_at || null;
     if (currentFingerprints.has(fingerprint) || stored.resolved_at) continue;
     kept.push(finding);
   }
-  return { kept, autoResolve };
+  return { kept, autoResolve, autoResolveSettled };
 }
 
 /**
@@ -1552,8 +1581,53 @@ export async function reconcileRefundedAccess({
 
     const loaded = await loadPayPalRefundAndDisputeReferences({ paypal, from, to: clockAt });
 
+    // A seller-won resolution that arrived before any revocation was saved as
+    // NOT_REVOKED, so the queue row has no restore marker. Skip those disputes.
+    const settledDisputeIds = new Set();
+    const sellerWonDisputeIds = new Set(
+      loaded.disputes
+        .filter((row) => row.kind === 'dispute' && isSellerFavourOutcome(row.dispute_outcome))
+        .map((row) => row.dispute_id)
+        .filter(Boolean)
+    );
+    for (const disputeId of sellerWonDisputeIds) {
+      let outcome = null;
+      try {
+        outcome = await getSavedWebhookEventOutcome(`dispute_resolved:${disputeId}`, {
+          env,
+          client: client ? connectionScopedClient(client) : null
+        });
+      } catch (error) {
+        process.stderr.write(
+          `FINDING PAYPAL_WEBHOOK_OUTCOME_CHECK_FAILED [warning] Could not read saved outcome for dispute ${disputeId}: ` +
+          `${error?.message ?? error}.\n`
+        );
+      }
+      if (outcome === 'RESTORED' || outcome === 'NOT_REVOKED') settledDisputeIds.add(disputeId);
+    }
+    // If a saved seller-won outcome changed and no longer settles the dispute,
+    // reopen any finding that was auto-resolved only for that reason.
+    if (alertStateStore && alertState?.entries) {
+      for (const [fingerprint, stored] of Object.entries(alertState.entries)) {
+        if (!stored?.resolved_at || stored.resolved_reason !== 'settled_before_revocation') continue;
+        if (stored.kind !== 'dispute' || !isSellerFavourOutcome(stored.dispute_outcome)) continue;
+        const disputeId = String(stored.dispute_id ?? '').trim();
+        if (!disputeId || !sellerWonDisputeIds.has(disputeId) || settledDisputeIds.has(disputeId)) continue;
+        const reopened = await alertStateStore.reopen(fingerprint, clockAt);
+        const entry = alertState.entries[fingerprint];
+        if (entry && reopened) {
+          entry.resolved_at = null;
+          entry.resolved_reason = null;
+          entry.updated_at = reopened.reopened_at;
+        }
+      }
+    }
+
+    const references = [...loaded.refunds, ...loaded.disputes].filter(
+      (row) => !(row.kind === 'dispute' && settledDisputeIds.has(row.dispute_id))
+    );
     const found = findRefundedOrdersWithLiveAccess({
-      references: [...loaded.refunds, ...loaded.disputes],
+      references,
       entries: queueEntries
     });
 
@@ -1605,11 +1679,17 @@ export async function reconcileRefundedAccess({
       state: alertState?.entries ?? {},
       entries: queueEntries,
       current: currentWithHistory,
-      fixed: revokedFindings
+      fixed: revokedFindings,
+      settledDisputeIds
     });
     if (alertStateStore && persisted.autoResolve.length) {
       for (const fingerprint of persisted.autoResolve) {
         await alertStateStore.markResolved(fingerprint, clockAt);
+      }
+    }
+    if (alertStateStore && persisted.autoResolveSettled?.length) {
+      for (const fingerprint of persisted.autoResolveSettled) {
+        await alertStateStore.markResolved(fingerprint, clockAt, 'settled_before_revocation');
       }
     }
     const liveAccess = [...currentWithHistory, ...persisted.kept];
@@ -1628,24 +1708,6 @@ export async function reconcileRefundedAccess({
     if (alertSupport && alertStateStore && refundUpdates.length && alert?.skipped === 'THROTTLED') {
       await alertStateStore.updateDetails(refundUpdates);
     }
-
-    let stuckWebhookEvents = [];
-    try {
-      stuckWebhookEvents = await listStuckPayPalWebhookEvents({
-        env,
-        client: client ? connectionScopedClient(client) : null,
-        queueFile,
-        now: clockAt
-      });
-    } catch (error) {
-      process.stderr.write(
-        `FINDING PAYPAL_WEBHOOK_STUCK_CHECK_FAILED [warning] Could not read stuck PayPal webhook claims: ` +
-        `${error?.message ?? error}.\n`
-      );
-    }
-    const stuckWebhookAlert = alertSupport && stuckWebhookEvents.length
-      ? await sendStuckWebhookAlert(stuckWebhookEvents, { env, fetchImpl })
-      : null;
 
     const runHealth = assessRunHealth({
       lastSuccessAt: alertState?.lastSuccessAt || null,
@@ -1712,9 +1774,6 @@ export async function reconcileRefundedAccess({
       auto_revoke_failures: autoRevokeFailures,
       alert,
       scan_error_alert: scanErrorAlert,
-      stuck_webhook_event_count: stuckWebhookEvents.length,
-      stuck_webhook_events: stuckWebhookEvents,
-      stuck_webhook_alert: stuckWebhookAlert,
       run_health: runHealth,
       errors: loaded.errors
     };
@@ -1740,9 +1799,6 @@ export async function reconcileRefundedAccess({
         auto_revoke_failures: [],
         alert: null,
         scan_error_alert: null,
-        stuck_webhook_event_count: 0,
-        stuck_webhook_events: [],
-        stuck_webhook_alert: null,
         run_health: null,
         errors: []
       };

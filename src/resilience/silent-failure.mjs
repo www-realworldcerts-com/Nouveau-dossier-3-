@@ -14,7 +14,9 @@ import { evaluatePo } from '../procurement/po.mjs';
 import { buildContentieuxCases } from '../procurement/contentieux.mjs';
 import { RedressEngine } from './redress.mjs';
 import { probeVerdictHint } from './webhook-probe.mjs';
+import { normalizeDeadLetterOldestAgeHours } from '../financial/paypal-webhook-dead-letter.mjs';
 import { storefrontVerdictHint } from './storefront-probe.mjs';
+import { loadWebhookMetricsBaseline, saveWebhookMetricsBaseline } from './webhook-metrics-baseline.mjs';
 import { isCompensationReversal, readLedgerRecords } from '../real/ledger/reversals.mjs';
 import {
     assessPayoutClaimStoreBackup,
@@ -84,6 +86,7 @@ export const DEFAULT_MAX_SILENCE_MIN = 90;
 export const DEFAULT_STALL_DAYS = 7;
 export const DEFAULT_EXPORT_CONFIRM_DAYS = 3;
 export const DEFAULT_SILENCE_BUDGET_HOURS = 24;
+export const DEFAULT_DEAD_LETTER_RETRY_STALE_MIN = 30;
 export const DEFAULT_REVERSAL_WINDOW_DAYS = 30;
 // Two figures for the same money can differ by float noise when the amounts are
 // summed in another order; half a cent is not a disagreement about what the
@@ -756,6 +759,162 @@ export const FINDING_CATALOG = {
         owner_action: 'Add the named credentials to the deployment, redeploy, then rerun the tick audit.',
         sla_hours: 5
     },
+    PAYPAL_WEBHOOK_REVOCATION_FAILED: {
+        domain: 'revenue',
+        severity: 'critical',
+        title: 'PayPal webhook revocation or restoration failures rose',
+        impact: 'A verified refund, reversal or dispute webhook could not revoke or restore buyer access. A refunded buyer may keep access, or a buyer who won a dispute may stay blocked, and until now the failure reached only a log line.',
+        containment: 'Treat the affected orders as unresolved: check the failed reasons and revoke or restore them by hand before trusting the access state.',
+        obligation: 'Find every order behind the new failures, correct its fulfillment queue state, and fix the cause of the failed writes or lookups.',
+        remedy: 'Read the failed reasons in the finding evidence and in paypal_webhook_metrics, fix the queue or Postgres fault, then run `npm run webhooks:retry-dead-letters` or replay the events.',
+        mitigation: 'Each webhook counts failed revocations in paypal_webhook_metrics, /health reports the totals, and this audit compares them with the previous run so a new failure enters the incident ledger.',
+        verification: 'The next audit reports no rise in failed revocations and the affected orders show the right access state.',
+        owner_action: 'Review the failed reasons, repair the affected orders by hand or with the retry job, then rerun the tick audit.',
+        sla_hours: 4
+    },
+    PAYPAL_WEBHOOK_ALERT_FAILED: {
+        domain: 'revenue',
+        severity: 'high',
+        title: 'PayPal webhook support alert failures rose',
+        impact: 'Support was not told that a PayPal webhook revocation or restoration failed. A failed revocation can go unnoticed while the buyer keeps access.',
+        containment: 'Do not rely on the support alert for the failed webhook events; check the dead letter queue and the failed revocation reasons.',
+        obligation: 'Restore the alert transport and make sure support saw every failed webhook event or an operator handled it by hand.',
+        remedy: 'Check RESEND_API_KEY, FULFILLMENT_FROM_EMAIL and the Resend status, fix the send failure, then run `npm run webhooks:retry-dead-letters` for pending events.',
+        mitigation: 'Each webhook counts every alert attempt as sent or failed in paypal_webhook_metrics, /health reports the totals, and this audit compares them with the previous run.',
+        verification: 'A later alert is sent and the next audit reports no rise in failed alerts.',
+        owner_action: 'Fix the email transport, review the dead letter queue, then confirm every failed webhook event reached support.',
+        sla_hours: 4
+    },
+    PAYPAL_WEBHOOK_DEAD_LETTER_PENDING: {
+        domain: 'revenue',
+        severity: 'critical',
+        title: 'PayPal webhook dead letter queue has pending revocations',
+        impact: 'A verified refund, reversal or dispute webhook could not revoke or restore buyer access, and its support alert also failed. The event is saved in paypal_webhook_dead_letters and is waiting for a retry or manual revocation, so the buyer may keep or lose access until it is handled.',
+        containment: 'Treat the affected orders as unresolved: check the pending dead letters and revoke or restore them by hand before trusting the access state.',
+        obligation: 'Retry or manually revoke every pending dead letter and fix the cause of the failed writes or lookups.',
+        remedy: 'Run `npm run webhooks:retry-dead-letters`, read the still-pending reasons, repair the affected orders by hand if needed, then rerun the audit.',
+        mitigation: 'The retry job and this audit read paypal_webhook_dead_letters, so a pending revocation is an incident until it is resolved.',
+        verification: 'The next audit reports no pending rows in paypal_webhook_dead_letters.',
+        owner_action: 'Review the pending dead letters, retry or repair them, then rerun the tick audit.',
+        sla_hours: 4
+    },
+    PAYPAL_WEBHOOK_DEAD_LETTER_STUCK: {
+        domain: 'revenue',
+        severity: 'critical',
+        title: 'PayPal webhook dead letter queue has stuck revocations',
+        impact: 'A verified refund, reversal or dispute webhook could not revoke or restore buyer access, its support alert also failed, and the row reached the retry limit. The retry job will not retry it again until it is requeued, so the buyer keeps or loses access until someone acts by hand.',
+        containment: 'Treat the affected orders as unresolved and do not expect the retry job to clear them: revoke or restore them by hand before trusting the access state.',
+        obligation: 'Revoke or restore access for every stuck row by hand, then clear the row with `--resolve` or `--requeue`.',
+        remedy: 'Run `npm run webhooks:retry-dead-letters -- --json` to list the stuck rows, repair the affected orders with the steps in the failed support alert section, then run `npm run webhooks:retry-dead-letters -- --resolve <dead_letter_key>` to mark each row RESOLVED. If the cause is fixed and the retry job should try again, run `npm run webhooks:retry-dead-letters -- --requeue <dead_letter_key>` instead.',
+        mitigation: 'The retry job stops retrying a row at the attempts cap or age limit, marks it STUCK with a reason, and this audit reports stuck rows under their own finding.',
+        verification: 'The owner command `npm run webhooks:retry-dead-letters -- --resolve <dead_letter_key>` or `--requeue <dead_letter_key>` clears each listed row, paypal_webhook_dead_letters has no row with status STUCK, and the next audit reports no PAYPAL_WEBHOOK_DEAD_LETTER_STUCK finding.',
+        owner_action: 'Revoke or restore the listed orders by hand, then run `npm run webhooks:retry-dead-letters -- --resolve <dead_letter_key>` (or `--requeue`).',
+        sla_hours: 4
+    },
+    PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_NOT_SENT: {
+        domain: 'revenue',
+        severity: 'critical',
+        title: 'PayPal webhook dead letter escalation was not delivered',
+        impact: 'Stuck PayPal webhook dead letters passed the escalation SLA or came close to it, but the on-call email or webhook send failed and is saved for retry. The stuck rows stay hidden from on-call until a retry or watchdog run delivers the alert.',
+        containment: 'Do not wait for the alert. List the stuck rows with `npm run webhooks:retry-dead-letters -- --json` and repair them by hand if needed.',
+        obligation: 'Restore the alert channel and confirm on-call received the stuck-row alert.',
+        remedy: 'Check PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_WEBHOOK_URL or the support email settings, fix the transport, then run `npm run webhooks:retry-dead-letters:watchdog` or wait for the next retry run to resend the alert.',
+        mitigation: 'A failed escalation or warning send is saved in silent_failure_baseline and the next retry or watchdog run retries it before the cooldown applies.',
+        verification: 'The next retry or watchdog run sends the alert, the saved failure is replaced by a last_alert_at time, and the next audit reports no PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_NOT_SENT finding.',
+        owner_action: 'Fix the on-call alert transport, run `npm run webhooks:retry-dead-letters:watchdog`, and confirm the alert was delivered.',
+        sla_hours: 4
+    },
+    PAYPAL_WEBHOOK_DEAD_LETTER_ALERT_NOT_SENT: {
+        domain: 'revenue',
+        severity: 'critical',
+        title: 'PayPal webhook dead letter backlog or stuck alert was not delivered',
+        impact: 'Pending or stuck PayPal webhook dead letters need support repair, but the backlog or stuck email send failed and is saved for retry. The rows stay open while support does not know.',
+        containment: 'Do not wait for the alert. List the pending and stuck rows with `npm run webhooks:retry-dead-letters -- --json` and repair them by hand if needed.',
+        obligation: 'Restore the email alert channel and confirm support received the backlog or stuck alert.',
+        remedy: 'Check RESEND_API_KEY, FULFILLMENT_FROM_EMAIL and the Resend status, fix the send failure, then run `npm run webhooks:retry-dead-letters`.',
+        mitigation: 'A failed backlog or stuck alert send is saved in silent_failure_baseline, the next retry run tries again, and the audit raises this finding while the failure is saved.',
+        verification: 'The next retry run sends the alert, clears the saved failure, and the next audit reports no PAYPAL_WEBHOOK_DEAD_LETTER_ALERT_NOT_SENT finding.',
+        owner_action: 'Fix the email transport, run `npm run webhooks:retry-dead-letters`, and confirm the alert was delivered.',
+        sla_hours: 4
+    },
+    PAYPAL_WEBHOOK_DEAD_LETTER_CLEANUP_ALERT_NOT_SENT: {
+        domain: 'revenue',
+        severity: 'critical',
+        title: 'PayPal webhook dead letter cleanup alert was not delivered',
+        impact: 'Dead-letter cleanup failed, but the support alert about that failure did not send and is saved for retry. Old resolved rows and sensitive payloads stay in the table while support does not know.',
+        containment: 'Do not wait for the alert. Check the dead-letter table for old resolved rows and unredacted payloads, and run cleanup by hand if needed.',
+        obligation: 'Restore the email alert channel and confirm support received the cleanup failure alert and cleanup runs again.',
+        remedy: 'Check RESEND_API_KEY, FULFILLMENT_FROM_EMAIL and the Resend status, fix the send failure and the cleanup failure, then run `npm run webhooks:retry-dead-letters:watchdog`.',
+        mitigation: 'A failed cleanup alert send is saved in silent_failure_baseline, the next watchdog run retries it, and the audit raises this finding while the failure is saved.',
+        verification: 'The next watchdog run sends the cleanup alert, clears the saved failure, and cleanup finishes without error.',
+        owner_action: 'Fix the email transport and cleanup failure, run `npm run webhooks:retry-dead-letters:watchdog`, and confirm the alert was delivered and cleanup succeeded.',
+        sla_hours: 4
+    },
+    PAYPAL_WEBHOOK_DEAD_LETTER_AUDIT_GAP_ALERT_NOT_SENT: {
+        domain: 'revenue',
+        severity: 'critical',
+        title: 'PayPal webhook dead letter audit-gap alert was not delivered',
+        impact: 'A resolved dead letter is missing its replay audit row, and the support alert about that gap did not send and is saved for retry. A replay happened outside the tracked paths while support does not know.',
+        containment: 'Do not wait for the alert. Check the resolved dead letters without a replay audit and confirm the outcome of each one by hand.',
+        obligation: 'Restore the email alert channel and confirm support received the audit-gap alert and each gap is explained.',
+        remedy: 'Check RESEND_API_KEY, FULFILLMENT_FROM_EMAIL and the Resend status, fix the send failure, then run `npm run webhooks:retry-dead-letters:watchdog`.',
+        mitigation: 'A failed audit-gap alert send is saved in silent_failure_baseline, the next watchdog run retries it, and the audit raises this finding while the failure is saved.',
+        verification: 'The next watchdog run sends the audit-gap alert, clears the saved failure, and every resolved row has a replay audit row.',
+        owner_action: 'Fix the email transport, run `npm run webhooks:retry-dead-letters:watchdog`, and confirm the alert was delivered and the audit gaps are resolved.',
+        sla_hours: 4
+    },
+    PAYPAL_WEBHOOK_DEAD_LETTER_REQUEUED_FAILED_ALERT_NOT_SENT: {
+        domain: 'revenue',
+        severity: 'critical',
+        title: 'PayPal webhook dead letter requeued-failure alert was not delivered',
+        impact: 'A requeued dead-letter row failed again after a manual repair, but the support alert about that failed repair did not send and is saved for retry. The repair looks done while the row stays broken.',
+        containment: 'Do not wait for the alert. List the pending and stuck rows with `npm run webhooks:retry-dead-letters -- --json` and check the requeued rows by hand.',
+        obligation: 'Restore the email alert channel and confirm support received the requeued-failure alert.',
+        remedy: 'Check RESEND_API_KEY, FULFILLMENT_FROM_EMAIL and the Resend status, fix the send failure, then run `npm run webhooks:retry-dead-letters`.',
+        mitigation: 'A failed requeued-failure alert send is saved in silent_failure_baseline, the next retry run tries again, and the audit raises this finding while the failure is saved.',
+        verification: 'The next retry run sends the alert, clears the saved failure, and the next audit reports no PAYPAL_WEBHOOK_DEAD_LETTER_REQUEUED_FAILED_ALERT_NOT_SENT finding.',
+        owner_action: 'Fix the email transport, run `npm run webhooks:retry-dead-letters`, and confirm the alert was delivered.',
+        sla_hours: 4
+    },
+    PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_CONFIG_INVALID: {
+        domain: 'revenue',
+        severity: 'critical',
+        title: 'PayPal webhook dead letter escalation settings are invalid',
+        impact: 'A bad webhook URL, a near-SLA warning point at or above the SLA, or a missing alert address breaks dead-letter escalation. On-call may never hear about stuck rows, so a buyer could keep or lose access while the queue looks handled.',
+        containment: 'Do not rely on the configured escalation path. Check the stuck rows with `npm run webhooks:retry-dead-letters -- --json` and alert or repair by hand.',
+        obligation: 'Fix the escalation settings and confirm on-call receives the escalation and warning alerts.',
+        remedy: 'Set PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_WEBHOOK_URL to a valid http(s) URL or set PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_EMAIL or FULFILLMENT_SUPPORT_EMAIL, and keep PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_WARNING_HOURS below PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_AGE_HOURS, then rerun the watchdog.',
+        mitigation: 'The retry job and the watchdog validate the escalation settings on every run and print this finding instead of failing silently.',
+        verification: 'The next run prints no PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_CONFIG_INVALID finding and a test escalation reaches the webhook or mailbox.',
+        owner_action: 'Fix the escalation environment settings, run `npm run webhooks:retry-dead-letters:watchdog`, and confirm the alert was delivered.',
+        sla_hours: 4
+    },
+    PAYPAL_WEBHOOK_DEAD_LETTER_UNAVAILABLE: {
+        domain: 'revenue',
+        severity: 'high',
+        title: 'PayPal webhook dead letter counts cannot be read',
+        impact: 'The audit could not read paypal_webhook_dead_letters, so pending and stuck failed revocations are unknown. A buyer could keep or lose access while the queue looks empty.',
+        containment: 'Do not treat the absence of a count as zero pending or stuck revocations. Treat the dead letter state as unknown until the table can be read.',
+        obligation: 'Restore read access to paypal_webhook_dead_letters and confirm the pending and stuck counts.',
+        remedy: 'Check DATABASE_URL, the Postgres connection and migrations 012 and 015, then rerun the audit and `npm run webhooks:retry-dead-letters` for any pending or stuck rows.',
+        mitigation: 'The audit raises this finding when its own Postgres read fails instead of reporting a clean dead letter state.',
+        verification: 'The next audit reads paypal_webhook_dead_letters and reports a count with no unavailable error.',
+        owner_action: 'Fix Postgres access for the audit host, then confirm the dead letter queue is empty or retried.',
+        sla_hours: 4
+    },
+    PAYPAL_WEBHOOK_DEAD_LETTER_RETRY_STALE: {
+        domain: 'revenue',
+        severity: 'high',
+        title: 'PayPal webhook dead letter retry command has not run recently',
+        impact: 'Pending or stuck failed revocations exist in paypal_webhook_dead_letters, but the retry command has no recent recorded run. The queue looks handled while revocations wait forever, so the buyer may keep or lose access.',
+        containment: 'Do not assume pending rows are handled. Treat the rows as open until PayPal replays the webhook or the retry command runs, and revoke or restore listed orders by hand if the wait is long.',
+        obligation: 'Let PayPal replay the webhook or run the retry command, then confirm a fresh run and no open rows.',
+        remedy: 'Run `npm run webhooks:retry-dead-letters` by hand after fixing the cause, or wait for PayPal to replay the 503 response, and confirm the next audit shows a fresh last retry time.',
+        mitigation: 'Every retry run records its time in silent_failure_baseline, and the audit raises this finding when pending or stuck rows exist and the last run is missing or older than the limit.',
+        verification: '`npm run webhooks:retry-dead-letters` records a fresh run and the next audit reports no PAYPAL_WEBHOOK_DEAD_LETTER_RETRY_STALE finding.',
+        owner_action: 'Run `npm run webhooks:retry-dead-letters` or confirm the PayPal replay cleared the row, then verify the recorded run time is fresh.',
+        sla_hours: 4
+    },
     SHOPIFY_PRICE_DRIFT: {
         domain: 'revenue',
         severity: 'high',
@@ -1260,6 +1419,13 @@ export function payoutClaimStoreDisagreement(measured, published) {
     };
 }
 
+function deadLetterState(value) {
+    if (typeof value === 'number' && Number.isFinite(value)) {
+        return { available: true, pending: Math.max(0, Math.floor(value)), stuck: 0, last_retry_at: null, oldest_age_hours: null, error: null };
+    }
+    return value ?? null;
+}
+
 export function detectSilentFailures({
     root = process.cwd(),
     now = new Date(),
@@ -1278,6 +1444,7 @@ export function detectSilentFailures({
     storefrontProbe,
     shopifyPriceDrift,
     checkoutGate,
+    webhookMetricsBaseline,
     reversals,
     reversalWindowDays = DEFAULT_REVERSAL_WINDOW_DAYS,
     unmatchedReversals,
@@ -1285,7 +1452,8 @@ export function detectSilentFailures({
     payoutClaims,
     settlementHealth,
     payoutClaimStorage,
-    exportConfirmDays = DEFAULT_EXPORT_CONFIRM_DAYS
+    exportConfirmDays = DEFAULT_EXPORT_CONFIRM_DAYS,
+    deadLetters
 } = {}) {
     const at = now instanceof Date ? now : new Date(now);
     const findings = [];
@@ -2519,6 +2687,143 @@ export function detectSilentFailures({
         });
     }
 
+    // The webhook counters are cumulative. A rise since the previous audit is a
+    // new failure; an unchanged total is history that was already recorded. The
+    // first reading sets the baseline, so an old failure is not accused forever.
+    const webhookMetrics = checkoutGate?.webhookMetrics || null;
+    const webhookMetricsReported = webhookMetrics?.reported === true;
+    const failedReasons = webhookMetricsReported ? webhookMetrics.revoke_failed || {} : {};
+    const failedRevocations = Object.values(failedReasons).reduce((sum, value) => sum + Number(value || 0), 0);
+    const failedAlerts = webhookMetricsReported ? Number(webhookMetrics.alert_failed || 0) : 0;
+    const metricsBaseline = webhookMetricsBaseline && typeof webhookMetricsBaseline === 'object'
+        ? {
+            revoke_failed: Math.max(0, Number(webhookMetricsBaseline.revoke_failed) || 0),
+            alert_failed: Math.max(0, Number(webhookMetricsBaseline.alert_failed) || 0)
+        }
+        : null;
+    if (webhookMetricsReported && metricsBaseline) {
+        if (failedRevocations > metricsBaseline.revoke_failed) {
+            const reasons = Object.entries(failedReasons)
+                .map(([reason, count]) => `${reason}=${count}`)
+                .join(', ');
+            add('PAYPAL_WEBHOOK_REVOCATION_FAILED', `${checkoutGate.url} reports ${failedRevocations} failed PayPal webhook revocation(s), up from ${metricsBaseline.revoke_failed}${reasons ? ` (${reasons})` : ''}.`, {
+                url: checkoutGate.url,
+                previous: metricsBaseline.revoke_failed,
+                total: failedRevocations,
+                rise: failedRevocations - metricsBaseline.revoke_failed,
+                by_reason: failedReasons
+            });
+        }
+        if (failedAlerts > metricsBaseline.alert_failed) {
+            add('PAYPAL_WEBHOOK_ALERT_FAILED', `${checkoutGate.url} reports ${failedAlerts} failed PayPal webhook support alert(s), up from ${metricsBaseline.alert_failed}.`, {
+                url: checkoutGate.url,
+                previous: metricsBaseline.alert_failed,
+                total: failedAlerts,
+                rise: failedAlerts - metricsBaseline.alert_failed
+            });
+        }
+    }
+
+    // Pending rows in paypal_webhook_dead_letters mean a verified refund,
+    // reversal or dispute webhook could not be revoked and its support alert
+    // also failed. They stay open until the retry job or a manual revocation
+    // clears them, so report them as an incident instead of leaving them in
+    // the table only.
+    const deadLetterInput = deadLetterState(deadLetters ?? checkoutGate?.deadLetters);
+    const normalizeDeadLetters = (value) => {
+        if (!value || typeof value !== 'object') return null;
+        if (value.available === false) {
+            return { available: false, pending: null, stuck: null, last_retry_at: null, oldest_age_hours: null, error: value.error != null ? String(value.error) : null };
+        }
+        if (value.available !== true) return null;
+        const pending = Number(value.pending);
+        const stuck = Number(value.stuck ?? 0);
+        if (value.pending == null || !Number.isFinite(pending) || !Number.isFinite(stuck)) return null;
+        const retryMs = value.last_retry_at ? Date.parse(value.last_retry_at) : NaN;
+        const oldestAge = normalizeDeadLetterOldestAgeHours(value.oldest_age_hours);
+        return {
+            available: true,
+            pending: Math.max(0, Math.floor(pending)),
+            stuck: Math.max(0, Math.floor(stuck)),
+            last_retry_at: Number.isFinite(retryMs) ? new Date(retryMs).toISOString() : null,
+            oldest_age_hours: oldestAge,
+            error: null
+        };
+    };
+    const deadLetterData = normalizeDeadLetters(deadLetterInput);
+    if (deadLetterData && deadLetterData.available === false) {
+        add('PAYPAL_WEBHOOK_DEAD_LETTER_UNAVAILABLE', `The PayPal webhook dead letter count is unavailable${deadLetterData.error ? `: ${deadLetterData.error}` : '.'}`, { ...deadLetterData });
+    } else if (deadLetterData) {
+        const failedAlertStates = Array.isArray(deadLetterInput?.escalation_alert_failed_states)
+            ? deadLetterInput.escalation_alert_failed_states
+            : [];
+        if (failedAlertStates.length > 0) {
+            add('PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_NOT_SENT', 'The last PayPal webhook dead-letter escalation or near-SLA warning send failed, so on-call may not know about the stuck rows. The next retry or watchdog run tries again.', { failed_states: failedAlertStates });
+        }
+        const stuckFailedStates = Array.isArray(deadLetterInput?.stuck_alert_failed_states)
+            ? deadLetterInput.stuck_alert_failed_states
+            : [];
+        const backlogFailedStates = Array.isArray(deadLetterInput?.backlog_alert_failed_states)
+            ? deadLetterInput.backlog_alert_failed_states
+            : [];
+        const deadLetterAlertFailedStates = [...stuckFailedStates, ...backlogFailedStates];
+        if (deadLetterAlertFailedStates.length > 0) {
+            add('PAYPAL_WEBHOOK_DEAD_LETTER_ALERT_NOT_SENT', 'The last PayPal webhook dead-letter backlog or stuck alert send failed, so support may not know pending or stuck rows need repair. The next retry run tries again.', {
+                failed_states: deadLetterAlertFailedStates,
+                stuck_alert_failed_states: stuckFailedStates,
+                backlog_alert_failed_states: backlogFailedStates
+            });
+        }
+        const cleanupFailedStates = Array.isArray(deadLetterInput?.cleanup_alert_failed_states)
+            ? deadLetterInput.cleanup_alert_failed_states
+            : [];
+        if (cleanupFailedStates.length > 0) {
+            add('PAYPAL_WEBHOOK_DEAD_LETTER_CLEANUP_ALERT_NOT_SENT', 'The last PayPal webhook dead-letter cleanup failure alert could not be sent, so support may not know old rows and payloads were not removed. The next watchdog run tries again.', { failed_states: cleanupFailedStates });
+        }
+        const auditGapFailedStates = Array.isArray(deadLetterInput?.audit_gap_alert_failed_states)
+            ? deadLetterInput.audit_gap_alert_failed_states
+            : [];
+        if (auditGapFailedStates.length > 0) {
+            add('PAYPAL_WEBHOOK_DEAD_LETTER_AUDIT_GAP_ALERT_NOT_SENT', 'The last PayPal webhook dead-letter audit-gap alert could not be sent, so support may not know a resolved row is missing its replay audit. The next watchdog run tries again.', { failed_states: auditGapFailedStates });
+        }
+        const requeuedFailedStates = Array.isArray(deadLetterInput?.requeued_failed_alert_failed_states)
+            ? deadLetterInput.requeued_failed_alert_failed_states
+            : [];
+        if (requeuedFailedStates.length > 0) {
+            add('PAYPAL_WEBHOOK_DEAD_LETTER_REQUEUED_FAILED_ALERT_NOT_SENT', 'The last PayPal webhook dead-letter requeued-failure alert could not be sent, so support may not know a requeued row failed again. The next retry run tries again.', { failed_states: requeuedFailedStates });
+        }
+        const configIssues = Array.isArray(deadLetterInput?.escalation_config_issues)
+            ? deadLetterInput.escalation_config_issues
+            : [];
+        if (configIssues.length > 0) {
+            add('PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_CONFIG_INVALID', `Dead-letter escalation settings are invalid: ${configIssues.map((issue) => issue.message).join(' ')}`, { issues: configIssues });
+        }
+        if (deadLetterData.stuck > 0) {
+            add('PAYPAL_WEBHOOK_DEAD_LETTER_STUCK', `${deadLetterData.stuck} PayPal webhook revocation(s) reached the retry limit and are stuck in paypal_webhook_dead_letters.`, { ...deadLetterData });
+        }
+        if (deadLetterData.pending > 0) {
+            add('PAYPAL_WEBHOOK_DEAD_LETTER_PENDING', `${deadLetterData.pending} PayPal webhook revocation(s) are still pending in paypal_webhook_dead_letters.`, { ...deadLetterData });
+        }
+        if (deadLetterData.pending + deadLetterData.stuck > 0) {
+            const configured = Number(env?.PAYPAL_WEBHOOK_DEAD_LETTER_RETRY_STALE_MINUTES);
+            const staleAfterMin = Number.isFinite(configured) && configured > 0 ? configured : DEFAULT_DEAD_LETTER_RETRY_STALE_MIN;
+            const lastMs = deadLetterData.last_retry_at ? Date.parse(deadLetterData.last_retry_at) : NaN;
+            const ageMin = Number.isFinite(lastMs) ? Math.max(0, Math.floor((at.getTime() - lastMs) / 60000)) : null;
+            if (ageMin == null || ageMin >= staleAfterMin) {
+                const detail = ageMin == null
+                    ? 'No retry run has been recorded.'
+                    : `The last retry run was ${ageMin} minute(s) ago.`;
+                add('PAYPAL_WEBHOOK_DEAD_LETTER_RETRY_STALE', `PayPal webhook dead letters exist but the retry command has not run recently. ${detail}`, {
+                    ...deadLetterData,
+                    age_minutes: ageMin,
+                    stale_after_minutes: staleAfterMin
+                });
+            }
+        }
+    }
+
+    const deadLetterEvidence = deadLetterData ? { ...deadLetterData } : null;
+
     const monotony = tickMonotony === undefined ? readTickMonotony(root) : tickMonotony;
     const duplicates = pos.length
         ? Object.entries(pos.reduce((acc, po) => {
@@ -2619,6 +2924,16 @@ export function detectSilentFailures({
             audit: { latest_at: audit, age_days: auditAgeDays === null ? null : round(auditAgeDays) },
             webhook_probes: probes,
             checkout_gate: checkoutGate || null,
+            webhook_metrics: webhookMetricsReported
+                ? {
+                    url: checkoutGate.url,
+                    revoke_failed: failedRevocations,
+                    revoke_failed_by_reason: failedReasons,
+                    alert_failed: failedAlerts,
+                    baseline: metricsBaseline
+                }
+                : null,
+            webhook_dead_letters: deadLetterEvidence,
             paypal_reconciliation: paypalReconciliation || null,
             storefront_probe: storefrontProbe || null,
             shopify_price_drift: shopifyPriceDrift || null,
@@ -2713,7 +3028,7 @@ export function buildRedressPlan(findings, { now = new Date(), evidence = {}, re
     };
 }
 
-export function runSilentFailureAudit({
+export async function runSilentFailureAudit({
     root = process.cwd(),
     now = new Date(),
     env = process.env,
@@ -2735,10 +3050,10 @@ export function runSilentFailureAudit({
     payoutClaims,
     settlementHealth,
     payoutClaimStorage,
-    exportConfirmDays = DEFAULT_EXPORT_CONFIRM_DAYS
+    exportConfirmDays = DEFAULT_EXPORT_CONFIRM_DAYS,
+    deadLetters
 } = {}) {
     const at = now instanceof Date ? now : new Date(now);
-    const detected = detectSilentFailures({ root, now: at, env, heartbeat, maxSilenceMin, stallDays, webhookProbes, paypalReconciliation, storefrontProbe, shopifyPriceDrift, checkoutGate, reversals, reversalWindowDays, unmatchedReversals, settlementBlocks, payoutClaims, settlementHealth, payoutClaimStorage, exportConfirmDays });
     const stamp = iso(at);
     const stateFile = path.join(root, 'data', 'resilience', 'silent-state.json');
     const previous = readJson(stateFile) || { findings: {} };
@@ -2746,6 +3061,45 @@ export function runSilentFailureAudit({
         ? previous.drifts
         : {};
     const previousResolved = Array.isArray(previous.resolved_drifts) ? previous.resolved_drifts : [];
+    // Prefer the Postgres baseline: CI starts from a fresh checkout, so the
+    // state file alone cannot carry it between runs. File-only hosts fall back
+    // to the baseline saved in silent-state.json.
+    const fileWebhookMetrics = previous.webhook_metrics && typeof previous.webhook_metrics === 'object'
+        ? previous.webhook_metrics
+        : null;
+    const previousWebhookMetrics = (await loadWebhookMetricsBaseline(env)) ?? fileWebhookMetrics;
+    // Pending PayPal webhook dead letters: prefer an explicit caller value,
+    // otherwise read the count from Postgres so a local audit sees rows the
+    // retry job has not cleared yet.
+    const deadLetterInput = deadLetterState(deadLetters ?? checkoutGate?.deadLetters);
+    let deadLetterValue = deadLetterInput;
+    let deadLetterError = null;
+    if (deadLetterValue && typeof deadLetterValue === 'object' && deadLetterValue.available === false) {
+        deadLetterError = deadLetterValue.error ? String(deadLetterValue.error).slice(0, 200) : 'unavailable';
+        deadLetterValue = null;
+    }
+    if (deadLetterValue == null) {
+        try {
+            const { pendingPaypalWebhookDeadLetterCount } = await import('../financial/paypal-webhook-dead-letter.mjs');
+            const report = await pendingPaypalWebhookDeadLetterCount(env);
+            if (report && report.available) {
+                deadLetterValue = report;
+                deadLetterError = null;
+            } else {
+                deadLetterValue = null;
+                deadLetterError = report?.error ? String(report.error).slice(0, 200) : (deadLetterError || 'unavailable');
+            }
+        } catch (error) {
+            deadLetterValue = null;
+            deadLetterError = String(error?.message ?? error).slice(0, 200);
+        }
+    }
+    const deadLetterAuditInput = deadLetterValue ?? (deadLetterError ? { available: false, pending: null, stuck: null, last_retry_at: null, oldest_age_hours: null, error: deadLetterError } : null);
+    const detected = detectSilentFailures({ root, now: at, env, heartbeat, maxSilenceMin, stallDays, webhookProbes, paypalReconciliation, storefrontProbe, shopifyPriceDrift, checkoutGate, webhookMetricsBaseline: previousWebhookMetrics, reversals, reversalWindowDays, unmatchedReversals, settlementBlocks, payoutClaims, settlementHealth, payoutClaimStorage, exportConfirmDays, deadLetters: deadLetterAuditInput });
+    const metricsEvidence = detected.evidence?.webhook_metrics;
+    const nextWebhookMetrics = metricsEvidence
+        ? { revoke_failed: metricsEvidence.revoke_failed, alert_failed: metricsEvidence.alert_failed }
+        : previousWebhookMetrics;
     const nextFindings = {};
     const openDrifts = {};
     const activeFingerprints = new Set();
@@ -2860,8 +3214,12 @@ export function runSilentFailureAudit({
             updated_at: stamp,
             findings: nextFindings,
             drifts: openDrifts,
-            resolved_drifts: cappedResolvedDrifts
+            resolved_drifts: cappedResolvedDrifts,
+            webhook_metrics: nextWebhookMetrics
         }, null, 2));
+        if (metricsEvidence) {
+            await saveWebhookMetricsBaseline(nextWebhookMetrics, env);
+        }
         fs.writeFileSync(
             path.join(root, 'data', 'resilience', 'contentieux.json'),
             JSON.stringify({
@@ -2909,7 +3267,8 @@ export function runSilentFailureAudit({
             updated_at: stamp,
             findings: nextFindings,
             drifts: openDrifts,
-            resolved_drifts: cappedResolvedDrifts
+            resolved_drifts: cappedResolvedDrifts,
+            webhook_metrics: nextWebhookMetrics
         },
         resolved_drifts: newlyResolvedDrifts,
         triggered,

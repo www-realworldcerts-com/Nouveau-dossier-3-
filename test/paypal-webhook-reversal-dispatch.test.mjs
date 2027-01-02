@@ -131,6 +131,7 @@ process.env.PAYPAL_CLIENT_SECRET = 'test-secret';
 process.env.SWARM_LIVE = 'false';
 process.env.REVENUE_LEDGER_DIR = handlerLedger;
 process.env.PSP_WEBHOOK_REGISTRY_FILE = path.join(handlerLedger, 'verified-webhooks.ndjson');
+process.env.RESEND_API_KEY = 're_test_dispatch';
 
 function jsonResponse(body, status = 200) {
     return {
@@ -156,6 +157,9 @@ test('the PayPal webhook dispatches a verified refund to the ledger reversal', a
             bodies.push(JSON.parse(init.body).webhook_event);
             return jsonResponse({ verification_status: 'SUCCESS' });
         }
+        if (String(url).includes('api.resend.com')) {
+            return jsonResponse({ id: 'email-test' });
+        }
         throw new Error(`unexpected fetch: ${url}`);
     };
 
@@ -169,7 +173,8 @@ test('the PayPal webhook dispatches a verified refund to the ledger reversal', a
                 host: 'localhost',
                 'user-agent': 'test',
                 accept: '*/*',
-                'content-type': 'application/json'
+                'content-type': 'application/json',
+                'paypal-cert-url': 'https://api.paypal.com/v1/notifications/certs/CERT-TEST'
             },
             socket: { remoteAddress: '127.0.0.1' }
         });
@@ -218,6 +223,9 @@ test('an unmatched verified refund is persisted, not only printed', async () => 
         if (String(url).includes('/verify-webhook-signature')) {
             return jsonResponse({ verification_status: 'SUCCESS' });
         }
+        if (String(url).includes('api.resend.com')) {
+            return jsonResponse({ id: 'email-test' });
+        }
         throw new Error(`unexpected fetch: ${url}`);
     };
 
@@ -232,7 +240,8 @@ test('an unmatched verified refund is persisted, not only printed', async () => 
                 host: 'localhost',
                 'user-agent': 'test',
                 accept: '*/*',
-                'content-type': 'application/json'
+                'content-type': 'application/json',
+                'paypal-cert-url': 'https://api.paypal.com/v1/notifications/certs/CERT-TEST'
             },
             socket: { remoteAddress: '127.0.0.1' }
         });

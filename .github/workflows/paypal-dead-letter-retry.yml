@@ -1,0 +1,47 @@
+name: PayPal Dead-Letter Retry
+
+# Runs the dead-letter retry job on a timer so failed revocations are retried
+# without manual intervention. Pending rows do not fail the job; the retry
+# command's own backlog alert emails support when pending or stuck rows exist.
+
+on:
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: paypal-dead-letter-retry
+  cancel-in-progress: false
+
+jobs:
+  retry:
+    name: Retry PayPal webhook dead letters
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Set up Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Retry dead letters
+        continue-on-error: true
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
+          FULFILLMENT_FROM_EMAIL: ${{ secrets.FULFILLMENT_FROM_EMAIL }}
+          FULFILLMENT_SUPPORT_EMAIL: ${{ secrets.FULFILLMENT_SUPPORT_EMAIL }}
+          PAYPAL_WEBHOOK_DEAD_LETTER_ALERT_PENDING_LIMIT: ${{ vars.PAYPAL_WEBHOOK_DEAD_LETTER_ALERT_PENDING_LIMIT }}
+          PAYPAL_WEBHOOK_DEAD_LETTER_ALERT_AGE_HOURS: ${{ vars.PAYPAL_WEBHOOK_DEAD_LETTER_ALERT_AGE_HOURS }}
+        run: npm run webhooks:retry-dead-letters

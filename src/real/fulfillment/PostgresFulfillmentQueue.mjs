@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { getPostgresClient, postgresUrlFromEnv } from '../../data/postgres-store.mjs';
+import { getPostgresClient, isConnectionPool, postgresUrlFromEnv } from '../../data/postgres-store.mjs';
 import { detectServerlessRuntime, SERVERLESS_RUNTIME_LABELS as RUNTIME_LABELS } from '../../security/storage-classification.mjs';
 
 const DEFAULT_QUEUE_FILE = path.resolve(
@@ -10,6 +10,26 @@ const DEFAULT_QUEUE_FILE = path.resolve(
   '../../../logs',
   'fulfillment_queue.log'
 );
+
+const localOrderLocks = new Map();
+
+/** Serialize async read-modify-write work for one order in this process. */
+export async function withLocalOrderLock(orderId, work) {
+  const key = String(orderId ?? '').trim();
+  if (!key) return work();
+  const previous = localOrderLocks.get(key) || Promise.resolve();
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const tail = previous.then(() => gate);
+  localOrderLocks.set(key, tail);
+  await previous;
+  try {
+    return await work();
+  } finally {
+    release();
+    if (localOrderLocks.get(key) === tail) localOrderLocks.delete(key);
+  }
+}
 
 /** The local queue file used by development hosts; ignored on Vercel. */
 export function fulfillmentQueueFile(env = process.env) {
@@ -191,7 +211,7 @@ export function createPostgresFulfillmentQueue({ client }) {
   }
   const query = (text, params) => client.query(text, params);
 
-  return {
+  const queue = {
     async present() {
       await query('SELECT 1 FROM fulfillment_queue LIMIT 1');
       return true;
@@ -318,8 +338,28 @@ export function createPostgresFulfillmentQueue({ client }) {
       };
       await this.append(merged);
       return true;
+    },
+
+    async withOrderLock(orderId, work) {
+      const key = `fulfillment_order:${String(orderId ?? '').trim()}`;
+      const ownsConnection = isConnectionPool(client);
+      const connection = ownsConnection ? await client.connect() : client;
+      try {
+        await connection.query('SELECT pg_advisory_lock(hashtext($1))', [key]);
+        try {
+          const lockedQueue = ownsConnection
+            ? createPostgresFulfillmentQueue({ client: connection })
+            : queue;
+          return await work(lockedQueue);
+        } finally {
+          await connection.query('SELECT pg_advisory_unlock(hashtext($1))', [key]);
+        }
+      } finally {
+        if (ownsConnection) connection.release?.();
+      }
     }
   };
+  return queue;
 }
 
 export async function getPostgresFulfillmentQueue(env = process.env) {

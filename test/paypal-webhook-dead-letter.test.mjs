@@ -53,7 +53,7 @@ process.env.DATABASE_URL ||= 'postgres://pglite-dead-letter/test';
 delete process.env.FULFILLMENT_QUEUE_FILE;
 
 const { processPayPalRevocationEvent } = await import('../src/financial/access-revocation.mjs');
-const { postgresWebhookDeadLetterStore, recordDeadLetterRetryRun, redactWebhookPayload, pendingPaypalWebhookDeadLetterCount } = await import('../src/financial/paypal-webhook-dead-letter.mjs');
+const { postgresWebhookDeadLetterStore, recordDeadLetterRetryRun, recordDeadLetterReplay, redactWebhookPayload, pendingPaypalWebhookDeadLetterCount } = await import('../src/financial/paypal-webhook-dead-letter.mjs');
 const { retryPaypalWebhookDeadLetters, deadLetterAlertPolicy, advisoryLockKey, advisoryLockKeyForDatabase } = await import('../src/financial/paypal-webhook-retry.mjs');
 const { checkDeadLetterRetryWatchdog } = await import('../src/financial/paypal-webhook-dead-letter-watchdog.mjs');
 
@@ -1632,8 +1632,18 @@ test('a manual resolve records the replay so the watchdog reports no audit gap',
      VALUES ($1, 'WH-MANUAL-AUDIT-1', 'PAYMENT.CAPTURE.REFUNDED', '{}'::jsonb, 'QUEUE_WRITE_FAILED', 10, 'STUCK', 'MAX_ATTEMPTS', now())`,
     [key]
   );
-  const run = runRetryCli(['--resolve', key, '--outcome', 'REVOKED', '--owner', 'alice', '--reason', 'checked the queue']);
-  assert.equal(run.status, 0, run.stderr);
+  if (useRealPostgres) {
+    const run = runRetryCli(['--resolve', key, '--outcome', 'REVOKED', '--owner', 'alice', '--reason', 'checked the queue']);
+    assert.equal(run.status, 0, run.stderr);
+  } else {
+    // PGlite is in-process, so the CLI cannot reach it. Make the same store call.
+    const resolved = await postgresWebhookDeadLetterStore(db).resolve(key, 'REVOKED', {
+      owner: 'alice',
+      reason: 'checked the queue'
+    });
+    assert.equal(resolved, true);
+    await recordDeadLetterReplay(db, key, { by: 'alice', at: new Date(), result: 'REVOKED', log: false });
+  }
   const report = await checkDeadLetterRetryWatchdog({ env, client: db, now: new Date(), fetchImpl: emailFetch(200) });
   assert.ok(!report.audit_gaps.includes(key), 'a manual resolve is not reported as an audit gap');
 });

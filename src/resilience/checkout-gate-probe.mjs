@@ -68,7 +68,8 @@ function readDeadLetters(body) {
                 stuck_alert_failed_states: states(candidate.stuck_alert_failed_states),
                 backlog_alert_failed_states: states(candidate.backlog_alert_failed_states),
                 cleanup_alert_failed_states: states(candidate.cleanup_alert_failed_states),
-                audit_gap_alert_failed_states: states(candidate.audit_gap_alert_failed_states)
+                audit_gap_alert_failed_states: states(candidate.audit_gap_alert_failed_states),
+                requeued_failed_alert_failed_states: states(candidate.requeued_failed_alert_failed_states)
             };
             for (const key of Object.keys(failedStates)) {
                 if (failedStates[key] == null) delete failedStates[key];

@@ -3,7 +3,7 @@ import crypto from 'node:crypto';
 import { getPostgresClient } from '../data/postgres-store.mjs';
 import { processPayPalRevocationEvent } from './access-revocation.mjs';
 import { DEFAULT_SUPPORT_EMAIL, sendResendEmail } from './fulfillment-service.mjs';
-import { postgresWebhookDeadLetterStore, recordDeadLetterRetryRun, readDeadLetterRetryRun, readPendingAlertFailure, writePendingAlertFailure, STUCK_ALERT_NAME, BACKLOG_ALERT_NAME, STUCK_ESCALATION_ALERT_NAME, STUCK_ESCALATION_WARNING_ALERT_NAME, DEAD_LETTER_ESCALATION_AGE_HOURS, DEAD_LETTER_ESCALATION_WARNING_FRACTION, isHttpUrl, escalationEmail, escalationConfigIssues, nonNegativeNumber, deadLetterAgeHours, recordDeadLetterReplay } from './paypal-webhook-dead-letter.mjs';
+import { postgresWebhookDeadLetterStore, recordDeadLetterRetryRun, readDeadLetterRetryRun, readPendingAlertFailure, writePendingAlertFailure, STUCK_ALERT_NAME, BACKLOG_ALERT_NAME, STUCK_ESCALATION_ALERT_NAME, STUCK_ESCALATION_WARNING_ALERT_NAME, REQUEUED_FAILED_ALERT_NAME, DEAD_LETTER_ESCALATION_AGE_HOURS, DEAD_LETTER_ESCALATION_WARNING_FRACTION, isHttpUrl, escalationEmail, escalationConfigIssues, nonNegativeNumber, deadLetterAgeHours, recordDeadLetterReplay } from './paypal-webhook-dead-letter.mjs';
 
 /**
  * Outcomes that mean a dead-lettered revocation no longer needs a retry: the
@@ -478,6 +478,7 @@ export async function retryPaypalWebhookDeadLetters({
   now = new Date(),
   fetchImpl = globalThis.fetch
 } = {}) {
+  const startedAt = Date.now();
   const pool = client || await getPostgresClient(env);
   if (!pool) throw new Error('Dead letter retry needs Postgres: set DATABASE_URL.');
   const maxAttempts = positiveInt(env.PAYPAL_WEBHOOK_DEAD_LETTER_MAX_ATTEMPTS, DEAD_LETTER_MAX_ATTEMPTS);
@@ -488,6 +489,7 @@ export async function retryPaypalWebhookDeadLetters({
   if (!lockHandle) {
     return {
       at: new Date(now).toISOString(),
+      duration_ms: Math.max(0, Date.now() - startedAt),
       locked: true,
       pending: 0,
       resolved: [],
@@ -499,7 +501,8 @@ export async function retryPaypalWebhookDeadLetters({
       stuck: [],
       stuck_total: 0,
       limits: { max_attempts: maxAttempts, max_age_hours: maxAgeHours },
-      alert: { attempted: false, ok: null, reason: 'LOCKED', id: null, to: null, pending: 0, oldest_age_hours: null, conditions: [] }
+      alert: { attempted: false, ok: null, reason: 'LOCKED', id: null, to: null, pending: 0, oldest_age_hours: null, conditions: [] },
+      requeued_failed_alert: { attempted: false, ok: null, reason: 'LOCKED', id: null, to: null, keys: [], count: 0, omitted_count: 0, conditions: [] }
     };
   }
   const pg = lockHandle.pg;
@@ -603,17 +606,6 @@ export async function retryPaypalWebhookDeadLetters({
     store.counts(),
     store.listStuck()
   ]);
-  try {
-    await recordDeadLetterRetryRun(pg, {
-      at: now,
-      resolved: resolved.length,
-      stuck: newlyStuck.length,
-      pending: stillPending.length
-    });
-  } catch (error) {
-    // The retry work still ran; the next audit will report the stale run time.
-    process.stderr.write(`paypal-webhook-retry: could not record last run: ${error?.message ?? error}\n`);
-  }
   // Notify support when the backlog is large or old. The retry run is the
   // natural place for this: it already knows the counts and the oldest row.
   const { pendingLimit, ageHours, cooldownMs } = deadLetterAlertPolicy(env);
@@ -723,6 +715,54 @@ export async function retryPaypalWebhookDeadLetters({
     persistFailure: true
   });
 
+  // Alert support when a requeued row fails again, so an incomplete manual
+  // repair is visible. Use the real count and oldest rows, like the stuck alert.
+  const requeuedSummary = await store
+    .requeuedFailedSummary({ limit: DEAD_LETTER_ESCALATION_LIST_LIMIT })
+    .catch(() => ({ count: 0, rows: [] }));
+  const savedRequeuedAlert = await readPendingAlertFailure(pg, REQUEUED_FAILED_ALERT_NAME).catch(() => null);
+  const requeuedItems = requeuedSummary.rows;
+  const requeuedOmitted = Math.max(0, requeuedSummary.count - requeuedItems.length);
+  const requeuedKeys = requeuedItems.map((item) => `${item.dead_letter_key} (${item.reason})`);
+  const requeuedText = [
+    'PayPal webhook dead letters that were requeued failed again; the manual repair looks incomplete.',
+    `Requeued rows that failed: ${requeuedSummary.count} (${requeuedKeys.join(', ')}${requeuedOmitted > 0 ? `, +${requeuedOmitted} more` : ''})`,
+    'Run: npm run webhooks:retry-dead-letters -- --json',
+    'Repair the cause, then run --resolve or --requeue with --owner and --reason.'
+  ].join('\n\n');
+  const requeuedIdempotencyKey = crypto
+    .createHash('sha256')
+    .update(JSON.stringify(['requeued-failed', requeuedSummary.count, requeuedKeys, savedRequeuedAlert?.last_alert_at ?? null]))
+    .digest('hex');
+  const requeuedAlert = await runDeadLetterAlert({
+    pg,
+    env,
+    fetchImpl,
+    now,
+    stateName: REQUEUED_FAILED_ALERT_NAME,
+    savedState: savedRequeuedAlert,
+    needed: requeuedSummary.count > 0,
+    baseAlert: {
+      attempted: false,
+      ok: null,
+      reason: 'NOT_NEEDED',
+      id: null,
+      to: supportEmail,
+      keys: requeuedItems.map((item) => item.dead_letter_key),
+      count: requeuedSummary.count,
+      omitted_count: requeuedOmitted,
+      conditions: requeuedSummary.count > 0 ? ['requeued_failed'] : []
+    },
+    subject: 'ACTION REQUIRED: requeued PayPal webhook dead letters failed again',
+    text: requeuedText,
+    idempotencyKey: requeuedIdempotencyKey,
+    cooldownMs,
+    persistOnSuccess: { last_alert_at: new Date(now).toISOString() },
+    persistFailure: true,
+    notSentFinding: 'PAYPAL_WEBHOOK_DEAD_LETTER_REQUEUED_FAILED_ALERT_NOT_SENT',
+    notSentMessage: 'Support was not emailed that requeued dead letters failed again'
+  });
+
   const {
     warning: escalationWarning,
     escalation: escalationAlert,
@@ -734,8 +774,23 @@ export async function retryPaypalWebhookDeadLetters({
     now
   });
 
+  const durationMs = Math.max(0, Date.now() - startedAt);
+  try {
+    await recordDeadLetterRetryRun(pg, {
+      at: now,
+      resolved: resolved.length,
+      stuck: newlyStuck.length,
+      pending: stillPending.length,
+      duration_ms: durationMs
+    });
+  } catch (error) {
+    // The retry work still ran; the next audit will report the stale run time.
+    process.stderr.write(`paypal-webhook-retry: could not record last run: ${error?.message ?? error}\n`);
+  }
+
   return {
     at: new Date(now).toISOString(),
+    duration_ms: durationMs,
     pending: before.pending,
     resolved,
     still_pending: stillPending,
@@ -752,6 +807,7 @@ export async function retryPaypalWebhookDeadLetters({
     },
     alert,
     stuck_alert: stuckAlert,
+    requeued_failed_alert: requeuedAlert,
     escalation_warning: escalationWarning,
     escalation_alert: escalationAlert,
     escalation_config_issues: escalationConfig

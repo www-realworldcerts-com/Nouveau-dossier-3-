@@ -300,6 +300,36 @@ export function postgresWebhookDeadLetterStore(pg) {
       };
     },
 
+    /**
+     * Count and oldest rows of requeued dead letters that failed again, so an
+     * incomplete manual repair is visible.
+     */
+    async requeuedFailedSummary({ limit = 5 } = {}) {
+      const max = Number.isFinite(Number(limit)) && Number(limit) > 0 ? Math.floor(Number(limit)) : 5;
+      const result = await pg.query(
+        `SELECT COUNT(*) OVER()::int AS total,
+                dead_letter_key,
+                COALESCE(stuck_reason, failure_reason, 'RETRY_FAILED') AS reason,
+                requeue_count
+           FROM paypal_webhook_dead_letters
+          WHERE status IN ('PENDING', 'STUCK')
+            AND requeue_count > 0
+            AND (attempts > 0 OR status = 'STUCK')
+          ORDER BY requeued_at ASC NULLS LAST, created_at ASC, dead_letter_key ASC
+          LIMIT $1`,
+        [max]
+      );
+      const rows = result?.rows ?? [];
+      return {
+        count: Number(rows[0]?.total ?? 0),
+        rows: rows.map((row) => ({
+          dead_letter_key: row.dead_letter_key,
+          reason: row.reason,
+          requeue_count: Number(row.requeue_count ?? 0)
+        }))
+      };
+    },
+
     async listStuck({ limit = 50 } = {}) {
       const max = Number.isFinite(Number(limit)) && Number(limit) > 0 ? Math.floor(Number(limit)) : 50;
       const result = await pg.query(
@@ -504,11 +534,13 @@ const RETRY_RUN_NAME = 'paypal_webhook_dead_letter_retry';
 export async function recordDeadLetterRetryRun(pg, summary = {}) {
   const at = new Date(summary?.at ?? new Date());
   const iso = at.toISOString();
+  const rawDuration = Number(summary?.duration_ms);
   const value = {
     at: iso,
     resolved: Number(summary?.resolved ?? 0),
     stuck: Number(summary?.stuck ?? 0),
-    pending: Number(summary?.pending ?? 0)
+    pending: Number(summary?.pending ?? 0),
+    duration_ms: Number.isFinite(rawDuration) && rawDuration >= 0 ? Math.floor(rawDuration) : 0
   };
   await pg.query(
     `INSERT INTO silent_failure_baseline (name, value, updated_at)
@@ -527,6 +559,7 @@ export const CLEANUP_ALERT_NAME = 'paypal_webhook_dead_letter_cleanup_alert';
 export const AUDIT_GAP_ALERT_NAME = 'paypal_webhook_dead_letter_audit_gap_alert';
 export const STUCK_ESCALATION_ALERT_NAME = 'paypal_webhook_dead_letter_stuck_escalation_alert';
 export const STUCK_ESCALATION_WARNING_ALERT_NAME = 'paypal_webhook_dead_letter_stuck_escalation_warning';
+export const REQUEUED_FAILED_ALERT_NAME = 'paypal_webhook_dead_letter_requeued_failed_alert';
 
 /** Read a saved pending alert failure, if the last email did not go out. */
 export async function readPendingAlertFailure(pg, name) {
@@ -563,11 +596,13 @@ export async function readDeadLetterRetryRun(pg) {
   if (!value || typeof value !== 'object') return null;
   const ms = value.at ? Date.parse(value.at) : NaN;
   if (!Number.isFinite(ms)) return null;
+  const rawDuration = Number(value.duration_ms);
   return {
     at: new Date(ms).toISOString(),
     resolved: Number(value.resolved ?? 0),
     stuck: Number(value.stuck ?? 0),
-    pending: Number(value.pending ?? 0)
+    pending: Number(value.pending ?? 0),
+    duration_ms: Number.isFinite(rawDuration) && rawDuration >= 0 ? Math.floor(rawDuration) : null
   };
 }
 
@@ -597,7 +632,7 @@ export async function pendingPaypalWebhookDeadLetterCount(env = process.env) {
             readDeadLetterRetryRun(pg),
             pg.query(
                 'SELECT name, value FROM silent_failure_baseline WHERE name = ANY($1::text[])',
-                [[STUCK_ESCALATION_ALERT_NAME, STUCK_ESCALATION_WARNING_ALERT_NAME, STUCK_ALERT_NAME, BACKLOG_ALERT_NAME, CLEANUP_ALERT_NAME, AUDIT_GAP_ALERT_NAME]]
+                [[STUCK_ESCALATION_ALERT_NAME, STUCK_ESCALATION_WARNING_ALERT_NAME, STUCK_ALERT_NAME, BACKLOG_ALERT_NAME, CLEANUP_ALERT_NAME, AUDIT_GAP_ALERT_NAME, REQUEUED_FAILED_ALERT_NAME]]
             )
         ]);
         const failedAlertStates = (alertRows?.rows ?? [])
@@ -621,6 +656,7 @@ export async function pendingPaypalWebhookDeadLetterCount(env = process.env) {
             backlog_alert_failed_states: failedAlertStates.filter((name) => name === BACKLOG_ALERT_NAME),
             cleanup_alert_failed_states: failedAlertStates.filter((name) => name === CLEANUP_ALERT_NAME),
             audit_gap_alert_failed_states: failedAlertStates.filter((name) => name === AUDIT_GAP_ALERT_NAME),
+            requeued_failed_alert_failed_states: failedAlertStates.filter((name) => name === REQUEUED_FAILED_ALERT_NAME),
             escalation_config_issues: escalationConfigIssues(env),
             error: null
         };

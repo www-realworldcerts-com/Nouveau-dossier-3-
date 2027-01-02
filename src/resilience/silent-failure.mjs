@@ -863,6 +863,19 @@ export const FINDING_CATALOG = {
         owner_action: 'Fix the email transport, run `npm run webhooks:retry-dead-letters:watchdog`, and confirm the alert was delivered and the audit gaps are resolved.',
         sla_hours: 4
     },
+    PAYPAL_WEBHOOK_DEAD_LETTER_REQUEUED_FAILED_ALERT_NOT_SENT: {
+        domain: 'revenue',
+        severity: 'critical',
+        title: 'PayPal webhook dead letter requeued-failure alert was not delivered',
+        impact: 'A requeued dead-letter row failed again after a manual repair, but the support alert about that failed repair did not send and is saved for retry. The repair looks done while the row stays broken.',
+        containment: 'Do not wait for the alert. List the pending and stuck rows with `npm run webhooks:retry-dead-letters -- --json` and check the requeued rows by hand.',
+        obligation: 'Restore the email alert channel and confirm support received the requeued-failure alert.',
+        remedy: 'Check RESEND_API_KEY, FULFILLMENT_FROM_EMAIL and the Resend status, fix the send failure, then run `npm run webhooks:retry-dead-letters`.',
+        mitigation: 'A failed requeued-failure alert send is saved in silent_failure_baseline, the next retry run tries again, and the audit raises this finding while the failure is saved.',
+        verification: 'The next retry run sends the alert, clears the saved failure, and the next audit reports no PAYPAL_WEBHOOK_DEAD_LETTER_REQUEUED_FAILED_ALERT_NOT_SENT finding.',
+        owner_action: 'Fix the email transport, run `npm run webhooks:retry-dead-letters`, and confirm the alert was delivered.',
+        sla_hours: 4
+    },
     PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_CONFIG_INVALID: {
         domain: 'revenue',
         severity: 'critical',
@@ -2772,6 +2785,12 @@ export function detectSilentFailures({
             : [];
         if (auditGapFailedStates.length > 0) {
             add('PAYPAL_WEBHOOK_DEAD_LETTER_AUDIT_GAP_ALERT_NOT_SENT', 'The last PayPal webhook dead-letter audit-gap alert could not be sent, so support may not know a resolved row is missing its replay audit. The next watchdog run tries again.', { failed_states: auditGapFailedStates });
+        }
+        const requeuedFailedStates = Array.isArray(deadLetterInput?.requeued_failed_alert_failed_states)
+            ? deadLetterInput.requeued_failed_alert_failed_states
+            : [];
+        if (requeuedFailedStates.length > 0) {
+            add('PAYPAL_WEBHOOK_DEAD_LETTER_REQUEUED_FAILED_ALERT_NOT_SENT', 'The last PayPal webhook dead-letter requeued-failure alert could not be sent, so support may not know a requeued row failed again. The next retry run tries again.', { failed_states: requeuedFailedStates });
         }
         const configIssues = Array.isArray(deadLetterInput?.escalation_config_issues)
             ? deadLetterInput.escalation_config_issues

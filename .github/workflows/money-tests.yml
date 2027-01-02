@@ -302,3 +302,15 @@ jobs:
         # test:webhook-claims runs webhook-claim-pglite.test.mjs,
         # paypal-webhook-dead-letter.test.mjs and refund-reconciliation-postgres.test.mjs.
         run: npm run test:webhook-claims
+
+      - name: Fail if dead-letter advisory-lock or retry-CLI tests are skipped
+        # A missing or unreachable Postgres would make these cases skip instead
+        # of run. Fail the required check when any dead-letter test is skipped.
+        run: |
+          set -euo pipefail
+          node --test --test-reporter=tap test/paypal-webhook-dead-letter.test.mjs > dead-letter.tap
+          cat dead-letter.tap
+          if grep -Eq '^# skipped [1-9]' dead-letter.tap; then
+            echo "::error::Postgres-backed dead-letter tests were skipped; the guard requires them to run."
+            exit 1
+          fi

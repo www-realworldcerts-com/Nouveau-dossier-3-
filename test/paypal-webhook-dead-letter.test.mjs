@@ -1692,6 +1692,60 @@ test('the stuck alert uses the real stuck count and the oldest rows beyond the l
   assert.match(stuckEmails[0].body.text, /Stuck rows: 55 \(refund:STUCK-CAP-01 \(MAX_ATTEMPTS\), .*\+50 more\)/);
 });
 
+test('a requeued row that failed again raises its own alert', async () => {
+  const key = 'refund:REF-REQUEUED-FAIL-1';
+  await db.query('DELETE FROM paypal_webhook_dead_letters WHERE dead_letter_key = $1', [key]);
+  await db.query("DELETE FROM silent_failure_baseline WHERE name = 'paypal_webhook_dead_letter_requeued_failed_alert'");
+  await db.query(
+    `INSERT INTO paypal_webhook_dead_letters
+       (dead_letter_key, event_id, event_type, payload, failure_reason, attempts, status,
+        requeue_count, requeued_at, requeued_by, requeue_reason, created_at)
+     VALUES ($1, 'WH-REQUEUED-FAIL-1', 'PAYMENT.CAPTURE.REFUNDED', '{}'::jsonb, 'QUEUE_WRITE_FAILED', 1, 'PENDING',
+             1, now(), 'alice', 'fixed the queue', now())`,
+    [key]
+  );
+  const { fetchImpl, calls } = capturingFetch(200);
+  const report = await retryPaypalWebhookDeadLetters({
+    env: {
+      ...env,
+      PAYPAL_WEBHOOK_DEAD_LETTER_MAX_ATTEMPTS: '1',
+      PAYPAL_WEBHOOK_DEAD_LETTER_ALERT_PENDING_LIMIT: '0',
+      PAYPAL_WEBHOOK_DEAD_LETTER_ALERT_AGE_HOURS: '0',
+      PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_AGE_HOURS: '0'
+    },
+    client: db,
+    fetchImpl,
+    limit: 50,
+    now: new Date()
+  });
+  assert.equal(report.requeued_failed_alert.attempted, true);
+  assert.equal(report.requeued_failed_alert.ok, true);
+  assert.equal(report.requeued_failed_alert.count, 1);
+  assert.deepEqual(report.requeued_failed_alert.keys, [key]);
+  const emails = calls.filter((call) => /requeued.*failed again/i.test(call.body?.subject ?? ''));
+  assert.equal(emails.length, 1, 'the requeued-failure alert email is sent once');
+});
+
+test('the retry run records its duration in the retry report and watchdog report', async () => {
+  const { fetchImpl } = capturingFetch(200);
+  const report = await retryPaypalWebhookDeadLetters({
+    env: {
+      ...env,
+      PAYPAL_WEBHOOK_DEAD_LETTER_ALERT_PENDING_LIMIT: '0',
+      PAYPAL_WEBHOOK_DEAD_LETTER_ALERT_AGE_HOURS: '0',
+      PAYPAL_WEBHOOK_DEAD_LETTER_ESCALATION_AGE_HOURS: '0'
+    },
+    client: db,
+    fetchImpl,
+    limit: 50,
+    now: new Date()
+  });
+  assert.equal(typeof report.duration_ms, 'number');
+  assert.ok(report.duration_ms >= 0);
+  const watchdog = await checkDeadLetterRetryWatchdog({ env, client: db, now: new Date(), fetchImpl: emailFetch(200) });
+  assert.equal(watchdog.last_retry_duration_ms, report.duration_ms);
+});
+
 test('the advisory lock key is derived from the fixed app and database name', () => {
   const a = advisoryLockKeyForDatabase('webhook_test');
   const b = advisoryLockKeyForDatabase('other_db');

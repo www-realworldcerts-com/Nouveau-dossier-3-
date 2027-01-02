@@ -248,6 +248,13 @@ each requeue before it can be requeued again. Set
 Set the cooldown to 0 to turn it off. A row at the limit must be repaired and
 marked `--resolve`.
 
+When a requeued row fails again, the retry run emails support with the row
+key, reason and requeue count, and reports `requeued_failed_alert` and
+`requeued_failed_alert.count` in the report. This makes an incomplete repair
+visible. A failed email is saved and retried on the next run, and the audit
+raises `PAYPAL_WEBHOOK_DEAD_LETTER_REQUEUED_FAILED_ALERT_NOT_SENT` while the
+failure is saved.
+
 Inspect pending and stuck rows:
 
 ```sql

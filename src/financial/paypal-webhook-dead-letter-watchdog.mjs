@@ -189,6 +189,7 @@ export async function checkDeadLetterRetryWatchdog({
     waiting_on_backoff: waitingOnBackoff,
     next_retry_at: nextRetryAt,
     last_retry_at: lastRetryAt,
+    last_retry_duration_ms: lastRun?.duration_ms ?? null,
     stale,
     cleanup,
     cleanup_failed: Boolean(cleanup?.error),
